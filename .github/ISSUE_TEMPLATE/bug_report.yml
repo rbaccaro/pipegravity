@@ -1,13 +1,14 @@
 name: Bug Report
-description: Report a bug in PipeGravity Live Preview, Inspector, Bridge Proxy, or Release Pipeline
+description: Report a bug or unexpected behavior in PipeGravity
 title: "[Bug]: "
-labels: ["bug"]
+labels: ["bug", "triage"]
 body:
   - type: textarea
     id: summary
     attributes:
       label: What happened?
-      description: Clear and concise description of the bug.
+      description: Describe the issue in plain language.
+      placeholder: When I clicked Start Live Preview on my Next.js project...
     validations:
       required: true
   - type: dropdown
@@ -16,21 +17,23 @@ body:
       label: Operating System
       options:
         - macOS
-        - Linux
         - Windows
+        - Linux
     validations:
       required: true
   - type: input
     id: stack
     attributes:
-      label: Target Project Framework & Node Version
-      placeholder: "e.g., Vite + React, Node v22.12.0"
+      label: Project Framework / Stack
+      placeholder: e.g. Vite + React, Static HTML, Next.js, Python FastAPI
+    validations:
+      required: false
   - type: textarea
-    id: repro
+    id: steps
     attributes:
       label: Steps to Reproduce
       placeholder: |
-        1. Open PipeGravity in Side Pane
+        1. Open PipeGravity in the Side Pane
         2. Click ...
     validations:
       required: true

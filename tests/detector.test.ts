@@ -6,9 +6,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   detectAncestorWorkspace,
   detectWorkspaceStack,
+  getStateFilePath,
   resolveActiveWorkspace,
   writeProjectConfigFile,
 } from '../src/server/detector.mjs';
+import { BUILTIN_STATIC_CMD } from '../src/server/static-server.mjs';
 
 const tempDirs: string[] = [];
 
@@ -25,8 +27,8 @@ afterEach(() => {
   }
 });
 
-describe('Framework & Stack Auto-Detection', () => {
-  it('detects Vite + pnpm + custom port from vite.config.ts', () => {
+describe('Framework & Stack Auto-Detection (100% Agnostic)', () => {
+  it('detects Vite + pnpm + custom port without injecting proprietary CLI flags', () => {
     const ws = makeTempDir('vite');
     fs.writeFileSync(path.join(ws, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
     fs.writeFileSync(
@@ -58,11 +60,12 @@ describe('Framework & Stack Auto-Detection', () => {
     expect(stack.devCommand).toBe('pnpm run dev');
     expect(stack.gates.fastCheck).toBe('pnpm run typecheck && pnpm run lint');
     expect(stack.gates.fullVerify).toBe('pnpm run test && pnpm run build');
-    expect(stack.gates.deployStageFast).toBe('pnpm run deploy:stage --skip-verify');
-    expect(stack.gates.deployProd).toBe('pnpm run promote:prod --confirm-production');
+    expect(stack.gates.deployStage).toBe('pnpm run deploy:stage');
+    expect(stack.gates.deployStageFast).toBe('');
+    expect(stack.gates.deployProd).toBe('pnpm run promote:prod');
   });
 
-  it('detects Next.js + yarn on port 3000', () => {
+  it('detects Next.js + yarn on port 3000 and SvelteKit / Angular / Static HTML folders', () => {
     const ws = makeTempDir('next');
     fs.writeFileSync(path.join(ws, 'yarn.lock'), '# yarn lockfile v1\n');
     fs.writeFileSync(
@@ -80,6 +83,41 @@ describe('Framework & Stack Auto-Detection', () => {
     expect(stack.packageManager).toBe('yarn');
     expect(stack.devPort).toBe(3000);
     expect(stack.devCommand).toBe('yarn dev');
+
+    // SvelteKit
+    const skWs = makeTempDir('sveltekit');
+    fs.writeFileSync(
+      path.join(skWs, 'package.json'),
+      JSON.stringify({
+        name: 'sk-app',
+        scripts: { dev: 'vite dev' },
+        devDependencies: { '@sveltejs/kit': '^2.0.0' },
+      }),
+    );
+    expect(detectWorkspaceStack(skWs).framework).toBe('sveltekit');
+
+    // Angular
+    const ngWs = makeTempDir('angular');
+    fs.writeFileSync(path.join(ngWs, 'angular.json'), '{}');
+    fs.writeFileSync(
+      path.join(ngWs, 'package.json'),
+      JSON.stringify({
+        name: 'ng-app',
+        scripts: { start: 'ng serve' },
+        dependencies: { '@angular/core': '^19.0.0' },
+      }),
+    );
+    const ngStack = detectWorkspaceStack(ngWs);
+    expect(ngStack.framework).toBe('angular');
+    expect(ngStack.devPort).toBe(4200);
+
+    // Beginner plain static HTML folder (zero package.json!)
+    const staticWs = makeTempDir('static');
+    fs.writeFileSync(path.join(staticWs, 'index.html'), '<h1>Hello World</h1>\n');
+    const staticStack = detectWorkspaceStack(staticWs);
+    expect(staticStack.framework).toBe('static');
+    expect(staticStack.devPort).toBe(4173);
+    expect(staticStack.devCommand).toBe(BUILTIN_STATIC_CMD);
   });
 
   it('detects Astro + bun on port 4321', () => {
@@ -122,12 +160,18 @@ describe('Framework & Stack Auto-Detection', () => {
     expect(goStack.gates.fullVerify).toContain('go test ./...');
   });
 
-  it('honors .pipegravity.json overrides and detects ancestor .agents/plugins/pipegravity workspace', () => {
+  it('honors PLUGIN_DATA state path, .pipegravity.json overrides, and ancestor .agents/plugins/pipegravity workspace', () => {
+    const pluginData = makeTempDir('plugin-data');
+    expect(getStateFilePath({ PLUGIN_DATA: pluginData })).toBe(
+      path.join(pluginData, 'pipegravity-state.json'),
+    );
+
     const ws = makeTempDir('cfg');
     writeProjectConfigFile(ws, {
       projectName: 'custom-team-service',
       devCommand: 'npm run custom:dev',
       devPort: 4400,
+      baseBranch: 'develop',
       stageUrl: 'https://stage.team.local',
       prodUrl: 'https://team.local',
       gates: {
@@ -146,6 +190,7 @@ describe('Framework & Stack Auto-Detection', () => {
     expect(stack.hasConfigFile).toBe(true);
     expect(stack.projectName).toBe('custom-team-service');
     expect(stack.devPort).toBe(4400);
+    expect(stack.baseBranch).toBe('develop');
     expect(stack.stageUrl).toBe('https://stage.team.local');
     expect(stack.gates.deployProd).toBe('npm run ship:prod');
 

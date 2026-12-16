@@ -2,10 +2,22 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { inspectCloudAndQuality } from './cloud-integrations.mjs';
+import { BUILTIN_STATIC_CMD } from './static-server.mjs';
 
 const CONFIG_FILENAME = '.pipegravity.json';
 
-export function getStateFilePath() {
+export function getStateFilePath(env = process.env) {
+  const pluginDataDir = typeof env?.PLUGIN_DATA === 'string' ? env.PLUGIN_DATA.trim() : '';
+  if (pluginDataDir) {
+    try {
+      fs.mkdirSync(pluginDataDir, { recursive: true });
+      return path.join(pluginDataDir, 'pipegravity-state.json');
+    } catch {
+      // fall through
+    }
+  }
+
   const geminiConfigDir = path.join(os.homedir(), '.gemini', 'config');
   try {
     if (fs.existsSync(geminiConfigDir)) {
@@ -27,6 +39,7 @@ export function loadPersistedState(stateFilePath = getStateFilePath()) {
           recentWorkspaces: Array.isArray(raw.recentWorkspaces)
             ? raw.recentWorkspaces.filter((w) => typeof w === 'string')
             : [],
+          autoHeal: Boolean(raw.autoHeal),
           workspaceOverrides:
             raw.workspaceOverrides && typeof raw.workspaceOverrides === 'object'
               ? raw.workspaceOverrides
@@ -42,6 +55,7 @@ export function loadPersistedState(stateFilePath = getStateFilePath()) {
   return {
     lastWorkspace: null,
     recentWorkspaces: [],
+    autoHeal: false,
     workspaceOverrides: {},
     stepHistory: {},
   };
@@ -94,12 +108,7 @@ export function isValidDirectory(dirPath) {
 }
 
 /**
- * Resolves the active workspace directory dynamically with zero hardcoded paths:
- * 1. Explicit `explicitWorkspace` (`open_pipegravity({ workspacePath })` or UI switcher)
- * 2. MCP `roots/list` workspace roots (`mcpRoots`)
- * 3. Ancestor repo when installed inside `<repo>/.agents/plugins/pipegravity/`
- * 4. Persisted per-user config (`~/.gemini/config/.pipegravity-state.json` / `os.tmpdir()`)
- * 5. Process CWD fallback if it looks like a project repo
+ * Resolves the active workspace directory dynamically with zero hardcoded paths.
  *
  * @param {{
  *   explicitWorkspace?: string | null,
@@ -232,15 +241,17 @@ export function readProjectConfigFile(workspaceDir) {
  */
 export function writeProjectConfigFile(workspaceDir, config) {
   const clean = {
-    $schema: 'https://pipegravity.dev/schema/v0.1.json',
+    $schema: 'https://raw.githubusercontent.com/rbaccaro/pipegravity/main/plugin.json',
     projectName: String(config.projectName || '').trim() || undefined,
     devCommand: String(config.devCommand || '').trim() || undefined,
     devPort: Number(config.devPort) || undefined,
+    baseBranch: String(config.baseBranch || '').trim() || undefined,
     stageUrl: String(config.stageUrl || '').trim() || undefined,
     prodUrl: String(config.prodUrl || '').trim() || undefined,
     gates: {
       fastCheck: String(config.gates?.fastCheck || '').trim(),
       fullVerify: String(config.gates?.fullVerify || '').trim(),
+      e2eTest: String(config.gates?.e2eTest || '').trim(),
       deployStage: String(config.gates?.deployStage || '').trim(),
       deployStageFast: String(config.gates?.deployStageFast || '').trim(),
       stageE2e: String(config.gates?.stageE2e || '').trim(),
@@ -256,7 +267,7 @@ export function writeProjectConfigFile(workspaceDir, config) {
 
 /**
  * Auto-detects project framework, package manager, dev server command & port,
- * Stage/Prod URLs, and 5-gate release commands for any Node/Vite/Next/Astro/Python/Go workspace.
+ * Linters, Playwright E2E, Google Cloud / Firebase / Web cloud providers, and pipeline commands.
  */
 export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
   const projectFileConfig = readProjectConfigFile(workspaceDir) || {};
@@ -279,6 +290,8 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     }
   }
 
+  const ecosystem = inspectCloudAndQuality(workspaceDir, pkgJson);
+
   const viteConfig = findExistingFile(workspaceDir, [
     'vite.config.ts',
     'vite.config.mts',
@@ -296,9 +309,40 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     'astro.config.ts',
     'astro.config.js',
   ]);
+  const svelteConfig = findExistingFile(workspaceDir, [
+    'svelte.config.js',
+    'svelte.config.mjs',
+    'svelte.config.ts',
+  ]);
+  const nuxtConfig = findExistingFile(workspaceDir, [
+    'nuxt.config.ts',
+    'nuxt.config.js',
+    'nuxt.config.mjs',
+  ]);
+  const remixOrRrConfig = findExistingFile(workspaceDir, [
+    'react-router.config.ts',
+    'react-router.config.js',
+    'remix.config.js',
+    'remix.config.mjs',
+  ]);
+  const angularConfig = findExistingFile(workspaceDir, ['angular.json']);
+  const hugoConfig = findExistingFile(workspaceDir, [
+    'hugo.toml',
+    'hugo.yaml',
+    'hugo.yml',
+    'hugo.json',
+  ]);
+  const staticEntry = findExistingFile(workspaceDir, ['index.html', 'public/index.html']);
+
   const hasPyproject = fs.existsSync(path.join(workspaceDir, 'pyproject.toml'));
   const hasRequirementsTxt = fs.existsSync(path.join(workspaceDir, 'requirements.txt'));
   const hasGoMod = fs.existsSync(path.join(workspaceDir, 'go.mod'));
+  const hasTrunkToml = fs.existsSync(path.join(workspaceDir, 'Trunk.toml'));
+  const hasCargoToml = fs.existsSync(path.join(workspaceDir, 'Cargo.toml'));
+  const hasLaravelArtisan = fs.existsSync(path.join(workspaceDir, 'artisan'));
+  const hasIndexPhp =
+    fs.existsSync(path.join(workspaceDir, 'index.php')) ||
+    fs.existsSync(path.join(workspaceDir, 'public', 'index.php'));
 
   const pm = detectPackageManager(workspaceDir, pkgJson);
   const scripts = pkgJson?.scripts && typeof pkgJson.scripts === 'object' ? pkgJson.scripts : {};
@@ -311,14 +355,44 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
   let defaultPort = 8080;
   let defaultDevCmd = '';
 
+  const pickNodeDevScript = () => {
+    for (const key of ['dev:preview', 'dev', 'start', 'serve']) {
+      if (scripts[key]) return key;
+    }
+    return null;
+  };
+
   if (nextConfig || allDeps.next) {
     framework = 'nextjs';
     defaultPort = 3000;
     defaultDevCmd = scripts.dev ? formatRunScript(pm || 'npm', 'dev') : 'npx next dev';
+  } else if (nuxtConfig || allDeps.nuxt) {
+    framework = 'nuxt';
+    defaultPort = 3000;
+    defaultDevCmd = scripts.dev ? formatRunScript(pm || 'npm', 'dev') : 'npx nuxi dev';
+  } else if (svelteConfig || allDeps['@sveltejs/kit']) {
+    framework = 'sveltekit';
+    const cfgPort = extractPortFromConfigFile(workspaceDir, viteConfig);
+    defaultPort = cfgPort || 5173;
+    defaultDevCmd = scripts.dev ? formatRunScript(pm || 'npm', 'dev') : 'npx vite dev';
+  } else if (
+    remixOrRrConfig ||
+    allDeps['@remix-run/dev'] ||
+    allDeps['@react-router/dev']
+  ) {
+    framework = 'remix';
+    const cfgPort = extractPortFromConfigFile(workspaceDir, viteConfig);
+    defaultPort = cfgPort || 5173;
+    defaultDevCmd = scripts.dev ? formatRunScript(pm || 'npm', 'dev') : 'npx vite';
   } else if (astroConfig || allDeps.astro) {
     framework = 'astro';
     defaultPort = 4321;
     defaultDevCmd = scripts.dev ? formatRunScript(pm || 'npm', 'dev') : 'npx astro dev';
+  } else if (angularConfig || allDeps['@angular/core']) {
+    framework = 'angular';
+    defaultPort = 4200;
+    const key = scripts.start ? 'start' : scripts.dev ? 'dev' : null;
+    defaultDevCmd = key ? formatRunScript(pm || 'npm', key) : 'npx ng serve';
   } else if (viteConfig || allDeps.vite) {
     framework = 'vite';
     const cfgPort = extractPortFromConfigFile(workspaceDir, viteConfig);
@@ -327,18 +401,30 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     defaultDevCmd = devScriptKey
       ? formatRunScript(pm || 'npm', devScriptKey)
       : 'npx vite';
+  } else if (allDeps.expo) {
+    framework = 'expo';
+    defaultPort = 8081;
+    const key = scripts.web ? 'web' : scripts.start ? 'start' : null;
+    defaultDevCmd = key ? formatRunScript(pm || 'npm', key) : 'npx expo start --web';
+  } else if (allDeps['react-scripts']) {
+    framework = 'cra';
+    defaultPort = 3000;
+    defaultDevCmd = scripts.start ? formatRunScript(pm || 'npm', 'start') : 'npx react-scripts start';
   } else if (pkgJson) {
-    framework = 'node';
-    const devScriptKey = scripts['dev:preview']
-      ? 'dev:preview'
-      : scripts.dev
-        ? 'dev'
-        : scripts.start
-          ? 'start'
-          : null;
-    defaultDevCmd = devScriptKey ? formatRunScript(pm || 'npm', devScriptKey) : '';
-    defaultPort =
-      extractPortFromCommand(devScriptKey ? scripts[devScriptKey] : '') || 3000;
+    const devScriptKey = pickNodeDevScript();
+    if (devScriptKey) {
+      framework = 'node';
+      defaultDevCmd = formatRunScript(pm || 'npm', devScriptKey);
+      defaultPort = extractPortFromCommand(scripts[devScriptKey]) || 3000;
+    } else if (staticEntry) {
+      framework = 'static';
+      defaultPort = 4173;
+      defaultDevCmd = BUILTIN_STATIC_CMD;
+    } else {
+      framework = 'node';
+      defaultPort = 3000;
+      defaultDevCmd = '';
+    }
   } else if (hasPyproject || hasRequirementsTxt) {
     framework = 'python';
     let pyText = '';
@@ -371,18 +457,44 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     framework = 'go';
     defaultPort = 8080;
     defaultDevCmd = 'go run .';
+  } else if (hasTrunkToml || hasCargoToml) {
+    framework = 'rust';
+    defaultPort = 8080;
+    defaultDevCmd = hasTrunkToml ? 'trunk serve --port 8080' : 'cargo run';
+  } else if (hugoConfig) {
+    framework = 'hugo';
+    defaultPort = 1313;
+    defaultDevCmd = 'hugo server -D --port 1313';
+  } else if (hasLaravelArtisan || hasIndexPhp) {
+    framework = 'php';
+    defaultPort = 8000;
+    defaultDevCmd = hasLaravelArtisan
+      ? 'php artisan serve --host=127.0.0.1 --port=8000'
+      : 'php -S 127.0.0.1:8000';
+  } else if (staticEntry) {
+    framework = 'static';
+    defaultPort = 4173;
+    defaultDevCmd = BUILTIN_STATIC_CMD;
+  } else if (!pkgJson) {
+    // Brand-new or empty folder: default to PipeGravity's built-in starter canvas & static server
+    // so non-technical builders can launch Live Preview immediately without setup errors!
+    framework = 'starter';
+    defaultPort = 4173;
+    defaultDevCmd = BUILTIN_STATIC_CMD;
   }
 
   // Refine port if explicitly passed inside package.json dev script
   if (pkgJson) {
-    const rawScript = scripts['dev:preview'] || scripts.dev || scripts.start || '';
+    const rawScript =
+      scripts['dev:preview'] || scripts.dev || scripts.start || scripts.serve || '';
     const scriptPort = extractPortFromCommand(rawScript);
     if (scriptPort) defaultPort = scriptPort;
   }
 
-  // Auto-detect Gate Commands
+  // Auto-detect Gate Commands (Lint, Typecheck, Tests, Playwright E2E, Staging & Cloud Deploy)
   let autoFastCheck = '';
   let autoFullVerify = '';
+  let autoE2eTest = '';
   let autoDeployStage = '';
   let autoDeployStageFast = '';
   let autoStageE2e = '';
@@ -391,23 +503,24 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
   let autoRollbackProd = '';
 
   if (pkgJson && pm) {
-    // Gate 1: Fast Check
-    if (scripts['check:fast'] && scripts['check:i18n']) {
-      autoFastCheck = `${formatRunScript(pm, 'check:fast')} && ${formatRunScript(pm, 'check:i18n')}`;
-    } else if (scripts['check:fast']) {
+    // 1. Fast Check (Typecheck + Lint: scripts first, then Biome / ESLint / Oxlint config fallback!)
+    if (scripts['check:fast']) {
       autoFastCheck = formatRunScript(pm, 'check:fast');
     } else {
       const fastParts = [];
       if (scripts.typecheck) fastParts.push(formatRunScript(pm, 'typecheck'));
       else if (scripts.check) fastParts.push(formatRunScript(pm, 'check'));
-      else if (fs.existsSync(path.join(workspaceDir, 'tsconfig.json'))) {
-        fastParts.push('npx tsc --noEmit');
-      }
+      else if (ecosystem.hasTsconfig) fastParts.push('npx tsc --noEmit');
+
       if (scripts.lint) fastParts.push(formatRunScript(pm, 'lint'));
+      else if (ecosystem.hasBiome) fastParts.push('npx @biomejs/biome check .');
+      else if (ecosystem.hasEslint) fastParts.push('npx eslint .');
+      else if (ecosystem.hasOxlint) fastParts.push('npx oxlint');
+
       autoFastCheck = fastParts.join(' && ');
     }
 
-    // Gate 2: Full Verify
+    // 2. Full Verify (Tests + Production Build)
     if (scripts.verify) {
       autoFullVerify = formatRunScript(pm, 'verify');
     } else {
@@ -415,55 +528,82 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
       if (scripts.test) verifyParts.push(formatRunScript(pm, 'test'));
       if (scripts.build) verifyParts.push(formatRunScript(pm, 'build'));
       if (scripts['check:bundle']) verifyParts.push(formatRunScript(pm, 'check:bundle'));
-      autoFullVerify = verifyParts.join(' && ');
+      autoFullVerify = verifyParts.join(' && ') || autoFastCheck;
     }
 
-    // Gate 3: Staging
-    if (scripts['deploy:stage']) {
-      autoDeployStage = formatRunScript(pm, 'deploy:stage');
-      autoDeployStageFast = formatRunScript(pm, 'deploy:stage', '--skip-verify');
-    } else if (scripts['deploy:staging']) {
-      autoDeployStage = formatRunScript(pm, 'deploy:staging');
-    } else if (scripts['deploy:preview']) {
-      autoDeployStage = formatRunScript(pm, 'deploy:preview');
+    // 3. Playwright Browser E2E (Local & Stage)
+    if (scripts['test:e2e']) {
+      autoE2eTest = formatRunScript(pm, 'test:e2e');
+    } else if (scripts.e2e) {
+      autoE2eTest = formatRunScript(pm, 'e2e');
+    } else if (ecosystem.playwright.configured) {
+      autoE2eTest = 'npx playwright test';
     }
 
     if (scripts['test:stage']) {
       autoStageE2e = formatRunScript(pm, 'test:stage');
-    } else if (scripts['test:e2e']) {
-      autoStageE2e = formatRunScript(pm, 'test:e2e');
+    } else if (autoE2eTest) {
+      autoStageE2e = autoE2eTest;
     }
 
-    // Gate 4: GitHub Sync (built-in engine used by default unless explicitly overridden)
+    // 4. Staging & Production Deploy (Scripts first, then Firebase Hosting zero-config channels!)
+    if (scripts['deploy:stage']) {
+      autoDeployStage = formatRunScript(pm, 'deploy:stage');
+    } else if (scripts['deploy:staging']) {
+      autoDeployStage = formatRunScript(pm, 'deploy:staging');
+    } else if (scripts['deploy:preview']) {
+      autoDeployStage = formatRunScript(pm, 'deploy:preview');
+    } else if (ecosystem.cloud.firebase.hasHosting) {
+      autoDeployStage = 'npx -y firebase-tools hosting:channel:deploy preview';
+    }
+
+    if (scripts['deploy:stage:fast']) {
+      autoDeployStageFast = formatRunScript(pm, 'deploy:stage:fast');
+    }
+
     autoGitSync = '';
 
-    // Gate 5: Production
     if (scripts['promote:prod']) {
-      autoDeployProd = formatRunScript(pm, 'promote:prod', '--confirm-production');
+      autoDeployProd = formatRunScript(pm, 'promote:prod');
     } else if (scripts['deploy:prod']) {
       autoDeployProd = formatRunScript(pm, 'deploy:prod');
     } else if (scripts['deploy:production']) {
       autoDeployProd = formatRunScript(pm, 'deploy:production');
     } else if (scripts.deploy) {
       autoDeployProd = formatRunScript(pm, 'deploy');
+    } else if (ecosystem.cloud.firebase.hasHosting) {
+      autoDeployProd = 'npx -y firebase-tools deploy --only hosting';
     }
 
     if (scripts['rollback:prod']) {
-      autoRollbackProd = formatRunScript(pm, 'rollback:prod', '--confirm-production');
+      autoRollbackProd = formatRunScript(pm, 'rollback:prod');
     } else if (scripts.rollback) {
       autoRollbackProd = formatRunScript(pm, 'rollback');
     }
   } else if (framework === 'python') {
-    autoFastCheck = 'python3 -m compileall -q .';
+    autoFastCheck = ecosystem.hasRuff
+      ? 'ruff check . && python3 -m compileall -q .'
+      : 'python3 -m compileall -q .';
     autoFullVerify = 'pytest';
   } else if (framework === 'go') {
     autoFastCheck = 'go vet ./...';
     autoFullVerify = 'go test ./... && go build ./...';
+  } else if (framework === 'rust') {
+    autoFastCheck = 'cargo check';
+    autoFullVerify = 'cargo test && cargo build';
+  } else if (ecosystem.cloud.firebase.hasHosting) {
+    // Even a static HTML site with firebase.json gets instant Firebase Hosting Preview & Prod!
+    autoDeployStage = 'npx -y firebase-tools hosting:channel:deploy preview';
+    autoDeployProd = 'npx -y firebase-tools deploy --only hosting';
   }
 
   const inferredStageUrl = inferUrlFromScripts(
     scripts,
-    /(?:PLAYWRIGHT_BASE_URL|STAGE_URL|CCOS_API_ORIGIN)=(https?:\/\/[^\s"']+)/,
+    /(?:STAGE_URL|STAGING_URL|PREVIEW_URL|PLAYWRIGHT_BASE_URL|CYPRESS_BASE_URL)=(https?:\/\/[^\s"']+)/,
+  );
+  const inferredProdUrl = inferUrlFromScripts(
+    scripts,
+    /(?:PROD_URL|PRODUCTION_URL)=(https?:\/\/[^\s"']+)/,
   );
 
   let goModuleName = '';
@@ -494,24 +634,37 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
       ? Number(mergedOverrides.devPort)
       : defaultPort;
 
+  const baseBranch = String(mergedOverrides.baseBranch || '').trim() || 'main';
+
+  const resolvedGates = {
+    fastCheck: mergedOverrides.gates?.fastCheck || autoFastCheck,
+    fullVerify: mergedOverrides.gates?.fullVerify || autoFullVerify,
+    e2eTest: mergedOverrides.gates?.e2eTest || autoE2eTest,
+    deployStage: mergedOverrides.gates?.deployStage || autoDeployStage,
+    deployStageFast: mergedOverrides.gates?.deployStageFast || autoDeployStageFast,
+    stageE2e: mergedOverrides.gates?.stageE2e || autoStageE2e,
+    gitSync: mergedOverrides.gates?.gitSync || autoGitSync,
+    deployProd: mergedOverrides.gates?.deployProd || autoDeployProd,
+    rollbackProd: mergedOverrides.gates?.rollbackProd || autoRollbackProd,
+  };
+
+  if (ecosystem.cloud.activeProvider === 'none' && (resolvedGates.deployProd || resolvedGates.deployStage)) {
+    ecosystem.cloud.activeProvider = 'custom';
+    ecosystem.cloud.providerLabel = 'Custom Deploy';
+  }
+
   return {
     projectName,
     framework,
     packageManager: pm || framework,
     hasConfigFile: Boolean(readProjectConfigFile(workspaceDir)),
+    configFilePath: path.join(workspaceDir, CONFIG_FILENAME),
     devCommand,
     devPort,
+    baseBranch,
     stageUrl: mergedOverrides.stageUrl ?? inferredStageUrl ?? '',
-    prodUrl: mergedOverrides.prodUrl ?? '',
-    gates: {
-      fastCheck: mergedOverrides.gates?.fastCheck || autoFastCheck,
-      fullVerify: mergedOverrides.gates?.fullVerify || autoFullVerify,
-      deployStage: mergedOverrides.gates?.deployStage || autoDeployStage,
-      deployStageFast: mergedOverrides.gates?.deployStageFast || autoDeployStageFast,
-      stageE2e: mergedOverrides.gates?.stageE2e || autoStageE2e,
-      gitSync: mergedOverrides.gates?.gitSync || autoGitSync,
-      deployProd: mergedOverrides.gates?.deployProd || autoDeployProd,
-      rollbackProd: mergedOverrides.gates?.rollbackProd || autoRollbackProd,
-    },
+    prodUrl: mergedOverrides.prodUrl ?? inferredProdUrl ?? '',
+    ecosystem,
+    gates: resolvedGates,
   };
 }

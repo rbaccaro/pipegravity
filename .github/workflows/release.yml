@@ -4,18 +4,27 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to verify and publish (e.g. v0.2.0)'
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   release:
-    name: Build & Publish GitHub Release
+    name: Human-Gated Verify & Publish Release
     runs-on: ubuntu-latest
+    if: github.actor == 'rbaccaro'
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Configure git identity for integration tests
         run: |
@@ -28,24 +37,43 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Verify tag matches package.json & plugin.json versions
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          EXPECTED="${TAG#v}"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          PLG_VER="$(node -p "require('./plugin.json').version")"
+          if [[ "${PKG_VER}" != "${EXPECTED}" || "${PLG_VER}" != "${EXPECTED}" ]]; then
+            echo "::error::Version mismatch: tag=${TAG}, package.json=${PKG_VER}, plugin.json=${PLG_VER}"
+            exit 1
+          fi
+
       - name: Install dependencies
         run: npm ci
 
       - name: Run full verification & build release archives
         run: npm run verify
 
-      - name: Publish GitHub Release
+      - name: Publish or Update GitHub Release Assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${{ inputs.tag || github.ref_name }}"
           if [[ ! -f "dist/pipegravity-${TAG}.zip" ]]; then
             cp dist/pipegravity.zip "dist/pipegravity-${TAG}.zip"
-            sha256sum pipegravity.zip "pipegravity-${TAG}.zip" > SHA256SUMS.txt.tmp || true
+            (cd dist && sha256sum pipegravity.zip "pipegravity-${TAG}.zip" > SHA256SUMS.txt)
           fi
-          gh release create "${TAG}" \
-            dist/pipegravity.zip \
-            dist/pipegravity-*.zip \
-            dist/SHA256SUMS.txt \
-            --title "PipeGravity ${TAG}" \
-            --generate-notes
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist/pipegravity.zip \
+              "dist/pipegravity-${TAG}.zip" \
+              dist/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              dist/pipegravity.zip \
+              "dist/pipegravity-${TAG}.zip" \
+              dist/SHA256SUMS.txt \
+              --title "PipeGravity ${TAG}" \
+              --generate-notes
+          fi

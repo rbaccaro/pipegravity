@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const REPO_ROOT = path.resolve(__dirname, '..');
-const SERVER_ENTRY = path.join(REPO_ROOT, 'dist', 'pipegravity', 'mcp', 'server.mjs');
+const SERVER_ENTRY = path.join(REPO_ROOT, 'mcp', 'server.mjs');
 
 class StdioMcpClient {
   proc: ChildProcessWithoutNullStreams;
@@ -251,5 +251,114 @@ describe('MCP Stdio Server End-to-End Integration', () => {
       arguments: { step: 'deploy_prod', confirmProd: true },
     });
     expect((confirmedProd.result as { isError: boolean }).isError).toBe(false);
+
+    // 8. Verify chat-driven configure_pipegravity + resetOverrides
+    const cfgResp = await client.request('tools/call', {
+      name: 'configure_pipegravity',
+      arguments: {
+        devPort: 4455,
+        stageUrl: 'https://stage.example.org',
+      },
+    });
+    const cfgSnap = (cfgResp.result as {
+      isError: boolean;
+      structuredContent: {
+        hasLocalOverrides: boolean;
+        stack: { devPort: number; stageUrl: string };
+      };
+    }).structuredContent;
+    expect((cfgResp.result as { isError: boolean }).isError).toBe(false);
+    expect(cfgSnap.hasLocalOverrides).toBe(true);
+    expect(cfgSnap.stack.devPort).toBe(4455);
+    expect(cfgSnap.stack.stageUrl).toBe('https://stage.example.org');
+
+    const resetResp = await client.request('tools/call', {
+      name: 'configure_pipegravity',
+      arguments: { resetOverrides: true },
+    });
+    const resetSnap = (resetResp.result as {
+      structuredContent: { hasLocalOverrides: boolean; stack: { devPort: number } };
+    }).structuredContent;
+    expect(resetSnap.hasLocalOverrides).toBe(false);
+    expect(resetSnap.stack.devPort).toBe(5199);
+
+    // 9. Verify safe branch creation via app_manage_branch
+    const branchResp = await client.request('tools/call', {
+      name: 'app_manage_branch',
+      arguments: { action: 'create', branchName: 'feat/chat-onboarding' },
+    });
+    expect((branchResp.result as { isError: boolean }).isError).toBe(false);
+    expect(
+      (branchResp.result as { structuredContent: { git: { branch: string } } })
+        .structuredContent.git.branch,
+    ).toBe('feat/chat-onboarding');
+  });
+
+  it('previews a beginner static HTML folder (no package.json, no git) in 1 click and initializes Git via app_init_git', async () => {
+    const staticWs = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-static-ws-'));
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-state-'));
+    tempDirs.push(staticWs, stateDir);
+
+    fs.writeFileSync(
+      path.join(staticWs, 'index.html'),
+      '<!doctype html><html><body><h1 id="hero">Hello Static PipeGravity</h1></body></html>',
+    );
+
+    const client = new StdioMcpClient({ PLUGIN_DATA: stateDir });
+    clients.push(client);
+
+    await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'antigravity-static-test', version: '1.0.0' },
+    });
+
+    const openResp = await client.request('tools/call', {
+      name: 'open_pipegravity',
+      arguments: { workspacePath: staticWs },
+    });
+    const openSnap = (openResp.result as {
+      structuredContent: {
+        stack: { framework: string };
+        git: { isRepo: boolean };
+      };
+    }).structuredContent;
+    expect(openSnap.stack.framework).toBe('static');
+    expect(openSnap.git.isRepo).toBe(false);
+
+    // Start 1-click built-in static preview server and fetch proxied HTML with injected bridge
+    const startResp = await client.request('tools/call', {
+      name: 'app_toggle_preview',
+      arguments: { action: 'start' },
+    });
+    const startSnap = (startResp.result as {
+      isError: boolean;
+      structuredContent: { preview: { running: boolean; bridgeUrl: string } };
+    }).structuredContent;
+    expect((startResp.result as { isError: boolean }).isError).toBe(false);
+    expect(startSnap.preview.running).toBe(true);
+
+    const proxiedRes = await fetch(startSnap.preview.bridgeUrl);
+    const proxiedHtml = await proxiedRes.text();
+    expect(proxiedHtml).toContain('Hello Static PipeGravity');
+    expect(proxiedHtml).toContain('data-pipegravity-bridge="1"');
+
+    // Initialize Git version history in 1 click
+    const initGitResp = await client.request('tools/call', {
+      name: 'app_init_git',
+      arguments: {
+        userName: 'New Builder',
+        userEmail: 'newbuilder@example.com',
+        createGitignore: true,
+      },
+    });
+    const gitSnap = (initGitResp.result as {
+      isError: boolean;
+      structuredContent: { git: { isRepo: boolean; hasGitIdentity: boolean; branch: string } };
+    }).structuredContent;
+    expect((initGitResp.result as { isError: boolean }).isError).toBe(false);
+    expect(gitSnap.git.isRepo).toBe(true);
+    expect(gitSnap.git.hasGitIdentity).toBe(true);
+    expect(gitSnap.git.branch).toBe('main');
   });
 });

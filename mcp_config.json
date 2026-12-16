@@ -1,0 +1,17 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/mcp_config.json",
+  "mcpServers": {
+    "pipegravity": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/mcp/server.mjs"],
+      "tools": {
+        "open_pipegravity": {
+          "eager": true
+        },
+        "configure_pipegravity": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

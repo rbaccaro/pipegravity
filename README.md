@@ -2,131 +2,145 @@
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](./LICENSE)
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20.0.0-brightgreen.svg)](https://nodejs.org/)
-[![MCP App](https://img.shields.io/badge/Google_Antigravity-MCP_App-4f46e5.svg)](https://github.com/modelcontextprotocol/ext-apps)
-[![Zero Runtime Dependencies](https://img.shields.io/badge/runtime_deps-0-success.svg)](#architecture)
+[![MCP App](https://img.shields.io/badge/Google_Antigravity-MCP_App-2563eb.svg)](https://github.com/modelcontextprotocol/ext-apps)
+[![Zero Runtime Dependencies](https://img.shields.io/badge/runtime_deps-0-success.svg)](#architecture--security)
 
-**PipeGravity** (`pipegravity`) is an open-source (**GNU AGPLv3**), cross-platform (macOS, Linux, Windows), and framework-agnostic **MCP App plugin** for **Google Antigravity**.
+**PipeGravity** (`pipegravity`) is an open-source (**GNU AGPLv3**), cross-platform (macOS, Linux, Windows), and zero-runtime-dependency **MCP App plugin** for **Google Antigravity**.
 
-It brings Lovable-style visual iteration and zero-token release engineering directly into Antigravity's **Side Pane (`aux_pane`)** and **Left Sidebar (`global`)**:
-
-- **Split-Screen HMR Live Preview** with instant WebSocket hot-reload passthrough for Vite, Next.js, Astro, Python, and Go
-- **Responsive Viewport Switcher** (`Desktop`, `Tablet 768×1024`, `Mobile 390×844`, plus `↻` Portrait ↔ Landscape rotation) with `ResizeObserver` CSS scale auto-fitting so real `@media` breakpoints trigger accurately inside narrow side panes
-- **🎯 Visual Element Inspector ("Select to Edit")** — hover and click any DOM element in the live preview to attach its CSS selector, tag, route, classes, text snippet, and `data-*` attributes as a named context pill on your next Antigravity chat prompt (`app.updateModelContext()`)
-- **🐛 Live Console & Runtime Error Capture** — captures `window.onerror`, `unhandledrejection`, `console.error`, and HTTP `5xx` `fetch` failures with a 1-click **✨ Fix with Agent** button (`app.sendMessage()`)
-- **5-Gate Zero-Token Release Pipeline** — Fast Check, Full Verify, Staging Deploy + E2E, Pre-Stage Secret-Scanned GitHub Sync & Draft PRs (`gh`), and Two-Step Guarded Production Deploy & Rollback
-- **⏪ Git Checkpoints & 🔐 Zero-Knowledge Env Doctor** — 1-click checkpoint commits, safe snapshot restore/revert, clickable changed files (`fileView`), and key-only `.env.example` vs `.env` comparison that never exposes secret values
+Built to make Antigravity welcoming for **non-technical builders, designers, founders**, and **open-source engineering teams** alike, PipeGravity gives you a calm **`Preview | Ship`** workspace beside your chat — seamlessly connecting **Live HMR Preview**, **Visual Element Selection**, **OpenSpec**, **Lint & TypeScript**, **Playwright Browser E2E**, **GitHub**, and **Google Cloud / Firebase** with **zero `node_modules` at runtime** and **zero Settings setup**.
 
 ---
 
-## One-Line Installation
+## Why Builders Use PipeGravity in Antigravity
 
-PipeGravity requires **zero runtime `npm install` steps** — the distributed plugin runs purely on Node.js (`>= 20`) built-in modules and a single self-contained HTML bundle (`< 2 MiB`).
-
-### macOS & Linux
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/renatobaccaro/pipegravity/main/scripts/install.sh | bash
-```
-
-Install into a team repository (`.agents/plugins/pipegravity/`):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/renatobaccaro/pipegravity/main/scripts/install.sh | bash -s -- --local
-```
-
-### Windows (PowerShell)
-
-```powershell
-irm https://raw.githubusercontent.com/renatobaccaro/pipegravity/main/scripts/install.ps1 | iex
-```
-
-Install into a team repository (`.agents\plugins\pipegravity\`):
-
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/renatobaccaro/pipegravity/main/scripts/install.ps1))) -Local
-```
-
-> Override `PIPEGRAVITY_REPO=<owner>/pipegravity` or `PIPEGRAVITY_VERSION=v0.1.0` to install from a fork or pinned release tag. Every release verifies `SHA256SUMS.txt` before extracting.
+| Workflow | Connected Tools (Auto-Detected) | Experience for Builders |
+| :--- | :--- | :--- |
+| **1. Friendly Launch & Onboarding** | **Built-in Starter Canvas** + Static HTML + 15+ Web Stacks (Vite, Next.js, Astro, SvelteKit, Nuxt, Remix, Angular, Python, Go, Rust, PHP) | Works even in an **empty folder**: welcomes you with plain-English instructions, 1-click starter ideas sent straight to chat, and auto-refreshes when your first page is created. |
+| **2. Visual Preview & `Select`** | Loopback HMR Proxy (`127.0.0.1`) + DOM Inspector | Responsive Desktop / Tablet / Mobile scaling, point-and-click **Select** element-to-chat picker, and hidden-until-needed runtime **Issues** fixer. |
+| **3. Plan & Spec** | **[OpenSpec](https://github.com/Fission-AI/OpenSpec)** (`openspec/`) | Reads active `openspec/changes/*` proposals & live `tasks.md` progress bars (`4/6 tasks`) with 1-click **Build Remaining Tasks** in chat. |
+| **4. Quality & Browser E2E** | **ESLint**, **Biome**, **Oxlint**, **TypeScript (`tsc`)**, **Ruff**, **Vitest/Jest/Pytest**, **Playwright** | 1-click **Verify App** & **Playwright E2E** (`PLAYWRIGHT_BASE_URL` wired automatically); logs stay collapsed when green and auto-expand on failure. |
+| **5. GitHub Collaboration** | **Git** + **GitHub CLI (`gh`)** + **Pre-Stage Secret Scanner** | 1-click **Start Version History**, **↺ History** undo checkpoints, safe **Branches**, **Fork to My GitHub**, **Sync Upstream**, and **Draft / Ready Pull Requests**. |
+| **6. Cloud Publishing** | **Google Cloud Run (`gcloud`)**, **Firebase Hosting / App Hosting**, Vercel, Cloudflare, Netlify, Fly.io, Custom | Auto-wires Firebase preview channels & live deploys, captures live `.run.app` / `.web.app` URLs automatically, and enforces a 2-step Production confirmation guard. |
+| **7. Collaborative GitHub Support** | **Settings (`⚙`) → `Settings | Support | About`** | Clean subtabs to configure your app, ask questions in **GitHub Discussions**, open secret-scrubbed **GitHub Issues**, or submit **Draft Pull Requests** for human-verified releases. |
 
 ---
 
-## Architecture
+## Quick Install (Zero Settings Required)
+
+PipeGravity activates **immediately upon installation** — no editing `mcp_config.json` and no API key prompts.
+
+### Option 1 (Recommended — No Terminal Needed): Paste into Antigravity Chat
+
+Copy and paste into **any Google Antigravity chat conversation**:
+
+> **Install for all your projects on this computer:**
+> ```text
+> Please install the PipeGravity plugin from https://github.com/rbaccaro/pipegravity using its official installer script for my OS, refresh MCP servers, and open PipeGravity for this workspace.
+> ```
+
+> **Or install inside one team repository (`.agents/plugins/pipegravity`) so collaborators who clone or fork your project get PipeGravity automatically:**
+> ```text
+> Please install PipeGravity locally into this project (.agents/plugins/pipegravity) from https://github.com/rbaccaro/pipegravity using --local and open PipeGravity.
+> ```
+
+### Option 2: Antigravity CLI (`agy`) or Marketplace
+
+```bash
+# Install directly from GitHub via Antigravity CLI
+agy plugin install https://github.com/rbaccaro/pipegravity
+```
+
+You can also browse plugins in the Antigravity App (**Plugins → Marketplace** or `antigravity://customizations/marketplaces/antigravity-plugins-partners/plugins/pipegravity`).
+
+### Option 3: One-Line Terminal Installer (macOS, Linux & Windows)
+
+**macOS & Linux:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/install.sh | bash
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/install.ps1 | iex
+```
+
+---
+
+## Friendly Launch & 50/50 Side-by-Side Layout for Non-Tech Builders
+
+1. **Three Easy Ways to Open PipeGravity:**
+   - **In Chat:** Just type *"Open PipeGravity"* (or *"Let's preview my app"*) — Antigravity opens the PipeGravity tab automatically in the right-hand Side Pane.
+   - **From the Side Pane `+` Menu:** Click **`+` → PipeGravity** beside any conversation.
+   - **From the Left Sidebar:** Click **Plugins → PipeGravity** for a full-page workspace view.
+2. **Recommended `50%+` Split Width (or Full-Screen + Floating Chat):**
+   - Drag the vertical divider between **Chat** (left) and **PipeGravity** (right) to **50%–60% width** — Antigravity remembers your preferred split!
+   - Or click Antigravity's **Maximize (`⤢`)** button in the Side Pane header to expand your live preview full-screen while keeping the **floating chat bar** right at the bottom.
+3. **Friendly Starter Canvas (Even in an Empty Folder):**
+   - Opening a brand-new folder? Click **▶ Launch Live Preview** or pick one of the **1-Click Starter Ideas** (*Landing Page*, *Interactive App*, or *Plan My Idea*) right inside the welcome screen. As soon as Antigravity creates `index.html`, your live preview updates automatically!
+
+---
+
+## Streamlined Interface (`Preview | Ship` + Clean Subtabs)
+
+- **Top Command Bar:** Switch workspaces or Git branches via the **`project · branch`** pill, toggle **`Preview | Ship`**, open **`↺` Version History**, or open **`⚙` Settings, Support & About**.
+- **`⚙` Drawer with Clean Subtabs (Zero Clutter):**
+  - **`Settings`** → **`General` | `Checks` | `Cloud` | `Env`** subtabs (100% manually editable or chat-configurable via `configure_pipegravity`, exportable to `.pipegravity.json`).
+  - **`Support`** → **`Report / Idea (Issue)` | `Submit Fix (PR)`** subtabs — always routed cleanly to GitHub (`Discussions`, `Issues`, or `Draft PRs`).
+  - **`About`** → Version, privacy guarantees, author (`@rbaccaro`), and `GNU AGPLv3` license details.
+
+---
+
+## Human-in-the-Loop Collaborative Agentic Workflow
+
+PipeGravity uses a safe, 5-stage **Agentic + Human-Verified** open-source workflow on GitHub:
+
+1. **Intake (`triage`):** Users submit questions in [Discussions](https://github.com/rbaccaro/pipegravity/discussions) or sanitized bug/feature reports as [GitHub Issues](https://github.com/rbaccaro/pipegravity/issues) directly from `⚙ → Support`.
+2. **Human Triage Gate (`agent-ready`):** The maintainer (`@rbaccaro`) reviews new issues for alignment with PipeGravity's **Agnostic & Additive** design rules before applying `agent-ready` (blocking prompt injection from unreviewed public issues).
+3. **Agentic Draft PR:** Approved `agent-ready` issues (or contributor fixes) are implemented on isolated branches, verified via `npm run verify`, and opened as **Draft Pull Requests**.
+4. **Deterministic CI + Reproducible Bundle Gate:** Every PR runs across Ubuntu, macOS, and Windows (Node 20 & 22), verifying `0` runtime npm dependencies, `AGPL-3.0-only` SPDX headers, strict Marketplace manifest rules, and byte-identical `ui/app.html` build reproducibility.
+5. **Human Test & Release:** `@rbaccaro` test-drives the PR locally (`npm run maint:test-pr -- <PR#>`), approves/merges (`CODEOWNERS`), and cuts the signed/checksummed GitHub Release (`npm run maint:release -- <X.Y.Z>`).
+
+---
+
+## Architecture & Security
 
 ```mermaid
 flowchart LR
-  subgraph Host["Google Antigravity Host"]
-    Agent["Agent Conversation"]
-    Pane["Side Pane / Global View\nui://pipegravity/app.html"]
+  subgraph Host["Google Antigravity"]
+    Agent["Agent Chat"]
+    Pane["Side Pane / Sidebar UI\nPreview | Ship + Subtab Drawers"]
   end
 
-  subgraph Plugin["PipeGravity Plugin (Zero Runtime node_modules)"]
-    MCP["MCP Stdio Server\nmcp/server.mjs (Node >= 20)"]
-    Proxy["Local Bridge Proxy\n127.0.0.1:45678..45682\nHTML Bridge + WS HMR"]
-    Scanner["Secret Scanner &\nKey-Only Env Doctor"]
+  subgraph Plugin["PipeGravity (Zero Runtime node_modules)"]
+    MCP["MCP Stdio Server\nmcp/server.mjs"]
+    Proxy["127.0.0.1 HMR Proxy\n+ Friendly Starter Canvas"]
+    Connectors["OpenSpec · Lint · Playwright\nGitHub · Cloud Run · Firebase"]
+    Guard["Secret Scanner &\nKey-Only Env Doctor"]
   end
 
-  subgraph Workspace["Active Project Workspace"]
-    Dev["Vite / Next / Astro /\nPython / Go Dev Server"]
-    Git["Git Checkpoints &\n5-Gate Pipeline"]
-  end
-
-  Agent <-->|"open_pipegravity({ workspacePath })"| MCP
-  Pane <-->|"app.callServerTool / postMessage"| MCP
-  Pane -->|"updateModelContext / sendMessage"| Agent
+  Agent <-->|"open_pipegravity / configure_pipegravity"| MCP
+  Pane <-->|"callServerTool / updateModelContext / sendMessage"| MCP
   Pane <-->|"iframe + __pipegravity_bridge__"| Proxy
-  Proxy <-->|"HTTP + WebSocket HMR"| Dev
-  MCP --> Scanner
-  MCP --> Git
+  MCP --> Connectors
+  MCP --> Guard
 ```
 
-### Dynamic Workspace & Stack Auto-Detection
-
-PipeGravity contains zero hardcoded paths, ports, or URLs. It resolves the active workspace in priority order:
-1. `workspacePath` passed to `open_pipegravity({ workspacePath })` (guided automatically by the bundled `skills/pipegravity/SKILL.md` skill) or chosen in the UI Workspace Switcher
-2. MCP `roots/list` negotiation + live `notifications/roots/list_changed` updates
-3. Ancestor repository root when installed inside `<repo>/.agents/plugins/pipegravity/`
-4. Persisted per-user state in `~/.gemini/config/.pipegravity-state.json`
-
-From the resolved workspace, PipeGravity inspects `.pipegravity.json`, `package.json` + lockfiles (`npm`, `pnpm`, `yarn`, `bun`), `vite.config.*`, `next.config.*`, `astro.config.*`, `pyproject.toml`, and `go.mod` to configure dev commands, ports, and release gates automatically.
+- **Zero Runtime Dependencies:** Runs purely on Node.js (`>= 20`) built-in `node:*` modules; single-file UI bundle (`< 500 KiB`).
+- **Loopback-Only (`127.0.0.1`):** Preview proxy and static HTML server never bind to `0.0.0.0`.
+- **Zero-Secret Exposure:** Env Doctor checks variable **names** only; Pre-Stage Secret Scanner blocks `.env*`, private keys, `service-account*.json`, and live token prefixes (`sk-ant-`, `sk-proj-`, `sk-live-`, `AIzaSy`, `ghp_`, `github_pat_`, `ya29.`, `PRIVATE KEY`) before `git add`.
 
 ---
 
-## Optional `.pipegravity.json` Configuration Spec
-
-Click **Export `.pipegravity.json`** in **Tools → Settings (⚙)** to check non-secret team defaults into your repository:
-
-```json
-{
-  "$schema": "https://pipegravity.dev/schema/v0.1.json",
-  "projectName": "my-web-service",
-  "devCommand": "pnpm run dev",
-  "devPort": 5173,
-  "stageUrl": "https://stage.example.com",
-  "prodUrl": "https://example.com",
-  "gates": {
-    "fastCheck": "pnpm run typecheck && pnpm run lint",
-    "fullVerify": "pnpm test && pnpm run build",
-    "deployStage": "pnpm run deploy:stage",
-    "deployStageFast": "pnpm run deploy:stage -- --skip-verify",
-    "stageE2e": "pnpm run test:e2e",
-    "gitSync": "",
-    "deployProd": "pnpm run deploy:prod",
-    "rollbackProd": "pnpm run rollback:prod"
-  }
-}
-```
-
----
-
-## Building & Verifying From Source
+## Building & Validating From Source
 
 ```bash
-git clone https://github.com/renatobaccaro/pipegravity.git
+git clone https://github.com/rbaccaro/pipegravity.git
 cd pipegravity
 npm install
 npm run verify
-# Install the freshly built archive locally:
-bash scripts/install.sh --archive dist/pipegravity.zip
+# Optional Antigravity CLI validation:
+agy plugin validate .
+agy plugin validate --strict dist/pipegravity
 ```
 
 ---
@@ -135,4 +149,5 @@ bash scripts/install.sh --archive dist/pipegravity.zip
 
 PipeGravity is free and open-source software licensed under the **GNU Affero General Public License v3.0 only** (`SPDX-License-Identifier: AGPL-3.0-only`). See [LICENSE](./LICENSE) for the full verbatim license text.
 
-Using PipeGravity locally or in CI to develop, preview, test, and deploy your own proprietary or open-source applications does **not** affect the license of your applications; modifications to PipeGravity itself (including hosted network deployments of modified PipeGravity builds) must remain available under GNU AGPLv3.
+- **Your apps keep their own license:** Using PipeGravity to preview, test, checkpoint, or deploy your own proprietary or commercial applications **never** places AGPLv3 obligations on your applications.
+- **Open improvements stay open:** Modifications or hosted network deployments of PipeGravity itself remain free and open-source under GNU AGPLv3.

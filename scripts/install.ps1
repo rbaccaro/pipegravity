@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 <#
 .SYNOPSIS
-  PipeGravity One-Line Installer for Windows PowerShell
+  PipeGravity Zero-Settings Installer for Windows PowerShell
 .EXAMPLE
-  irm https://raw.githubusercontent.com/<owner>/pipegravity/main/scripts/install.ps1 | iex
+  irm https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/install.ps1 | iex
   .\scripts\install.ps1 -Local
 #>
 param(
   [switch]$Local,
-  [string]$Repo = $(if ($env:PIPEGRAVITY_REPO) { $env:PIPEGRAVITY_REPO } else { 'renatobaccaro/pipegravity' }),
+  [string]$Repo = $(if ($env:PIPEGRAVITY_REPO) { $env:PIPEGRAVITY_REPO } else { 'rbaccaro/pipegravity' }),
   [string]$Version = $(if ($env:PIPEGRAVITY_VERSION) { $env:PIPEGRAVITY_VERSION } else { 'latest' }),
+  [string]$Branch = $(if ($env:PIPEGRAVITY_BRANCH) { $env:PIPEGRAVITY_BRANCH } else { 'main' }),
   [string]$Archive = ''
 )
 
@@ -32,6 +33,7 @@ New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 try {
   $ZipPath = Join-Path $TmpDir 'pipegravity.zip'
   $SumsPath = Join-Path $TmpDir 'SHA256SUMS.txt'
+  $UsedBranchFallback = $false
 
   if ($Archive -ne '') {
     Copy-Item -Path $Archive -Destination $ZipPath -Force
@@ -46,11 +48,18 @@ try {
       "https://github.com/$Repo/releases/download/$Version"
     }
     Write-Host "==> Downloading PipeGravity from $BaseUrl/pipegravity.zip ..."
-    Invoke-WebRequest -Uri "$BaseUrl/pipegravity.zip" -OutFile $ZipPath -UseBasicParsing
-    Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+    try {
+      Invoke-WebRequest -Uri "$BaseUrl/pipegravity.zip" -OutFile $ZipPath -UseBasicParsing
+      Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+    } catch {
+      Write-Host "==> No release archive found yet; downloading self-contained repository snapshot ($Branch)..."
+      $UsedBranchFallback = $true
+      $BranchUrl = "https://codeload.github.com/$Repo/zip/refs/heads/$Branch"
+      Invoke-WebRequest -Uri $BranchUrl -OutFile $ZipPath -UseBasicParsing
+    }
   }
 
-  if (Test-Path $SumsPath) {
+  if ((-not $UsedBranchFallback) -and (Test-Path $SumsPath)) {
     $SumsLine = Get-Content $SumsPath | Where-Object { $_ -match '\s+pipegravity\.zip$' } | Select-Object -First 1
     if (-not $SumsLine) {
       throw 'pipegravity.zip entry missing from SHA256SUMS.txt'
@@ -63,8 +72,18 @@ try {
     Write-Host "==> Verified SHA-256 checksum ($ActualHash)"
   }
 
-  $StageDir = Join-Path $TmpDir 'extracted'
-  Expand-Archive -Path $ZipPath -DestinationPath $StageDir -Force
+  $RawExtract = Join-Path $TmpDir 'raw'
+  Expand-Archive -Path $ZipPath -DestinationPath $RawExtract -Force
+
+  $StageDir = $RawExtract
+  if (-not (Test-Path (Join-Path $RawExtract 'plugin.json'))) {
+    $SubDir = Get-ChildItem -Path $RawExtract -Directory | Select-Object -First 1
+    if ($SubDir -and (Test-Path (Join-Path $SubDir.FullName 'plugin.json'))) {
+      $StageDir = $SubDir.FullName
+    } else {
+      throw 'Extracted archive does not contain a valid PipeGravity plugin.json.'
+    }
+  }
 
   if (Test-Path $TargetDir) {
     Remove-Item -Path $TargetDir -Recurse -Force
@@ -72,8 +91,28 @@ try {
   New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
   Copy-Item -Path (Join-Path $StageDir '*') -Destination $TargetDir -Recurse -Force
 
+  foreach ($DevOnly in @('.git', '.github', 'tests', 'dist', 'node_modules')) {
+    $Candidate = Join-Path $TargetDir $DevOnly
+    if (Test-Path $Candidate) {
+      Remove-Item -Path $Candidate -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  if ($env:ANTIGRAVITY_CSRF_TOKEN) {
+    $LsAddr = if ($env:ANTIGRAVITY_LS_ADDRESS) { $env:ANTIGRAVITY_LS_ADDRESS } else { 'localhost:5387' }
+    try {
+      Invoke-RestMethod -Method Post `
+        -Uri "http://$LsAddr/exa.language_server_pb.LanguageServerService/RefreshMcpServers" `
+        -ContentType 'application/json' `
+        -Headers @{ 'x-codeium-csrf-token' = $env:ANTIGRAVITY_CSRF_TOKEN } `
+        -Body '{"serverName":"pipegravity_pipegravity"}' | Out-Null
+    } catch {
+      # ignore if host language server is unreachable
+    }
+  }
+
   Write-Host "==> Installed PipeGravity cleanly into: $TargetDir"
-  Write-Host "==> Open Google Antigravity and launch PipeGravity from the Side Pane (+) menu or Left Sidebar!"
+  Write-Host "==> Ready immediately (zero Settings required): open from the Side Pane (+) menu, Left Sidebar, or ask in chat: 'Open PipeGravity'!"
 } finally {
   if (Test-Path $TmpDir) {
     Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue

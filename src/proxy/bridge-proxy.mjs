@@ -323,33 +323,163 @@ export function injectBridgeIntoHtml(html) {
   return `${html}\n${snippet}`;
 }
 
-function buildStandbyHtml(targetPort) {
+function escapeStandbyHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export function buildStandbyHtml(targetPort, context = {}) {
+  const projName = escapeStandbyHtml(context?.projectName || 'Your Project');
+  const isStarter = context?.framework === 'starter';
+  const headline = isStarter
+    ? `Welcome! Let's build ${projName}`
+    : `${projName} is ready to preview`;
+  const leadCopy = isStarter
+    ? 'No coding or setup needed. Click Launch Live Preview below or pick a starter idea to tell Antigravity what to create first.'
+    : 'See your app live alongside chat, click any element on screen to customize it in plain English, and save safe checkpoints anytime.';
+
   return `<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
-  <title>PipeGravity Standby</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PipeGravity · Welcome</title>
   <style>
+    :root {
+      --bg: #0b1120; --card: #131c2e; --muted: #1b263b;
+      --text: #f8fafc; --sub: #94a3b8; --border: rgba(148, 163, 184, 0.2);
+      --accent: #2563eb; --accent-hover: #1d4ed8;
+    }
+    html[data-theme="light"] {
+      --bg: #f8fafc; --card: #ffffff; --muted: #f1f5f9;
+      --text: #0f172a; --sub: #475569; --border: rgba(15, 23, 42, 0.12);
+    }
+    * { box-sizing: border-box; }
     body {
-      margin: 0; min-height: 100vh; display: grid; place-items: center;
-      font-family: system-ui, -apple-system, sans-serif;
-      background: #0f172a; color: #e2e8f0; text-align: center; padding: 24px;
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+      background: var(--bg); color: var(--text); padding: 20px;
     }
     .card {
-      max-width: 380px; padding: 24px; border-radius: 12px;
-      background: rgba(30, 41, 59, 0.75); border: 1px solid rgba(148, 163, 184, 0.2);
+      width: 100%; max-width: 580px; padding: 26px 24px; border-radius: 16px;
+      background: var(--card); border: 1px solid var(--border);
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.26); text-align: left;
     }
-    h2 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
-    p { margin: 0; font-size: 13px; color: #94a3b8; line-height: 1.5; }
-    code { color: #60a5fa; font-family: ui-monospace, monospace; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+      border-radius: 999px; font-size: 11.5px; font-weight: 600;
+      background: rgba(37, 99, 235, 0.15); color: #60a5fa; margin-bottom: 12px;
+    }
+    html[data-theme="light"] .badge { color: #2563eb; }
+    h2 { margin: 0 0 8px; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+    p.lead { margin: 0 0 18px; font-size: 13.5px; color: var(--sub); line-height: 1.55; }
+    .hero-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 20px; }
+    .start-btn {
+      appearance: none; border: none; border-radius: 10px; padding: 10px 18px;
+      background: var(--accent); color: #fff; font: 600 13.5px/1.2 inherit;
+      cursor: pointer; transition: background 120ms ease, transform 100ms ease;
+      box-shadow: 0 4px 14px rgba(37, 99, 235, 0.35);
+    }
+    .start-btn:hover { background: var(--accent-hover); transform: translateY(-1px); }
+    .start-btn:disabled { opacity: 0.65; cursor: wait; transform: none; }
+    .hint-tag { font-size: 11.5px; color: var(--sub); }
+    .section-label {
+      font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;
+      color: var(--sub); margin-bottom: 8px;
+    }
+    .starters {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 8px; margin-bottom: 18px;
+    }
+    .starter-card {
+      appearance: none; border: 1px solid var(--border); background: var(--muted);
+      color: var(--text); border-radius: 10px; padding: 10px 11px; text-align: left;
+      cursor: pointer; display: flex; flex-direction: column; gap: 3px;
+      transition: border-color 130ms ease, background 130ms ease;
+    }
+    .starter-card:hover { border-color: var(--accent); }
+    .starter-card strong { font-size: 12.5px; font-weight: 600; }
+    .starter-card span { font-size: 11px; color: var(--sub); line-height: 1.35; }
+    .onboarding {
+      border-top: 1px solid var(--border); padding-top: 14px;
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px;
+    }
+    .step-box strong { display: block; font-size: 12px; margin-bottom: 3px; }
+    .step-box span { display: block; font-size: 11.5px; color: var(--sub); line-height: 1.4; }
   </style>
 </head>
 <body>
-  <div class="card">
-    <h2>Dev Server Not Listening Yet</h2>
-    <p>Start the preview server on port <code>${Number(targetPort) || 0}</code> using the <strong>Start Preview</strong> button above.</p>
+  <div class="card" data-target-port="${Number(targetPort) || 0}">
+    <div class="badge">✨ Visual Builder &amp; Release Workspace</div>
+    <h2>${headline}</h2>
+    <p class="lead">${leadCopy}</p>
+
+    <div class="hero-actions">
+      <button id="pg-standby-start" class="start-btn" type="button">▶ Launch Live Preview</button>
+      <span class="hint-tag">Zero terminal commands needed</span>
+    </div>
+
+    <div class="section-label">New here? Click an idea to start building in chat</div>
+    <div class="starters">
+      <button class="starter-card" type="button" data-starter-prompt="Create a modern, responsive landing page with a clear headline, 3 feature highlights, and a call-to-action button, then start Live Preview so we can customize it visually.">
+        <strong>✨ Landing Page</strong>
+        <span>Headline, features &amp; call-to-action</span>
+      </button>
+      <button class="starter-card" type="button" data-starter-prompt="Create a clean interactive web app with sample cards, search/filter buttons, and responsive layout, then open it in Live Preview.">
+        <strong>🧩 Interactive App</strong>
+        <span>Cards, filters &amp; live controls</span>
+      </button>
+      <button class="starter-card" type="button" data-starter-prompt="Help me plan my app idea step-by-step in plain English with a simple OpenSpec checklist before we start building.">
+        <strong>📋 Plan My Idea</strong>
+        <span>Simple step-by-step feature plan</span>
+      </button>
+    </div>
+
+    <div class="onboarding">
+      <div class="step-box">
+        <strong>1. Widen to 50%+ Split</strong>
+        <span>Drag the left divider wider (or click Maximize ⤢ above for full screen + floating chat).</span>
+      </div>
+      <div class="step-box">
+        <strong>2. Click "Select" to Edit</strong>
+        <span>Point at any button, card, or text in your preview and tell Chat what to change.</span>
+      </div>
+      <div class="step-box">
+        <strong>3. Save &amp; Publish Safely</strong>
+        <span>Use ↺ for instant undo points, and Ship to save to GitHub or publish live.</span>
+      </div>
+    </div>
   </div>
   ${buildBridgeClientScript()}
+  <script>
+    (function () {
+      var btn = document.getElementById('pg-standby-start');
+      if (btn) {
+        btn.addEventListener('click', function () {
+          btn.textContent = 'Starting Live Preview…';
+          btn.disabled = true;
+          try {
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage({ source: '__pipegravity_bridge__', type: 'request-start-preview' }, '*');
+            }
+          } catch (_) {}
+        });
+      }
+      document.querySelectorAll('[data-starter-prompt]').forEach(function (card) {
+        card.addEventListener('click', function () {
+          var prompt = card.getAttribute('data-starter-prompt') || '';
+          try {
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage({ source: '__pipegravity_bridge__', type: 'starter-prompt', prompt: prompt }, '*');
+            }
+          } catch (_) {}
+        });
+      });
+    })();
+  </script>
 </body>
 </html>`;
 }
@@ -382,11 +512,13 @@ function sanitizeUpstreamHeaders(rawHeaders) {
  *
  * @param {{
  *   getTargetPort?: () => number,
+ *   getProjectContext?: () => { projectName?: string, framework?: string },
  *   preferredPorts?: number[]
  * }} [options]
  */
 export async function createBridgeProxy({
   getTargetPort,
+  getProjectContext,
   preferredPorts = CANDIDATE_BRIDGE_PORTS,
 } = {}) {
   const bridgePort = await findAvailablePort(preferredPorts);
@@ -396,7 +528,8 @@ export async function createBridgeProxy({
     const upstreamHost = await probeLocalPort(targetPort, 300);
 
     if (!upstreamHost) {
-      const body = Buffer.from(buildStandbyHtml(targetPort), 'utf8');
+      const ctx = getProjectContext?.() || {};
+      const body = Buffer.from(buildStandbyHtml(targetPort, ctx), 'utf8');
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'content-length': String(body.length),
@@ -449,7 +582,8 @@ export async function createBridgeProxy({
     );
 
     upstreamReq.on('error', () => {
-      const body = Buffer.from(buildStandbyHtml(targetPort), 'utf8');
+      const ctx = getProjectContext?.() || {};
+      const body = Buffer.from(buildStandbyHtml(targetPort, ctx), 'utf8');
       if (!res.headersSent) {
         res.writeHead(502, {
           'content-type': 'text/html; charset=utf-8',

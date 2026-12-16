@@ -46,6 +46,18 @@ jobs:
       - name: Build single-file MCP App UI & plugin bundle
         run: npm run build
 
+      - name: Verify committed ui/app.html matches fresh build from src/ui/
+        if: runner.os == 'Linux'
+        run: |
+          if ! git diff --quiet -- ui/app.html; then
+            echo "::error::ui/app.html does not match a fresh build of src/ui/. Run 'npm run build' and commit the updated ui/app.html."
+            git status --short ui/app.html
+            exit 1
+          fi
+
+      - name: Strict Antigravity plugin & Marketplace manifest validation
+        run: npm run validate:plugin
+
       - name: Verify AGPL-3.0-only LICENSE, SPDX headers & bundle budget (< 2 MiB)
         run: npm run check:license
 

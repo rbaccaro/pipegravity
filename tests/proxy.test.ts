@@ -2,7 +2,7 @@
 import http from 'node:http';
 import net from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createBridgeProxy } from '../src/proxy/bridge-proxy.mjs';
+import { buildStandbyHtml, createBridgeProxy } from '../src/proxy/bridge-proxy.mjs';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -122,5 +122,14 @@ describe('Local HMR Bridge Reverse Proxy', () => {
 
     expect(echoed).toContain('101 Switching Protocols');
     expect(echoed).toContain('echo:vite-hmr-ping');
+  });
+
+  it('renders a welcoming, non-technical onboarding HTML page with 50%+ split tip and 1-click starter prompts', () => {
+    const html = buildStandbyHtml(4173, { projectName: 'cozy-bakery', framework: 'starter' });
+    expect(html).toContain('cozy-bakery');
+    expect(html).toContain('Launch Live Preview');
+    expect(html).toContain('data-starter-prompt=');
+    expect(html).toContain('50%+');
+    expect(html).toContain('window.__pipegravity_bridge__');
   });
 });

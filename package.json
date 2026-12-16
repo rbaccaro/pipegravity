@@ -1,17 +1,20 @@
 {
   "name": "pipegravity",
-  "version": "0.1.0",
-  "description": "Open-source (AGPLv3) Lovable-style visual preview, element inspector, console error fixer, git checkpoints, env doctor, and 5-gate release pipeline plugin for Google Antigravity.",
+  "version": "0.2.0",
+  "description": "Open-source (AGPLv3) streamlined HMR live preview, visual element selector, OpenSpec planner, Lint & Playwright checks, GitHub collaboration, and Google Cloud / Firebase publishing plugin for Google Antigravity.",
   "license": "AGPL-3.0-only",
   "type": "module",
-  "author": "Renato Baccaro",
+  "author": {
+    "name": "Renato Baccaro",
+    "url": "https://github.com/rbaccaro"
+  },
   "repository": {
     "type": "git",
-    "url": "https://github.com/renatobaccaro/pipegravity.git"
+    "url": "https://github.com/rbaccaro/pipegravity.git"
   },
-  "homepage": "https://github.com/renatobaccaro/pipegravity#readme",
+  "homepage": "https://github.com/rbaccaro/pipegravity#readme",
   "bugs": {
-    "url": "https://github.com/renatobaccaro/pipegravity/issues"
+    "url": "https://github.com/rbaccaro/pipegravity/issues"
   },
   "engines": {
     "node": ">=20.0.0"
@@ -20,11 +23,15 @@
     "build": "node scripts/build.mjs",
     "package": "node scripts/package-release.mjs",
     "lint": "node scripts/lint.mjs",
+    "validate:plugin": "node scripts/validate-plugin.mjs",
     "check:license": "node scripts/check-license.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "verify": "npm run lint && npm run typecheck && npm run build && npm run check:license && npm test && npm run package"
+    "verify": "npm run lint && npm run typecheck && npm run build && npm run validate:plugin && npm run check:license && npm test && npm run package",
+    "maint:triage": "node scripts/maintainer.mjs triage",
+    "maint:test-pr": "node scripts/maintainer.mjs test-pr",
+    "maint:release": "node scripts/maintainer.mjs release"
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "^1.2.2",

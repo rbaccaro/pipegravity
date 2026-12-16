@@ -1,0 +1,103 @@
+name: Agentic Draft PR Builder (Maintainer-Gated)
+
+# SECURITY INVARIANT:
+# Never trigger an AI coding agent on raw unreviewed public issues (prompt-injection risk).
+# This workflow runs ONLY when the human repository owner (@rbaccaro) reviews an Issue
+# and explicitly applies the `agent-ready` label.
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  draft-pr:
+    name: Build Agnostic Fix & Open Draft PR
+    runs-on: ubuntu-latest
+    if: github.event.label.name == 'agent-ready' && github.actor == 'rbaccaro'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check configured AI Builder Provider
+        id: provider
+        env:
+          HAS_GEMINI: ${{ secrets.GEMINI_API_KEY != '' }}
+          HAS_CLAUDE: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+        run: |
+          if [[ "${HAS_GEMINI}" == "true" ]]; then
+            echo "mode=gemini" >> "$GITHUB_OUTPUT"
+          elif [[ "${HAS_CLAUDE}" == "true" ]]; then
+            echo "mode=claude" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=local_antigravity" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Marked \`agent-ready\` — Ready for Maintainer Antigravity Build"
+              echo ""
+              echo "No cloud \`GEMINI_API_KEY\` or \`ANTHROPIC_API_KEY\` secret is configured on GitHub Actions, so you can build this issue with **zero extra cloud API keys** directly inside Google Antigravity:"
+              echo ""
+              echo "\`\`\`bash"
+              echo "npm run maint:triage"
+              echo "\`\`\`"
+              echo "*(Or add \`GEMINI_API_KEY\` or \`ANTHROPIC_API_KEY\` in GitHub Repository Secrets to enable headless cloud Draft PR builds.)*"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Install dependencies & run baseline verification
+        if: steps.provider.outputs.mode != 'local_antigravity'
+        run: |
+          git config --global user.name "PipeGravity Builder Bot"
+          git config --global user.email "bot@pipegravity.local"
+          npm ci
+          npm run verify
+
+      - name: Author agnostic implementation & tests
+        if: steps.provider.outputs.mode != 'local_antigravity'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          MODE: ${{ steps.provider.outputs.mode }}
+        run: |
+          BRANCH="agent/issue-${ISSUE_NUMBER}"
+          git checkout -b "${BRANCH}"
+          PROMPT="Implement GitHub Issue #${ISSUE_NUMBER} (${ISSUE_TITLE}) in PipeGravity strictly obeying AGENTS.md: 100% project/stack-agnostic, purely additive, zero external npm runtime dependencies in mcp/ src/server/ src/proxy/, SPDX-License-Identifier: AGPL-3.0-only headers, add/update Vitest tests, and run 'npm run verify' so ui/app.html is rebuilt and all checks pass.\n\nIssue details:\n${ISSUE_BODY}"
+          if [[ "${MODE}" == "gemini" ]]; then
+            npx -y @google/gemini-cli --yolo -p "${PROMPT}"
+          else
+            npx -y @anthropic-ai/claude-code -p "${PROMPT}" --allowedTools "Edit,Write,Read,Bash"
+          fi
+          # Mandatory deterministic verification gate before opening Draft PR
+          npm run verify
+
+      - name: Push branch & open Draft Pull Request for Human Review
+        if: steps.provider.outputs.mode != 'local_antigravity'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+        run: |
+          if [[ -z "$(git status --porcelain)" ]]; then
+            echo "No file changes produced by builder agent."
+            exit 0
+          fi
+          BRANCH="agent/issue-${ISSUE_NUMBER}"
+          git add -A
+          git commit -m "feat: resolve #${ISSUE_NUMBER} (${ISSUE_TITLE})"
+          git push -u origin "${BRANCH}"
+          gh pr create \
+            --draft \
+            --title "Draft: ${ISSUE_TITLE} (#${ISSUE_NUMBER})" \
+            --body "Automated agnostic Draft PR for #${ISSUE_NUMBER}.\n\nCloses #${ISSUE_NUMBER}\n\n### Human Test-Drive\n\`\`\`bash\nnpm run maint:test-pr -- <PR_NUMBER>\n\`\`\`"

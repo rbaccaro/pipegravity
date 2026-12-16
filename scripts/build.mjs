@@ -8,6 +8,7 @@ import * as esbuild from 'esbuild';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const DIST_PLUGIN = path.join(ROOT, 'dist', 'pipegravity');
+const ROOT_UI_DIR = path.join(ROOT, 'ui');
 
 function copyDirRecursive(srcDir, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
@@ -26,6 +27,7 @@ async function build() {
   fs.rmSync(DIST_PLUGIN, { recursive: true, force: true });
   fs.mkdirSync(path.join(DIST_PLUGIN, 'ui'), { recursive: true });
   fs.mkdirSync(path.join(DIST_PLUGIN, 'mcp'), { recursive: true });
+  fs.mkdirSync(ROOT_UI_DIR, { recursive: true });
 
   // 1. Bundle TypeScript MCP App UI into a single self-contained HTML file (< 2 MiB)
   const bundleResult = await esbuild.build({
@@ -51,18 +53,20 @@ async function build() {
     .replace('<!-- __PG_INLINE_STYLES__ -->', () => `<style>\n${cssCode}\n</style>`)
     .replace('<!-- __PG_INLINE_SCRIPT__ -->', () => `<script>\n${jsCode}\n</script>`);
 
-  const outHtmlPath = path.join(DIST_PLUGIN, 'ui', 'app.html');
-  fs.writeFileSync(outHtmlPath, finalHtml, 'utf8');
-
   const htmlBytes = Buffer.byteLength(finalHtml, 'utf8');
   const maxBytes = 2 * 1024 * 1024;
   if (htmlBytes >= maxBytes) {
     throw new Error(
-      `UI bundle ${outHtmlPath} (${htmlBytes} bytes) exceeds 2 MiB budget (${maxBytes} bytes).`,
+      `UI bundle (${htmlBytes} bytes) exceeds 2 MiB budget (${maxBytes} bytes).`,
     );
   }
 
-  // 2. Copy zero-dependency Node ESM server + proxy modules
+  // Write UI bundle to both repo root `ui/app.html` (for direct GitHub / Marketplace / CLI installs)
+  // and `dist/pipegravity/ui/app.html` (for slim GitHub Release zip archives)
+  fs.writeFileSync(path.join(ROOT_UI_DIR, 'app.html'), finalHtml, 'utf8');
+  fs.writeFileSync(path.join(DIST_PLUGIN, 'ui', 'app.html'), finalHtml, 'utf8');
+
+  // 2. Copy zero-dependency Node ESM server + proxy modules into slim dist bundle
   copyDirRecursive(
     path.join(ROOT, 'src', 'server'),
     path.join(DIST_PLUGIN, 'mcp', 'server'),
@@ -71,24 +75,25 @@ async function build() {
     path.join(ROOT, 'src', 'proxy'),
     path.join(DIST_PLUGIN, 'mcp', 'proxy'),
   );
+  fs.copyFileSync(
+    path.join(ROOT, 'mcp', 'server.mjs'),
+    path.join(DIST_PLUGIN, 'mcp', 'server.mjs'),
+  );
+  fs.chmodSync(path.join(DIST_PLUGIN, 'mcp', 'server.mjs'), 0o755);
+  fs.chmodSync(path.join(ROOT, 'mcp', 'server.mjs'), 0o755);
 
-  const entryMjs = [
-    '#!/usr/bin/env node',
-    '// SPDX-License-Identifier: AGPL-3.0-only',
-    "import './server/server.mjs';",
-    '',
-  ].join('\n');
-  const entryPath = path.join(DIST_PLUGIN, 'mcp', 'server.mjs');
-  fs.writeFileSync(entryPath, entryMjs, { encoding: 'utf8', mode: 0o755 });
-
-  // 3. Copy plugin manifest, MCP config, SVG logo, bundled skill, and AGPLv3 LICENSE
-  copyDirRecursive(path.join(ROOT, 'plugin'), DIST_PLUGIN);
-  if (fs.existsSync(path.join(ROOT, 'LICENSE'))) {
-    fs.copyFileSync(path.join(ROOT, 'LICENSE'), path.join(DIST_PLUGIN, 'LICENSE'));
+  // 3. Copy root plugin manifest, MCP config, SVG logo, bundled skills, README, and AGPLv3 LICENSE
+  for (const rootFile of ['plugin.json', 'mcp_config.json', 'LICENSE', 'README.md']) {
+    const srcFile = path.join(ROOT, rootFile);
+    if (fs.existsSync(srcFile)) {
+      fs.copyFileSync(srcFile, path.join(DIST_PLUGIN, rootFile));
+    }
   }
+  copyDirRecursive(path.join(ROOT, 'assets'), path.join(DIST_PLUGIN, 'assets'));
+  copyDirRecursive(path.join(ROOT, 'skills'), path.join(DIST_PLUGIN, 'skills'));
 
   console.log(
-    `[PipeGravity] Built dist/pipegravity/ (ui/app.html: ${(htmlBytes / 1024).toFixed(1)} KiB)`,
+    `[PipeGravity] Built ui/app.html + dist/pipegravity/ (ui/app.html: ${(htmlBytes / 1024).toFixed(1)} KiB)`,
   );
 }
 

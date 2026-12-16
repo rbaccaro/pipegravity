@@ -3,6 +3,7 @@
 export interface GateCommands {
   fastCheck: string;
   fullVerify: string;
+  e2eTest: string;
   deployStage: string;
   deployStageFast: string;
   stageE2e: string;
@@ -11,15 +12,67 @@ export interface GateCommands {
   rollbackProd: string;
 }
 
+export interface EcosystemSnapshot {
+  linters: string[];
+  playwright: {
+    configured: boolean;
+    configFile: string | null;
+    reportUri: string | null;
+  };
+  unitTest: {
+    configured: boolean;
+    tool: string | null;
+  };
+  cloud: {
+    activeProvider: string;
+    providerLabel: string;
+    gcloud: {
+      installed: boolean;
+      projectId: string;
+      hasCloudRunConfig: boolean;
+    };
+    firebase: {
+      configured: boolean;
+      projectId: string;
+      hasHosting: boolean;
+      hasAppHosting: boolean;
+    };
+    backends: string[];
+  };
+}
+
+export interface OpenSpecChangeItem {
+  id: string;
+  title: string;
+  tasksDone: number;
+  tasksTotal: number;
+  proposalUri: string | null;
+  designUri: string | null;
+  tasksUri: string | null;
+}
+
+export interface OpenSpecSnapshot {
+  initialized: boolean;
+  dirName: string | null;
+  cliAvailable: boolean;
+  validateCommand: string;
+  specsCount: number;
+  activeChanges: OpenSpecChangeItem[];
+}
+
 export interface DetectedStack {
   projectName: string;
   framework: string;
   packageManager: string;
   hasConfigFile: boolean;
+  configFilePath?: string;
+  configFileUri?: string;
   devCommand: string;
   devPort: number;
+  baseBranch: string;
   stageUrl: string;
   prodUrl: string;
+  ecosystem: EcosystemSnapshot;
   gates: GateCommands;
 }
 
@@ -31,24 +84,35 @@ export interface ChangedFileItem {
 
 export interface GitSnapshot {
   isRepo: boolean;
+  hasGitIdentity: boolean;
+  gitUserName: string;
+  gitUserEmail: string;
   branch: string;
+  defaultBranch: string;
+  localBranches: string[];
   dirtyCount: number;
   aheadCount: number;
   behindCount: number;
   headCommit: string;
   remoteUrl: string;
+  upstreamUrl: string;
+  isFork: boolean;
+  ghInstalled: boolean;
   ghAuthenticated: boolean;
+  ghLogin: string;
   changedFiles: ChangedFileItem[];
 }
 
 export interface PreviewInfo {
   running: boolean;
   managedByPlugin: boolean;
+  builtinStatic: boolean;
   devPort: number;
   devCommand: string;
   directUrl: string;
   bridgePort: number;
   bridgeUrl: string;
+  startupError: string;
 }
 
 export interface EnvDoctorReport {
@@ -81,20 +145,74 @@ export interface ActiveRun {
   logTail: string;
 }
 
+export interface DiagnosticEntry {
+  fingerprint: string;
+  category: string;
+  source: string;
+  message: string;
+  stack: string;
+  framework: string;
+  step: string;
+  occurrences: number;
+  lastSeenAt: string;
+}
+
+export interface DiagnosticsReport {
+  totalCount: number;
+  pluginErrorsCount: number;
+  entries: DiagnosticEntry[];
+}
+
 export interface PipeGravitySnapshot {
   workspace: string;
   candidateWorkspaces: string[];
-  initialTab?: 'preview' | 'pipeline' | 'tools';
+  hasLocalOverrides?: boolean;
+  autoHeal?: boolean;
+  pluginRoot?: string;
+  upstreamContribDir?: string;
+  upstreamRepoUrl?: string;
+  diagnostics?: DiagnosticsReport;
+  initialTab?: string;
   stack: DetectedStack;
+  openspec: OpenSpecSnapshot;
   git: GitSnapshot;
   preview: PreviewInfo;
   envDoctor: EnvDoctorReport;
   steps: Record<string, StepRecord>;
   currentRun: ActiveRun | null;
   exportedConfigPath?: string | null;
-  draftPrResult?: {
+  upstreamResult?: {
+    ok: boolean;
+    submittedVia?: 'gh' | 'web_url';
+    url?: string;
+    title?: string;
+    body?: string;
+    message?: string;
+  };
+  gitInitResult?: {
+    ok: boolean;
+    message?: string;
+    error?: string;
+  };
+  branchResult?: {
     ok: boolean;
     branch?: string;
+    message?: string;
+    error?: string;
+  };
+  collabResult?: {
+    ok: boolean;
+    action?: string;
+    repoUrl?: string;
+    conflictDetected?: boolean;
+    message?: string;
+    error?: string;
+  };
+  draftPrResult?: {
+    ok: boolean;
+    draft?: boolean;
+    branch?: string;
+    baseBranch?: string;
     prUrl?: string;
     error?: string;
   };

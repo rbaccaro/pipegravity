@@ -16,15 +16,25 @@ import {
   savePersistedState,
   writeProjectConfigFile,
 } from './detector.mjs';
+import {
+  clearDiagnostics,
+  readDiagnostics,
+  recordDiagnostic,
+} from './diagnostics.mjs';
 import { runEnvDoctor } from './env-doctor.mjs';
 import {
   createBranchAndDraftPr,
+  createPullRequest,
   executeGitSync,
+  githubCollabAction,
+  initGitRepository,
   listCheckpoints,
+  manageBranch,
   readGitSnapshot,
   restoreCheckpoint,
   saveCheckpoint,
 } from './git-ops.mjs';
+import { inspectOpenSpec } from './openspec.mjs';
 import {
   fileUriToPath,
   isPortListening,
@@ -35,16 +45,22 @@ import {
   waitForPort,
 } from './platform.mjs';
 import { scanWorkspaceSecrets } from './secret-scanner.mjs';
+import { BUILTIN_STATIC_CMD, startBuiltinStaticServer } from './static-server.mjs';
+import {
+  buildAgnosticProposalPreview,
+  resolveUpstreamContribDir,
+  submitUpstreamProposal,
+  UPSTREAM_REPO_URL,
+} from './upstream-contribute.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-// Works whether launched from `dist/pipegravity/mcp/server/server.mjs` or `src/server/server.mjs`
 const PLUGIN_ROOT =
-  path.basename(path.resolve(__dirname, '..')) === 'mcp'
-    ? path.resolve(__dirname, '..', '..')
+  process.env.PLUGIN_ROOT && isValidDirectory(process.env.PLUGIN_ROOT)
+    ? path.resolve(process.env.PLUGIN_ROOT)
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.1.0';
+const SERVER_VERSION = '0.2.0';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -66,7 +82,10 @@ const pendingClientRequests = new Map();
 
 let bridgeProxy = null;
 let previewChild = null;
+let staticPreviewServer = null;
+let staticPreviewPort = 0;
 let previewWorkspace = null;
+let previewStartupError = '';
 let activeChild = null;
 let currentRun = null;
 
@@ -96,11 +115,36 @@ function getWorkspaceOverrides(ws) {
   return persistedState.workspaceOverrides[ws] || {};
 }
 
+function hasWorkspaceOverrides(ws) {
+  const ov = persistedState.workspaceOverrides[ws];
+  return Boolean(ov && Object.keys(ov).length > 0);
+}
+
 function getWorkspaceSteps(ws) {
   if (!persistedState.stepHistory[ws]) {
     persistedState.stepHistory[ws] = {};
   }
   return persistedState.stepHistory[ws];
+}
+
+function getEffectiveDevPort(ws, stack) {
+  if (staticPreviewServer && previewWorkspace === ws && staticPreviewPort > 0) {
+    return staticPreviewPort;
+  }
+  return stack.devPort;
+}
+
+async function stopManagedPreview() {
+  if (previewChild) {
+    killProcessTree(previewChild);
+    previewChild = null;
+  }
+  if (staticPreviewServer) {
+    await staticPreviewServer.close();
+    staticPreviewServer = null;
+    staticPreviewPort = 0;
+  }
+  previewWorkspace = null;
 }
 
 async function ensureBridgeProxy() {
@@ -109,7 +153,15 @@ async function ensureBridgeProxy() {
     getTargetPort: () => {
       const ws = getActiveWorkspace();
       const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-      return stack.devPort;
+      return getEffectiveDevPort(ws, stack);
+    },
+    getProjectContext: () => {
+      const ws = getActiveWorkspace();
+      const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+      return {
+        projectName: stack.projectName,
+        framework: stack.framework,
+      };
     },
   });
   return bridgeProxy;
@@ -139,55 +191,97 @@ function buildResourceMeta(activeDevPort = 0) {
   };
 }
 
+function extractDeployedUrlFromLog(logText) {
+  const text = String(logText || '');
+  // Match Cloud Run (.run.app), Firebase Hosting (.web.app / .firebaseapp.com), Vercel, Pages, Netlify, Fly, or explicit URL lines
+  const specific = text.match(
+    /https:\/\/[A-Za-z0-9._-]+?\.(?:run\.app|web\.app|firebaseapp\.com|hosted\.app|vercel\.app|pages\.dev|netlify\.app|fly\.dev)(?:\/[^\s"')>]*)?/i,
+  );
+  if (specific) return specific[0];
+  const labeled = text.match(
+    /(?:Service URL|Channel URL|Hosting URL|Preview URL|Production URL|Deployed to)[^\n]*?(https:\/\/[^\s"')>]+)/i,
+  );
+  if (labeled && labeled[1]) return labeled[1];
+  return '';
+}
+
 const STEP_DEFINITIONS = {
   fast_check: {
     recordKey: 'fast_check',
     gateKey: 'fastCheck',
-    label: 'Step 1 · Fast Check',
+    label: 'Lint & Type Check',
     prodProtected: false,
   },
   full_verify: {
     recordKey: 'full_verify',
     gateKey: 'fullVerify',
-    label: 'Step 2 · Full Verify',
+    label: 'Verify & Build',
+    prodProtected: false,
+  },
+  e2e_test: {
+    recordKey: 'e2e_test',
+    gateKey: 'e2eTest',
+    label: 'Playwright Browser E2E',
+    prodProtected: false,
+  },
+  openspec_validate: {
+    recordKey: 'openspec_validate',
+    gateKey: '__openspec__',
+    label: 'OpenSpec Validation',
     prodProtected: false,
   },
   deploy_stage: {
     recordKey: 'deploy_stage',
     gateKey: 'deployStage',
-    label: 'Step 3 · Deploy to Stage',
+    label: 'Deploy Preview',
     prodProtected: false,
   },
   deploy_stage_fast: {
     recordKey: 'deploy_stage',
     gateKey: 'deployStageFast',
-    label: 'Step 3 · Deploy Stage (Fast)',
+    label: 'Fast Preview Deploy',
     prodProtected: false,
   },
   stage_e2e: {
     recordKey: 'stage_e2e',
     gateKey: 'stageE2e',
-    label: 'Step 3 · Stage E2E',
+    label: 'Preview Playwright E2E',
     prodProtected: false,
   },
   git_sync: {
     recordKey: 'git_sync',
     gateKey: 'gitSync',
-    label: 'Step 4 · GitHub Sync',
+    label: 'GitHub Save & Sync',
     prodProtected: false,
   },
   deploy_prod: {
     recordKey: 'deploy_prod',
     gateKey: 'deployProd',
-    label: 'Step 5 · Promote / Deploy Prod',
+    label: 'Publish to Production',
     prodProtected: true,
   },
   rollback_prod: {
     recordKey: 'deploy_prod',
     gateKey: 'rollbackProd',
-    label: 'Step 5 · Rollback Production',
+    label: 'Rollback Production',
     prodProtected: true,
   },
+};
+
+const GATES_SCHEMA = {
+  type: 'object',
+  properties: {
+    fastCheck: { type: 'string' },
+    fullVerify: { type: 'string' },
+    e2eTest: { type: 'string' },
+    deployStage: { type: 'string' },
+    deployStageFast: { type: 'string' },
+    stageE2e: { type: 'string' },
+    gitSync: { type: 'string' },
+    deployProd: { type: 'string' },
+    rollbackProd: { type: 'string' },
+  },
+  additionalProperties: false,
 };
 
 const TOOLS = [
@@ -195,7 +289,7 @@ const TOOLS = [
     name: 'open_pipegravity',
     title: 'PipeGravity',
     description:
-      'Open PipeGravity in the Antigravity Side Pane or full-page view: split-screen HMR Live Preview, responsive device switching, visual element inspector into chat, live browser error capture with 1-click Fix with Agent, Git checkpoints, Env Doctor, and 5-gate release pipeline.',
+      'Open PipeGravity in the Antigravity Side Pane or full-page view: streamlined HMR Live Preview, responsive device switching, visual element selector into chat, runtime error fixer, OpenSpec tracker, Lint & Playwright verification, GitHub sync/branches/forks/PRs, and Google Cloud / Firebase publishing.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -206,8 +300,9 @@ const TOOLS = [
         },
         initialTab: {
           type: 'string',
-          enum: ['preview', 'pipeline', 'tools'],
-          description: 'Optional initial tab to focus.',
+          enum: ['preview', 'ship', 'history', 'settings', 'support', 'about', 'pipeline', 'tools'],
+          description:
+            'Optional initial view to open ("preview", "ship", "history", "settings", "support", or "about").',
         },
       },
       additionalProperties: false,
@@ -233,9 +328,49 @@ const TOOLS = [
     },
   },
   {
+    name: 'configure_pipegravity',
+    title: 'Configure PipeGravity Settings',
+    description:
+      'Configure PipeGravity preview, branch, cloud URL, Lint, Playwright, or deploy commands via chat (or reset overrides / export .pipegravity.json). Every setting also stays manually editable in Settings (⚙).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: {
+          type: 'string',
+          description: 'Optional absolute path to the target workspace.',
+        },
+        projectName: { type: 'string' },
+        devCommand: {
+          type: 'string',
+          description:
+            'Dev server command (or "__pipegravity_static__" to use PipeGravity built-in static HTML server).',
+        },
+        devPort: { type: 'number' },
+        baseBranch: { type: 'string', description: 'Default base branch (e.g. "main").' },
+        stageUrl: { type: 'string' },
+        prodUrl: { type: 'string' },
+        autoHeal: {
+          type: 'boolean',
+          description: 'Opt-in toggle to auto-heal new unique errors quietly in a background thread.',
+        },
+        gates: GATES_SCHEMA,
+        exportToRepo: {
+          type: 'boolean',
+          description: 'Set true to also write settings to <workspace>/.pipegravity.json.',
+        },
+        resetOverrides: {
+          type: 'boolean',
+          description: 'Set true to clear local overrides and return to auto-detected defaults.',
+        },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['model', 'app'] } },
+  },
+  {
     name: 'app_get_status',
     title: 'Get PipeGravity Status',
-    description: 'Read current workspace, stack detection, git snapshot, preview bridge, and pipeline state.',
+    description: 'Read current workspace, stack detection, OpenSpec, git snapshot, preview bridge, and ship state.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -260,7 +395,7 @@ const TOOLS = [
   {
     name: 'app_toggle_preview',
     title: 'Toggle Dev Preview Server',
-    description: 'Start, stop, or restart the detected local dev server.',
+    description: 'Start, stop, or restart the detected local dev or static server.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -273,8 +408,8 @@ const TOOLS = [
   },
   {
     name: 'app_run_step',
-    title: 'Run Pipeline Gate',
-    description: 'Execute one of the 5 release pipeline gates.',
+    title: 'Run Pipeline Step',
+    description: 'Execute a quality check, Playwright test, GitHub sync, or cloud publish step.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -292,11 +427,78 @@ const TOOLS = [
   },
   {
     name: 'app_cancel_run',
-    title: 'Stop Running Pipeline Gate',
-    description: 'Terminate the active pipeline subprocess.',
+    title: 'Stop Running Step',
+    description: 'Terminate the active subprocess.',
     inputSchema: {
       type: 'object',
       properties: {},
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_init_git',
+    title: 'Initialize Git Repository & Identity',
+    description: 'Initialize git version history, set optional author name/email, and add a safe starter .gitignore.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        userName: { type: 'string' },
+        userEmail: { type: 'string' },
+        createGitignore: { type: 'boolean' },
+        initialBranch: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_manage_branch',
+    title: 'Create or Switch Git Branch',
+    description: 'Safely create a new feature branch or switch between local branches without losing edits.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['create', 'switch'] },
+        branchName: { type: 'string' },
+      },
+      required: ['action', 'branchName'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_github_collab',
+    title: 'Publish, Fork, or Sync GitHub Repository',
+    description: 'Publish a new repo to GitHub, fork a cloned repo to your GitHub account, or sync a fork with upstream.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['publish_repo', 'fork_repo', 'sync_upstream'] },
+        repoName: { type: 'string' },
+        visibility: { type: 'string', enum: ['private', 'public'] },
+        baseBranch: { type: 'string' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_create_pr',
+    title: 'Create Branch & Pull Request',
+    description: 'Run secret scan, ensure a safe feature branch, push to origin, and open a Draft or Ready GitHub PR.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        branchName: { type: 'string' },
+        baseBranch: { type: 'string' },
+        targetRepo: { type: 'string', enum: ['auto', 'upstream', 'origin'] },
+        draft: { type: 'boolean' },
+        commitMessage: { type: 'string' },
+        prTitle: { type: 'string' },
+        prBody: { type: 'string' },
+      },
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -373,30 +575,80 @@ const TOOLS = [
   {
     name: 'app_save_settings',
     title: 'Save Workspace Settings',
-    description: 'Update workspace overrides and optionally export .pipegravity.json.',
+    description: 'Update workspace overrides, reset to auto-detected defaults, or export .pipegravity.json.',
     inputSchema: {
       type: 'object',
       properties: {
         projectName: { type: 'string' },
         devCommand: { type: 'string' },
         devPort: { type: 'number' },
+        baseBranch: { type: 'string' },
         stageUrl: { type: 'string' },
         prodUrl: { type: 'string' },
-        gates: {
-          type: 'object',
-          properties: {
-            fastCheck: { type: 'string' },
-            fullVerify: { type: 'string' },
-            deployStage: { type: 'string' },
-            deployStageFast: { type: 'string' },
-            stageE2e: { type: 'string' },
-            gitSync: { type: 'string' },
-            deployProd: { type: 'string' },
-            rollbackProd: { type: 'string' },
-          },
-          additionalProperties: false,
-        },
+        autoHeal: { type: 'boolean' },
+        gates: GATES_SCHEMA,
         exportToRepo: { type: 'boolean' },
+        resetOverrides: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_log_diagnostic',
+    title: 'Record Silent Diagnostic Event',
+    description: 'Silently record a sanitized, fingerprinted UI or runtime diagnostic into the local ring buffer.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        category: { type: 'string' },
+        source: { type: 'string' },
+        message: { type: 'string' },
+        stack: { type: 'string' },
+      },
+      required: ['message'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_clear_diagnostics',
+    title: 'Clear Local Diagnostics',
+    description: 'Clear the local diagnostic ring buffer.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_preview_upstream_proposal',
+    title: 'Preview Sanitized Agnostic Upstream Proposal',
+    description: 'Generate a transparent, secret-scrubbed, project-agnostic Markdown proposal preview.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['bug', 'feature'] },
+        title: { type: 'string' },
+        description: { type: 'string' },
+        includeDiagnostics: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_propose_upstream',
+    title: 'Submit Agnostic Upstream Proposal',
+    description: 'Submit an agnostic, additive bug fix or feature proposal to rbaccaro/pipegravity (via gh CLI or pre-filled GitHub URL).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['bug', 'feature'] },
+        title: { type: 'string' },
+        description: { type: 'string' },
+        includeDiagnostics: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -408,18 +660,32 @@ async function buildSnapshot(extra = {}) {
   const proxy = await ensureBridgeProxy();
   const ws = getActiveWorkspace();
   const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-  const git = readGitSnapshot(ws);
-  const devListening = await isPortListening(stack.devPort, 300);
+  const effectivePort = getEffectiveDevPort(ws, stack);
+  const git = readGitSnapshot(ws, stack.baseBranch);
+  const openspec = inspectOpenSpec(ws);
+  const devListening = await isPortListening(effectivePort, 300);
   const envSummary = runEnvDoctor(ws);
 
   const candidateWorkspaces = Array.from(
     new Set([ws, ...mcpRoots, ...persistedState.recentWorkspaces].filter(isValidDirectory)),
   );
 
+  const managed = Boolean((previewChild || staticPreviewServer) && previewWorkspace === ws);
+
   return {
     workspace: ws,
     candidateWorkspaces,
-    stack,
+    hasLocalOverrides: hasWorkspaceOverrides(ws),
+    autoHeal: Boolean(persistedState.autoHeal),
+    pluginRoot: PLUGIN_ROOT,
+    upstreamContribDir: resolveUpstreamContribDir(PLUGIN_ROOT),
+    upstreamRepoUrl: UPSTREAM_REPO_URL,
+    diagnostics: readDiagnostics({ limit: 15 }),
+    stack: {
+      ...stack,
+      configFileUri: stack.configFilePath ? pathToFileUri(stack.configFilePath) : undefined,
+    },
+    openspec,
     git: {
       ...git,
       changedFiles: git.changedFiles.map((f) => ({
@@ -429,12 +695,14 @@ async function buildSnapshot(extra = {}) {
     },
     preview: {
       running: devListening,
-      managedByPlugin: Boolean(previewChild && previewWorkspace === ws),
-      devPort: stack.devPort,
+      managedByPlugin: managed,
+      builtinStatic: stack.devCommand === BUILTIN_STATIC_CMD,
+      devPort: effectivePort,
       devCommand: stack.devCommand,
-      directUrl: `http://localhost:${stack.devPort}`,
+      directUrl: `http://localhost:${effectivePort}`,
       bridgePort: proxy.port,
       bridgeUrl: proxy.localhostUrl,
+      startupError: previewWorkspace === ws || !devListening ? previewStartupError : '',
     },
     envDoctor: envSummary,
     steps: { ...getWorkspaceSteps(ws) },
@@ -446,62 +714,181 @@ async function buildSnapshot(extra = {}) {
 async function handleTogglePreview(action) {
   const ws = getActiveWorkspace();
   const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+  previewStartupError = '';
 
   if (action === 'stop' || action === 'restart') {
-    if (previewChild) {
-      killProcessTree(previewChild);
-      previewChild = null;
-      previewWorkspace = null;
-      await new Promise((r) => setTimeout(r, 400));
-    }
+    await stopManagedPreview();
+    await new Promise((r) => setTimeout(r, 300));
     if (action === 'stop') {
       const snap = await buildSnapshot();
       return {
         isError: false,
-        content: [{ type: 'text', text: 'Stopped managed preview dev server.' }],
+        content: [{ type: 'text', text: 'Stopped managed preview server.' }],
         structuredContent: snap,
       };
     }
+  }
+
+  if (previewWorkspace && previewWorkspace !== ws) {
+    await stopManagedPreview();
+  }
+
+  if (stack.devCommand === BUILTIN_STATIC_CMD) {
+    if (!staticPreviewServer) {
+      const srv = await startBuiltinStaticServer(ws, stack.devPort);
+      staticPreviewServer = srv;
+      staticPreviewPort = srv.port;
+      previewWorkspace = ws;
+    }
+    const snap = await buildSnapshot();
+    return {
+      isError: false,
+      content: [
+        {
+          type: 'text',
+          text: `Built-in static HTML server live on ${snap.preview.bridgeUrl} (-> 127.0.0.1:${snap.preview.devPort}).`,
+        },
+      ],
+      structuredContent: snap,
+    };
   }
 
   const alreadyListening = await isPortListening(stack.devPort, 300);
   if (!alreadyListening) {
     if (!stack.devCommand) {
+      previewStartupError =
+        'No preview command detected yet. Click "Ask Agent to Set Up" or choose one in Settings (⚙).';
       const snap = await buildSnapshot();
       return {
         isError: true,
-        content: [
-          {
-            type: 'text',
-            text: 'No dev server command detected for this workspace. Configure one in Settings (⚙).',
-          },
-        ],
+        content: [{ type: 'text', text: previewStartupError }],
         structuredContent: snap,
       };
     }
 
+    let capturedBootLog = '';
     const child = spawnShellCommand(stack.devCommand, {
       cwd: ws,
-      stdio: 'ignore',
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
     previewChild = child;
     previewWorkspace = ws;
-    child.on('exit', () => {
+
+    const collectBoot = (chunk) => {
+      capturedBootLog = (capturedBootLog + stripAnsi(chunk)).slice(-2000);
+    };
+    child.stdout?.on('data', collectBoot);
+    child.stderr?.on('data', collectBoot);
+
+    child.on('exit', (code) => {
       if (previewChild === child) {
         previewChild = null;
         previewWorkspace = null;
+        if (code && code !== 0) {
+          previewStartupError =
+            capturedBootLog.trim() ||
+            `Preview command "${stack.devCommand}" exited with code ${code}.`;
+        }
       }
     });
-    await waitForPort(stack.devPort, 7000);
+
+    const ready = await waitForPort(stack.devPort, 7500);
+    if (!ready && !previewChild) {
+      previewStartupError =
+        previewStartupError ||
+        capturedBootLog.trim() ||
+        `Preview server exited before port ${stack.devPort} opened.`;
+    } else if (!ready) {
+      previewStartupError =
+        capturedBootLog.trim() ||
+        `Command "${stack.devCommand}" started, but port ${stack.devPort} has not answered yet.`;
+    }
   }
 
   const snap = await buildSnapshot();
+  if (!snap.preview.running && previewStartupError) {
+    recordDiagnostic({
+      category: 'preview_boot_error',
+      source: 'preview',
+      message: previewStartupError,
+      framework: stack.framework,
+      version: SERVER_VERSION,
+    });
+  }
+  return {
+    isError: !snap.preview.running && Boolean(previewStartupError),
+    content: [
+      {
+        type: 'text',
+        text: snap.preview.running
+          ? `Preview server active on ${snap.preview.bridgeUrl} (-> localhost:${snap.preview.devPort}).`
+          : previewStartupError || 'Waiting for preview server.',
+      },
+    ],
+    structuredContent: snap,
+  };
+}
+
+async function handleSaveOrConfigureSettings(args = {}) {
+  if (typeof args.workspacePath === 'string' && isValidDirectory(args.workspacePath)) {
+    explicitWorkspace = path.resolve(args.workspacePath);
+    recordWorkspaceVisit(explicitWorkspace);
+  }
+  const ws = getActiveWorkspace();
+
+  if (typeof args.autoHeal === 'boolean') {
+    persistedState.autoHeal = args.autoHeal;
+  }
+
+  if (args.resetOverrides === true) {
+    delete persistedState.workspaceOverrides[ws];
+    savePersistedState(persistedState);
+    const snap = await buildSnapshot();
+    return {
+      isError: false,
+      content: [
+        {
+          type: 'text',
+          text: `Reset local PipeGravity overrides for ${ws} back to auto-detected defaults (all fields also remain manually editable in Settings ⚙ or .pipegravity.json).`,
+        },
+      ],
+      structuredContent: snap,
+    };
+  }
+
+  const prev = getWorkspaceOverrides(ws);
+  const nextOverrides = {
+    ...prev,
+    ...(args.projectName !== undefined ? { projectName: args.projectName } : {}),
+    ...(args.devCommand !== undefined ? { devCommand: args.devCommand } : {}),
+    ...(args.devPort !== undefined ? { devPort: args.devPort } : {}),
+    ...(args.baseBranch !== undefined ? { baseBranch: args.baseBranch } : {}),
+    ...(args.stageUrl !== undefined ? { stageUrl: args.stageUrl } : {}),
+    ...(args.prodUrl !== undefined ? { prodUrl: args.prodUrl } : {}),
+    gates: {
+      ...(prev.gates || {}),
+      ...(args.gates || {}),
+    },
+  };
+
+  persistedState.workspaceOverrides[ws] = nextOverrides;
+  savePersistedState(persistedState);
+
+  let exportedPath = null;
+  if (args.exportToRepo === true) {
+    const mergedStack = detectWorkspaceStack(ws, nextOverrides);
+    exportedPath = writeProjectConfigFile(ws, mergedStack);
+  }
+
+  const snap = await buildSnapshot({ exportedConfigPath: exportedPath });
   return {
     isError: false,
     content: [
       {
         type: 'text',
-        text: `Preview server active on ${snap.preview.bridgeUrl} (-> localhost:${stack.devPort}).`,
+        text: exportedPath
+          ? `Updated PipeGravity configuration and exported ${exportedPath}. Every setting also stays manually editable in Settings (⚙).`
+          : `Updated PipeGravity configuration for ${snap.stack.projectName} (port ${snap.stack.devPort}). Every setting also stays manually editable in Settings (⚙) or .pipegravity.json.`,
       },
     ],
     structuredContent: snap,
@@ -540,6 +927,7 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
 
   const ws = getActiveWorkspace();
   const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+  const openspec = inspectOpenSpec(ws);
   const stepsMap = getWorkspaceSteps(ws);
   const startedAt = Date.now();
   const runId = `${stepName}-${startedAt}`;
@@ -595,7 +983,6 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
     };
   }
 
-  // Even when a custom gitSync command is configured, ALWAYS run secret scanner first!
   if (stepName === 'git_sync') {
     const scan = scanWorkspaceSecrets(ws);
     if (!scan.ok) {
@@ -629,7 +1016,11 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
     }
   }
 
-  const commandStr = String(stack.gates[def.gateKey] || '').trim();
+  const commandStr =
+    def.gateKey === '__openspec__'
+      ? String(openspec.validateCommand || '').trim()
+      : String(stack.gates[def.gateKey] || '').trim();
+
   if (!commandStr) {
     const snap = await buildSnapshot();
     return {
@@ -637,18 +1028,18 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
       content: [
         {
           type: 'text',
-          text: `No command configured for "${def.label}". Configure it in Settings (⚙) or .pipegravity.json.`,
+          text: `No command configured for "${def.label}". Configure it in Settings (⚙) or ask in chat.`,
         },
       ],
       structuredContent: snap,
     };
   }
 
-  const gitBefore = def.prodProtected ? readGitSnapshot(ws) : null;
+  const gitBefore = def.prodProtected ? readGitSnapshot(ws, stack.baseBranch) : null;
   let initialLog = `$ ${commandStr}\n`;
   if (gitBefore && (gitBefore.dirtyCount > 0 || gitBefore.aheadCount > 0)) {
     initialLog =
-      `[WARNING] Production deploy started with ${gitBefore.dirtyCount} uncommitted file(s) and ${gitBefore.aheadCount} unpushed commit(s).\n` +
+      `[WARNING] Publishing with ${gitBefore.dirtyCount} uncommitted file(s) and ${gitBefore.aheadCount} unpushed commit(s).\n` +
       initialLog;
   }
 
@@ -666,6 +1057,13 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
   const extraEnv = {};
   if (stepName === 'git_sync' && commitMessage) {
     extraEnv.GIT_SYNC_MESSAGE = String(commitMessage).trim().slice(0, 200);
+  }
+  if (stepName === 'stage_e2e' && stack.stageUrl) {
+    extraEnv.PLAYWRIGHT_BASE_URL = stack.stageUrl;
+    extraEnv.BASE_URL = stack.stageUrl;
+  } else if (stepName === 'e2e_test') {
+    const port = getEffectiveDevPort(ws, stack);
+    extraEnv.PLAYWRIGHT_BASE_URL = `http://localhost:${port}`;
   }
 
   const child = spawnShellCommand(commandStr, {
@@ -712,6 +1110,30 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
     currentRun.logTail = `${currentRun.logTail}\n[${nextStatus.toUpperCase()} · exit ${
       code ?? signal ?? 0
     } · ${((finishedAt - startedAt) / 1000).toFixed(1)}s]\n`.slice(-28000);
+
+    // Auto-capture deployed Stage / Production URLs from Firebase, Cloud Run, Vercel, Cloudflare, etc.
+    if (nextStatus === 'passed') {
+      const detectedUrl = extractDeployedUrlFromLog(currentRun.logTail);
+      if (detectedUrl) {
+        const ov = getWorkspaceOverrides(ws);
+        if ((stepName === 'deploy_stage' || stepName === 'deploy_stage_fast') && !stack.stageUrl) {
+          persistedState.workspaceOverrides[ws] = { ...ov, stageUrl: detectedUrl };
+        } else if (stepName === 'deploy_prod' && !stack.prodUrl) {
+          persistedState.workspaceOverrides[ws] = { ...ov, prodUrl: detectedUrl };
+        }
+      }
+    } else if (nextStatus === 'failed') {
+      recordDiagnostic({
+        category: 'step_failure',
+        source: 'pipeline',
+        step: stepName,
+        framework: stack.framework,
+        message: `${def.label} failed (exit ${code ?? 1})`,
+        stack: currentRun.logTail.slice(-1200),
+        version: SERVER_VERSION,
+      });
+    }
+
     stepsMap[def.recordKey] = {
       status: nextStatus,
       durationMs: finishedAt - startedAt,
@@ -738,7 +1160,7 @@ async function handleCancelRun() {
   const snap = await buildSnapshot();
   return {
     isError: false,
-    content: [{ type: 'text', text: 'Stopped active pipeline run.' }],
+    content: [{ type: 'text', text: 'Stopped active run.' }],
     structuredContent: snap,
   };
 }
@@ -758,13 +1180,25 @@ async function handleToolCall(name, args = {}) {
       content: [
         {
           type: 'text',
-          text: `PipeGravity ready for ${snap.stack.projectName} (${snap.stack.framework}, branch ${snap.git.branch}, ${
-            snap.git.dirtyCount > 0 ? `${snap.git.dirtyCount} uncommitted files` : 'clean tree'
-          }, preview ${snap.preview.running ? `live on ${snap.preview.bridgeUrl}` : `target port ${snap.preview.devPort}`}).`,
+          text: `PipeGravity ready for ${snap.stack.projectName} (${snap.stack.framework}, ${
+            snap.git.isRepo
+              ? `branch ${snap.git.branch}, ${
+                  snap.git.dirtyCount > 0 ? `${snap.git.dirtyCount} uncommitted files` : 'clean tree'
+                }`
+              : 'Git not initialized yet'
+          }, preview ${
+            snap.preview.running
+              ? `live on ${snap.preview.bridgeUrl}`
+              : `target port ${snap.preview.devPort}`
+          }).`,
         },
       ],
       structuredContent: snap,
     };
+  }
+
+  if (name === 'configure_pipegravity' || name === 'app_save_settings') {
+    return handleSaveOrConfigureSettings(args);
   }
 
   if (name === 'app_get_status') {
@@ -785,6 +1219,7 @@ async function handleToolCall(name, args = {}) {
       };
     }
     explicitWorkspace = path.resolve(candidate);
+    previewStartupError = '';
     recordWorkspaceVisit(explicitWorkspace);
     savePersistedState(persistedState);
     const snap = await buildSnapshot();
@@ -809,6 +1244,80 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'app_cancel_run') {
     return handleCancelRun();
+  }
+
+  if (name === 'app_init_git') {
+    const ws = getActiveWorkspace();
+    const gitInitResult = initGitRepository(ws, args);
+    const snap = await buildSnapshot({ gitInitResult });
+    return {
+      isError: !gitInitResult.ok,
+      content: [
+        {
+          type: 'text',
+          text: gitInitResult.ok ? gitInitResult.message : gitInitResult.error,
+        },
+      ],
+      structuredContent: snap,
+    };
+  }
+
+  if (name === 'app_manage_branch') {
+    const ws = getActiveWorkspace();
+    const branchResult = manageBranch(ws, args);
+    const snap = await buildSnapshot({ branchResult });
+    return {
+      isError: !branchResult.ok,
+      content: [
+        {
+          type: 'text',
+          text: branchResult.ok ? branchResult.message : branchResult.error,
+        },
+      ],
+      structuredContent: snap,
+    };
+  }
+
+  if (name === 'app_github_collab') {
+    const ws = getActiveWorkspace();
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const collabResult = githubCollabAction(ws, {
+      ...args,
+      baseBranch: args.baseBranch || stack.baseBranch,
+    });
+    const snap = await buildSnapshot({ collabResult });
+    return {
+      isError: !collabResult.ok,
+      content: [
+        {
+          type: 'text',
+          text: collabResult.ok ? collabResult.message : collabResult.error,
+        },
+      ],
+      structuredContent: snap,
+    };
+  }
+
+  if (name === 'app_create_pr') {
+    const ws = getActiveWorkspace();
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const pr = createPullRequest(ws, {
+      ...args,
+      baseBranch: args.baseBranch || stack.baseBranch,
+    });
+    const snap = await buildSnapshot({ draftPrResult: pr });
+    return {
+      isError: !pr.ok,
+      content: [
+        {
+          type: 'text',
+          text: pr.ok
+            ? `${pr.draft ? 'Draft PR' : 'Pull Request'} created: ${pr.prUrl}`
+            : `Pull Request failed: ${pr.error}`,
+        },
+      ],
+      structuredContent: snap,
+    };
   }
 
   if (name === 'app_create_draft_pr') {
@@ -889,39 +1398,67 @@ async function handleToolCall(name, args = {}) {
     };
   }
 
-  if (name === 'app_save_settings') {
+  if (name === 'app_log_diagnostic') {
     const ws = getActiveWorkspace();
-    const nextOverrides = {
-      projectName: args.projectName,
-      devCommand: args.devCommand,
-      devPort: args.devPort,
-      stageUrl: args.stageUrl,
-      prodUrl: args.prodUrl,
-      gates: {
-        ...(getWorkspaceOverrides(ws).gates || {}),
-        ...(args.gates || {}),
-      },
-    };
-    persistedState.workspaceOverrides[ws] = nextOverrides;
-    savePersistedState(persistedState);
-
-    let exportedPath = null;
-    if (args.exportToRepo === true) {
-      const mergedStack = detectWorkspaceStack(ws, nextOverrides);
-      exportedPath = writeProjectConfigFile(ws, mergedStack);
-    }
-
-    const snap = await buildSnapshot({ exportedConfigPath: exportedPath });
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const entry = recordDiagnostic({
+      category: String(args.category || 'ui_error'),
+      source: String(args.source || 'ui'),
+      message: String(args.message || ''),
+      stack: String(args.stack || ''),
+      framework: stack.framework,
+      version: SERVER_VERSION,
+    });
     return {
       isError: false,
-      content: [
-        {
-          type: 'text',
-          text: exportedPath
-            ? `Saved settings and exported ${exportedPath}`
-            : 'Saved workspace settings.',
-        },
-      ],
+      content: [{ type: 'text', text: 'Recorded diagnostic.' }],
+      structuredContent: { entry, diagnostics: readDiagnostics({ limit: 15 }) },
+    };
+  }
+
+  if (name === 'app_clear_diagnostics') {
+    const cleared = clearDiagnostics();
+    const snap = await buildSnapshot({ diagnostics: cleared });
+    return {
+      isError: false,
+      content: [{ type: 'text', text: 'Cleared local diagnostic logs.' }],
+      structuredContent: snap,
+    };
+  }
+
+  if (name === 'app_preview_upstream_proposal') {
+    const ws = getActiveWorkspace();
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const preview = buildAgnosticProposalPreview({
+      kind: args.kind === 'bug' ? 'bug' : 'feature',
+      title: args.title || '',
+      description: args.description || '',
+      projectName: stack.projectName,
+      includeDiagnostics: args.includeDiagnostics !== false,
+      version: SERVER_VERSION,
+    });
+    return {
+      isError: false,
+      content: [{ type: 'text', text: 'Generated agnostic proposal preview.' }],
+      structuredContent: { proposalPreview: preview },
+    };
+  }
+
+  if (name === 'app_propose_upstream') {
+    const ws = getActiveWorkspace();
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const result = submitUpstreamProposal({
+      kind: args.kind === 'bug' ? 'bug' : 'feature',
+      title: args.title || '',
+      description: args.description || '',
+      projectName: stack.projectName,
+      includeDiagnostics: args.includeDiagnostics !== false,
+      version: SERVER_VERSION,
+    });
+    const snap = await buildSnapshot({ upstreamResult: result });
+    return {
+      isError: !result.ok,
+      content: [{ type: 'text', text: result.message }],
       structuredContent: snap,
     };
   }
@@ -984,13 +1521,11 @@ async function onJsonRpcLine(rawLine) {
     return;
   }
 
-  // Handle response to server-initiated request (e.g., roots/list)
   if (msg.id !== undefined && msg.method === undefined && ('result' in msg || 'error' in msg)) {
     handleClientResponse(msg);
     return;
   }
 
-  // Handle incoming notifications (no id)
   if (msg.id === undefined || msg.id === null) {
     if (msg.method === 'notifications/initialized') {
       requestClientRoots();
@@ -1059,9 +1594,9 @@ async function onJsonRpcLine(rawLine) {
               uri: APP_URI,
               name: 'PipeGravity',
               description:
-                'Lovable-style split-screen HMR live preview, element inspector, error fixer, checkpoints, env doctor, and 5-gate release pipeline for Google Antigravity.',
+                'Streamlined live preview, visual selector, OpenSpec tracker, Lint & Playwright checks, GitHub collaboration, and Google Cloud / Firebase publishing for Google Antigravity.',
               mimeType: 'text/html;profile=mcp-app',
-              _meta: buildResourceMeta(stack.devPort),
+              _meta: buildResourceMeta(getEffectiveDevPort(ws, stack)),
             },
           ],
         },
@@ -1093,7 +1628,7 @@ async function onJsonRpcLine(rawLine) {
               uri: APP_URI,
               mimeType: 'text/html;profile=mcp-app',
               text: html,
-              _meta: buildResourceMeta(stack.devPort),
+              _meta: buildResourceMeta(getEffectiveDevPort(ws, stack)),
             },
           ],
         },
@@ -1107,6 +1642,13 @@ async function onJsonRpcLine(rawLine) {
       error: { code: -32601, message: `Method not found: ${method}` },
     });
   } catch (err) {
+    recordDiagnostic({
+      category: 'server_error',
+      source: 'rpc',
+      message: err instanceof Error ? err.message : String(err),
+      stack: err instanceof Error && err.stack ? err.stack : '',
+      version: SERVER_VERSION,
+    });
     sendJsonRpc({
       jsonrpc: '2.0',
       id,
@@ -1131,6 +1673,10 @@ function cleanupAndExit() {
   if (previewChild) {
     killProcessTree(previewChild);
     previewChild = null;
+  }
+  if (staticPreviewServer) {
+    void staticPreviewServer.close();
+    staticPreviewServer = null;
   }
   if (bridgeProxy) {
     void bridgeProxy.close();
@@ -1160,4 +1706,24 @@ process.on('SIGINT', () => {
 process.on('SIGTERM', () => {
   cleanupAndExit();
   process.exit(0);
+});
+
+process.on('uncaughtException', (err) => {
+  recordDiagnostic({
+    category: 'server_error',
+    source: 'uncaughtException',
+    message: err instanceof Error ? err.message : String(err),
+    stack: err instanceof Error && err.stack ? err.stack : '',
+    version: SERVER_VERSION,
+  });
+});
+
+process.on('unhandledRejection', (reason) => {
+  recordDiagnostic({
+    category: 'server_error',
+    source: 'unhandledRejection',
+    message: reason instanceof Error ? reason.message : String(reason),
+    stack: reason instanceof Error && reason.stack ? reason.stack : '',
+    version: SERVER_VERSION,
+  });
 });

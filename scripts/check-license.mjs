@@ -23,10 +23,14 @@ function collectCodeFiles(dir, out = []) {
 }
 
 function main() {
-  // 1. Check package.json license
+  // 1. Check package.json & plugin.json license
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   if (pkg.license !== 'AGPL-3.0-only') {
     throw new Error(`Expected package.json license "AGPL-3.0-only", got "${pkg.license}".`);
+  }
+  const pluginManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin.json'), 'utf8'));
+  if (pluginManifest.license !== 'AGPL-3.0-only') {
+    throw new Error(`Expected plugin.json license "AGPL-3.0-only", got "${pluginManifest.license}".`);
   }
 
   // 2. Check full verbatim GNU AGPLv3 LICENSE text
@@ -46,9 +50,10 @@ function main() {
     );
   }
 
-  // 3. Check SPDX headers across src/ and scripts/
+  // 3. Check SPDX headers across src/, mcp/, and scripts/
   const files = [
     ...collectCodeFiles(path.join(ROOT, 'src')),
+    ...collectCodeFiles(path.join(ROOT, 'mcp')),
     ...collectCodeFiles(path.join(ROOT, 'scripts')),
   ];
   for (const file of files) {
@@ -60,14 +65,23 @@ function main() {
     }
   }
 
-  // 4. Check built plugin bundle invariants if dist/pipegravity exists
+  // 4. Check built UI & dist plugin bundle invariants
+  const rootUiHtml = path.join(ROOT, 'ui', 'app.html');
+  if (!fs.existsSync(rootUiHtml)) {
+    throw new Error('Missing pre-built ui/app.html at repository root. Run `npm run build`.');
+  }
+  const rootUiStat = fs.statSync(rootUiHtml);
+  if (rootUiStat.size >= 2 * 1024 * 1024) {
+    throw new Error(`ui/app.html exceeds 2 MiB (${rootUiStat.size} bytes).`);
+  }
+
   const distPlugin = path.join(ROOT, 'dist', 'pipegravity');
   if (fs.existsSync(distPlugin)) {
     if (fs.existsSync(path.join(distPlugin, 'node_modules'))) {
       throw new Error('dist/pipegravity must not contain node_modules.');
     }
-    const uiHtml = path.join(distPlugin, 'ui', 'app.html');
-    const stat = fs.statSync(uiHtml);
+    const distUiHtml = path.join(distPlugin, 'ui', 'app.html');
+    const stat = fs.statSync(distUiHtml);
     if (stat.size >= 2 * 1024 * 1024) {
       throw new Error(`dist/pipegravity/ui/app.html exceeds 2 MiB (${stat.size} bytes).`);
     }

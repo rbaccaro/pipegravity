@@ -1,19 +1,19 @@
 name: Feature Request
-description: Propose an enhancement for PipeGravity
-title: "[Feat]: "
-labels: ["enhancement"]
+description: Suggest an improvement, new framework preset, or beginner workflow
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
 body:
   - type: textarea
     id: problem
     attributes:
-      label: Problem or Workflow Pain Point
-      description: What workflow inside Google Antigravity would this improve?
+      label: What workflow or goal would this help with?
+      placeholder: As a beginner / team developer using Google Antigravity, I want to...
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
       label: Proposed Solution
-      description: How should this work in PipeGravity?
+      placeholder: Describe how it could look or behave inside PipeGravity or chat.
     validations:
       required: true

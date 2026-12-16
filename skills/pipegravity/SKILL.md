@@ -1,0 +1,51 @@
+---
+name: pipegravity
+description: >-
+  Open, configure, and drive PipeGravity — streamlined HMR live preview,
+  visual element selector, OpenSpec planner, Lint & Playwright browser testing,
+  beginner-safe GitHub branches/forks/PRs, checkpoints, zero-knowledge Env
+  Doctor, and Google Cloud / Firebase / Web publishing. Activate whenever the
+  user asks to open or configure PipeGravity, preview their app, inspect UI
+  elements, plan with OpenSpec, run Playwright/Lint checks, manage GitHub
+  branches/forks/PRs, or publish to Google Cloud / Firebase.
+---
+
+# PipeGravity Workflow & Ecosystem Guide
+
+PipeGravity (`pipegravity_pipegravity`) embeds a streamlined 2-mode (`Preview | Ship`) visual iteration and release workspace inside Antigravity's Side Pane (`aux_pane`) and Left Sidebar (`global`), with slide-over **History (`↺`)** and **Settings (`⚙`)** drawers.
+
+## 1. Opening & Configuring PipeGravity via Chat
+
+1. **Always pass `workspacePath`:** Call `open_pipegravity` (`mcp_pipegravity_pipegravity_open_pipegravity`) with the active workspace's absolute path:
+   ```json
+   {
+     "workspacePath": "/absolute/path/to/active/workspace",
+     "initialTab": "preview"
+   }
+   ```
+   Supported `initialTab` values: `"preview"`, `"ship"`, `"history"`, `"settings"`, `"support"`, or `"about"`.
+   - **Friendly Side-by-Side Onboarding Tip:** When opening PipeGravity for a non-technical user or a brand-new project, encourage them to drag the Side Pane divider to **50%+ width** (or click **Maximize `⤢`** on the Side Pane header to use full-screen preview with the floating chat bar).
+2. **Chat-Driven Configuration (`configure_pipegravity`) + Manual Editability:**
+   - Call `configure_pipegravity` whenever the user asks in chat to change preview commands/ports, default base branches, Lint/Playwright/Deploy commands (`gates.fastCheck`, `gates.fullVerify`, `gates.e2eTest`, `gates.deployStage`, `gates.stageE2e`, `gates.deployProd`, `gates.rollbackProd`), or Stage/Prod URLs—or to export `.pipegravity.json`.
+   - Remind the user briefly that every setting also stays **100% manually editable** in PipeGravity's **Settings (`⚙`)** drawer or `<workspace>/.pipegravity.json`.
+
+## 2. Acting on Visual Select Pills, Errors, OpenSpec, Playwright & Cloud Prompts
+
+- **Visual Element Context Pills (`Selected UI Element in PipeGravity Live Preview`):**
+  When the user clicks an element with **Select** in PipeGravity, their next prompt includes its route, CSS selector, HTML tag, classes, text snippet, and `data-*` attributes. Edit only the targeted component cleanly and let HMR update the live preview.
+- **OpenSpec Spec-Driven Requests (`openspec/`):**
+  When the user clicks **Plan Feature with OpenSpec** or **Build Remaining Tasks**, create or update clean `openspec/changes/<change-id>/proposal.md`, `design.md`, and `- [ ]` / `- [x]` task checklists in `tasks.md` (following `Fission-AI/OpenSpec` conventions) so PipeGravity's live progress bar tracks completion automatically.
+- **Lint & Playwright Smoke Tests:**
+  When asked to set up or fix **Playwright**, configure `@playwright/test` + `playwright.config.ts` honoring `process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:<devPort>'` so the same suite works both locally (`e2e_test`) and against deployed Preview URLs (`stage_e2e`).
+- **Google Cloud Run & Firebase Hosting Setup:**
+  When the user clicks **Set Up Cloud Run** or **Set Up Firebase**, leverage Antigravity's official Google Cloud / Firebase skills (when installed) to provision preview & production deploy scripts, then register the commands and live URLs in PipeGravity via `configure_pipegravity`.
+- **Zero-Secret Env Doctor Policy:**
+  Env Doctor inspects variable **names** only. Never ask the user to paste secret values into chat; instruct them to populate `.env` / `.env.local` directly on disk.
+
+## 3. Beginner Onboarding, Branches, Forks & Pull Requests
+
+Whenever helping a user install PipeGravity for a team project, initialize Git, sign into GitHub (`gh`), clone/fork an existing repository, manage branches, sync with upstream, or open a Pull Request, read [references/git-collaboration-guide.md](references/git-collaboration-guide.md).
+
+## 4. Autonomous Self-Heal, Local Customization & Agnostic Upstream PRs
+
+Whenever triggered by PipeGravity's background Auto-Heal, **Evolve My Version**, or **Propose Agnostic Source PR** (`rbaccaro/pipegravity`), read [references/self-heal-and-upstream.md](references/self-heal-and-upstream.md) and strictly keep all PipeGravity source improvements **100% project-agnostic, additive, and non-restrictive**.

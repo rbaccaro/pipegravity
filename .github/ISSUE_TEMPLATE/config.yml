@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: GitHub Discussions (Questions, Onboarding & Ideas)
+    url: https://github.com/rbaccaro/pipegravity/discussions
+    about: Ask questions, get non-technical onboarding help, or share open workflow ideas.
+  - name: Private Security Vulnerability Report
+    url: https://github.com/rbaccaro/pipegravity/security/advisories/new
+    about: Please report security issues privately rather than in a public issue.

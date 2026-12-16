@@ -1,0 +1,30 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "pipegravity",
+  "displayName": "PipeGravity",
+  "version": "0.2.0",
+  "description": "Live HMR preview, point-and-click UI selector, OpenSpec planner, Lint & Playwright checks, safe GitHub sync, and Cloud publishing for Antigravity.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Renato Baccaro",
+    "url": "https://github.com/rbaccaro"
+  },
+  "homepage": "https://github.com/rbaccaro/pipegravity#readme",
+  "repository": "https://github.com/rbaccaro/pipegravity",
+  "license": "AGPL-3.0-only",
+  "keywords": [
+    "live-preview",
+    "visual-inspector",
+    "openspec",
+    "playwright",
+    "github",
+    "google-cloud",
+    "firebase",
+    "mcp-app"
+  ],
+  "suggestedPrompts": [
+    "Open PipeGravity to launch Live Preview and start building visually",
+    "Open PipeGravity Ship view to check Lint, Playwright tests, and OpenSpec tasks",
+    "Open PipeGravity to save a checkpoint, sync GitHub, or publish live"
+  ]
+}
