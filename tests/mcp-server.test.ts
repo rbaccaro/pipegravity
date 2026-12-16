@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const SERVER_ENTRY = path.join(REPO_ROOT, 'dist', 'pipegravity', 'mcp', 'server.mjs');
+
+class StdioMcpClient {
+  proc: ChildProcessWithoutNullStreams;
+  private pending = new Map<
+    number | string,
+    { resolve: (msg: Record<string, unknown>) => void; reject: (err: Error) => void }
+  >();
+  serverRequests: Array<Record<string, unknown>> = [];
+  private seq = 1;
+
+  constructor(env: Record<string, string> = {}) {
+    const entry = fs.existsSync(SERVER_ENTRY)
+      ? SERVER_ENTRY
+      : path.join(REPO_ROOT, 'src', 'server', 'server.mjs');
+    this.proc = spawn(process.execPath, [entry], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const rl = readline.createInterface({ input: this.proc.stdout });
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) return;
+      const msg = JSON.parse(trimmed) as Record<string, unknown>;
+      if (typeof msg.method === 'string' && msg.id !== undefined) {
+        this.serverRequests.push(msg);
+        return;
+      }
+      if (msg.id !== undefined) {
+        const waiter = this.pending.get(msg.id as number | string);
+        if (waiter) {
+          this.pending.delete(msg.id as number | string);
+          waiter.resolve(msg);
+        }
+      }
+    });
+  }
+
+  request(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    const id = this.seq++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  }
+
+  notify(method: string, params: Record<string, unknown> = {}) {
+    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+  }
+
+  respond(id: unknown, result: Record<string, unknown>) {
+    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`);
+  }
+
+  async waitForServerRequest(method: string, timeoutMs = 4000): Promise<Record<string, unknown>> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const idx = this.serverRequests.findIndex((r) => r.method === method);
+      if (idx !== -1) {
+        const [req] = this.serverRequests.splice(idx, 1);
+        return req;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    throw new Error(`Timed out waiting for server request: ${method}`);
+  }
+
+  async close() {
+    this.proc.stdin.end();
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(() => {
+        this.proc.kill('SIGKILL');
+        resolve();
+      }, 1500);
+      this.proc.once('exit', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+  }
+}
+
+const tempDirs: string[] = [];
+const clients: StdioMcpClient[] = [];
+
+afterEach(async () => {
+  while (clients.length > 0) {
+    const c = clients.pop();
+    if (c) await c.close();
+  }
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop();
+    if (d) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+describe('MCP Stdio Server End-to-End Integration', () => {
+  it('negotiates initialize + roots/list, serves ui://pipegravity/app.html with CSP frameDomains, manages git checkpoints, and enforces the Production confirmation guard', async () => {
+    // Prepare isolated git workspace fixture
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-mcp-ws-'));
+    tempDirs.push(ws);
+
+    spawnSync('git', ['init', '-b', 'main'], { cwd: ws });
+    spawnSync('git', ['config', 'user.name', 'Test User'], { cwd: ws });
+    spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: ws });
+
+    fs.writeFileSync(
+      path.join(ws, 'package.json'),
+      JSON.stringify({
+        name: 'mcp-fixture-web',
+        scripts: {
+          dev: 'vite --port 5199',
+          'promote:prod': 'node -e "console.log(\'PROD_DEPLOYED_OK\')"',
+        },
+        devDependencies: { vite: '^6.0.0' },
+      }),
+    );
+    fs.writeFileSync(path.join(ws, 'hello.txt'), 'v1\n');
+    spawnSync('git', ['add', '-A'], { cwd: ws });
+    spawnSync('git', ['commit', '-m', 'initial commit'], { cwd: ws });
+
+    const client = new StdioMcpClient();
+    clients.push(client);
+
+    // 1. Initialize with roots capability
+    const initResp = await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: { roots: { listChanged: true } },
+      clientInfo: { name: 'antigravity-test', version: '1.0.0' },
+    });
+    const initResult = initResp.result as Record<string, unknown>;
+    expect(initResult.protocolVersion).toBe('2025-06-18');
+    expect((initResult.serverInfo as Record<string, unknown>).name).toBe('pipegravity');
+
+    // 2. Trigger notifications/initialized and satisfy server's roots/list request
+    client.notify('notifications/initialized');
+    const rootsReq = await client.waitForServerRequest('roots/list');
+    client.respond(rootsReq.id, {
+      roots: [{ uri: pathToFileURL(ws).href, name: 'mcp-fixture-web' }],
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // 3. Verify tools/list metadata
+    const toolsResp = await client.request('tools/list');
+    const tools = (toolsResp.result as { tools: Array<Record<string, unknown>> }).tools;
+    const openTool = tools.find((t) => t.name === 'open_pipegravity');
+    expect(openTool).toBeDefined();
+    const meta = openTool?._meta as Record<string, unknown>;
+    expect((meta.ui as Record<string, unknown>).resourceUri).toBe(
+      'ui://pipegravity/app.html',
+    );
+    const agyMeta = meta['com.google.antigravity/ui'] as {
+      entrypoints: Array<{ type: string; title: string }>;
+    };
+    expect(agyMeta.entrypoints.map((e) => e.type)).toEqual(['aux_pane', 'global']);
+
+    // 4. Verify open_pipegravity resolves workspace from MCP roots/list automatically
+    const statusResp = await client.request('tools/call', {
+      name: 'open_pipegravity',
+      arguments: {},
+    });
+    const statusResult = statusResp.result as {
+      isError: boolean;
+      structuredContent: {
+        workspace: string;
+        stack: { projectName: string; devPort: number };
+        preview: { bridgeUrl: string };
+      };
+    };
+    expect(statusResult.isError).toBe(false);
+    expect(fs.realpathSync(statusResult.structuredContent.workspace)).toBe(
+      fs.realpathSync(ws),
+    );
+    expect(statusResult.structuredContent.stack.projectName).toBe('mcp-fixture-web');
+    expect(statusResult.structuredContent.stack.devPort).toBe(5199);
+
+    // 5. Verify resources/read MIME type, bundle size, and CSP frameDomains
+    const readResp = await client.request('resources/read', {
+      uri: 'ui://pipegravity/app.html',
+    });
+    const contents = (
+      readResp.result as {
+        contents: Array<{
+          uri: string;
+          mimeType: string;
+          text: string;
+          _meta: { ui: { csp: { frameDomains: string[] } } };
+        }>;
+      }
+    ).contents;
+    expect(contents).toHaveLength(1);
+    expect(contents[0].mimeType).toBe('text/html;profile=mcp-app');
+    expect(contents[0].text.length).toBeGreaterThan(1000);
+    expect(contents[0].text.length).toBeLessThan(2 * 1024 * 1024);
+    expect(contents[0]._meta.ui.csp.frameDomains).toContain(
+      statusResult.structuredContent.preview.bridgeUrl,
+    );
+
+    // 6. Verify Checkpoints save + confirmation-guarded restore
+    fs.writeFileSync(path.join(ws, 'hello.txt'), 'v2\n');
+    const saveCpResp = await client.request('tools/call', {
+      name: 'app_save_checkpoint',
+      arguments: { message: 'update hello to v2' },
+    });
+    expect((saveCpResp.result as { isError: boolean }).isError).toBe(false);
+
+    const listCpResp = await client.request('tools/call', {
+      name: 'app_list_checkpoints',
+      arguments: { limit: 5 },
+    });
+    const cpList = (
+      listCpResp.result as {
+        structuredContent: { checkpoints: Array<{ hash: string; subject: string }> };
+      }
+    ).structuredContent.checkpoints;
+    expect(cpList.length).toBeGreaterThanOrEqual(2);
+
+    const unconfirmedRestore = await client.request('tools/call', {
+      name: 'app_restore_checkpoint',
+      arguments: { commitHash: cpList[1].hash, confirmed: false },
+    });
+    expect((unconfirmedRestore.result as { isError: boolean }).isError).toBe(true);
+
+    // 7. Verify Production confirmation guard blocks unconfirmed deploy_prod
+    const blockedProd = await client.request('tools/call', {
+      name: 'app_run_step',
+      arguments: { step: 'deploy_prod', confirmProd: false },
+    });
+    const blockedRes = blockedProd.result as {
+      isError: boolean;
+      content: Array<{ text: string }>;
+    };
+    expect(blockedRes.isError).toBe(true);
+    expect(blockedRes.content[0].text).toContain('confirmProd: true');
+
+    // Confirming production allows execution
+    const confirmedProd = await client.request('tools/call', {
+      name: 'app_run_step',
+      arguments: { step: 'deploy_prod', confirmProd: true },
+    });
+    expect((confirmedProd.result as { isError: boolean }).isError).toBe(false);
+  });
+});

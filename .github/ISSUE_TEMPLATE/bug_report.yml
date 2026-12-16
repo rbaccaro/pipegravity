@@ -1,0 +1,36 @@
+name: Bug Report
+description: Report a bug in PipeGravity Live Preview, Inspector, Bridge Proxy, or Release Pipeline
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear and concise description of the bug.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS
+        - Linux
+        - Windows
+    validations:
+      required: true
+  - type: input
+    id: stack
+    attributes:
+      label: Target Project Framework & Node Version
+      placeholder: "e.g., Vite + React, Node v22.12.0"
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open PipeGravity in Side Pane
+        2. Click ...
+    validations:
+      required: true

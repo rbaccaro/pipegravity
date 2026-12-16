@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose an enhancement for PipeGravity
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Pain Point
+      description: What workflow inside Google Antigravity would this improve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should this work in PipeGravity?
+    validations:
+      required: true

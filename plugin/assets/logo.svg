@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="pg-grad" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="52%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="pg-pipe" x1="64" y1="76" x2="196" y2="180" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#BAE6FD"/>
+    </linearGradient>
+  </defs>
+  <!-- 12.5% outer margin (32px) baked in for Antigravity plugin card framing -->
+  <rect x="32" y="32" width="192" height="192" rx="44" fill="url(#pg-grad)"/>
+  <rect x="36" y="36" width="184" height="184" rx="40" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="4"/>
+  <!-- Split-screen frame + pipeline flow glyph -->
+  <rect x="64" y="70" width="128" height="84" rx="14" stroke="url(#pg-pipe)" stroke-width="10"/>
+  <line x1="112" y1="70" x2="112" y2="154" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="8"/>
+  <!-- Target / Inspector crosshair dot -->
+  <circle cx="152" cy="112" r="14" fill="#38BDF8" stroke="#FFFFFF" stroke-width="6"/>
+  <!-- 5-Gate pipeline nodes along bottom bar -->
+  <path d="M72 182H184" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="8" stroke-linecap="round"/>
+  <circle cx="76" cy="182" r="8" fill="#4ADE80"/>
+  <circle cx="102" cy="182" r="8" fill="#4ADE80"/>
+  <circle cx="128" cy="182" r="8" fill="#FACC15"/>
+  <circle cx="154" cy="182" r="8" fill="#FFFFFF"/>
+  <circle cx="180" cy="182" r="8" fill="#FFFFFF"/>
+</svg>

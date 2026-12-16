@@ -1,0 +1,37 @@
+{
+  "name": "pipegravity",
+  "version": "0.1.0",
+  "description": "Open-source (AGPLv3) Lovable-style visual preview, element inspector, console error fixer, git checkpoints, env doctor, and 5-gate release pipeline plugin for Google Antigravity.",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "author": "Renato Baccaro",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/renatobaccaro/pipegravity.git"
+  },
+  "homepage": "https://github.com/renatobaccaro/pipegravity#readme",
+  "bugs": {
+    "url": "https://github.com/renatobaccaro/pipegravity/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "package": "node scripts/package-release.mjs",
+    "lint": "node scripts/lint.mjs",
+    "check:license": "node scripts/check-license.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "verify": "npm run lint && npm run typecheck && npm run build && npm run check:license && npm test && npm run package"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.2.2",
+    "@types/node": "^22.13.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.4",
+    "zod": "^3.24.2"
+  }
+}

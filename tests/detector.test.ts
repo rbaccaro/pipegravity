@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  detectAncestorWorkspace,
+  detectWorkspaceStack,
+  resolveActiveWorkspace,
+  writeProjectConfigFile,
+} from '../src/server/detector.mjs';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `pg-det-${prefix}-`));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('Framework & Stack Auto-Detection', () => {
+  it('detects Vite + pnpm + custom port from vite.config.ts', () => {
+    const ws = makeTempDir('vite');
+    fs.writeFileSync(path.join(ws, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
+    fs.writeFileSync(
+      path.join(ws, 'package.json'),
+      JSON.stringify({
+        name: 'acme-vite',
+        scripts: {
+          dev: 'vite',
+          typecheck: 'tsc --noEmit',
+          lint: 'eslint .',
+          test: 'vitest run',
+          build: 'vite build',
+          'deploy:stage': 'node deploy.mjs stage',
+          'promote:prod': 'node deploy.mjs prod',
+        },
+        devDependencies: { vite: '^6.0.0' },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(ws, 'vite.config.ts'),
+      'export default { server: { port: 8080 } };\n',
+    );
+
+    const stack = detectWorkspaceStack(ws);
+    expect(stack.projectName).toBe('acme-vite');
+    expect(stack.framework).toBe('vite');
+    expect(stack.packageManager).toBe('pnpm');
+    expect(stack.devPort).toBe(8080);
+    expect(stack.devCommand).toBe('pnpm run dev');
+    expect(stack.gates.fastCheck).toBe('pnpm run typecheck && pnpm run lint');
+    expect(stack.gates.fullVerify).toBe('pnpm run test && pnpm run build');
+    expect(stack.gates.deployStageFast).toBe('pnpm run deploy:stage --skip-verify');
+    expect(stack.gates.deployProd).toBe('pnpm run promote:prod --confirm-production');
+  });
+
+  it('detects Next.js + yarn on port 3000', () => {
+    const ws = makeTempDir('next');
+    fs.writeFileSync(path.join(ws, 'yarn.lock'), '# yarn lockfile v1\n');
+    fs.writeFileSync(
+      path.join(ws, 'package.json'),
+      JSON.stringify({
+        name: 'next-portal',
+        scripts: { dev: 'next dev', build: 'next build', lint: 'next lint' },
+        dependencies: { next: '15.0.0', react: '19.0.0' },
+      }),
+    );
+    fs.writeFileSync(path.join(ws, 'next.config.mjs'), 'export default {};\n');
+
+    const stack = detectWorkspaceStack(ws);
+    expect(stack.framework).toBe('nextjs');
+    expect(stack.packageManager).toBe('yarn');
+    expect(stack.devPort).toBe(3000);
+    expect(stack.devCommand).toBe('yarn dev');
+  });
+
+  it('detects Astro + bun on port 4321', () => {
+    const ws = makeTempDir('astro');
+    fs.writeFileSync(path.join(ws, 'bun.lock'), '{}');
+    fs.writeFileSync(
+      path.join(ws, 'package.json'),
+      JSON.stringify({
+        name: 'astro-docs',
+        scripts: { dev: 'astro dev', build: 'astro build' },
+        dependencies: { astro: '^5.0.0' },
+      }),
+    );
+    fs.writeFileSync(path.join(ws, 'astro.config.mjs'), 'export default {};\n');
+
+    const stack = detectWorkspaceStack(ws);
+    expect(stack.framework).toBe('astro');
+    expect(stack.packageManager).toBe('bun');
+    expect(stack.devPort).toBe(4321);
+    expect(stack.devCommand).toBe('bun run dev');
+  });
+
+  it('detects Python FastAPI from pyproject.toml and Go from go.mod', () => {
+    const pyWs = makeTempDir('python');
+    fs.writeFileSync(
+      path.join(pyWs, 'pyproject.toml'),
+      '[project]\nname = "py-api"\ndependencies = ["fastapi", "uvicorn"]\n',
+    );
+    const pyStack = detectWorkspaceStack(pyWs);
+    expect(pyStack.framework).toBe('python');
+    expect(pyStack.devPort).toBe(8000);
+    expect(pyStack.gates.fullVerify).toBe('pytest');
+
+    const goWs = makeTempDir('go');
+    fs.writeFileSync(path.join(goWs, 'go.mod'), 'module github.com/acme/gosvc\n\ngo 1.23\n');
+    const goStack = detectWorkspaceStack(goWs);
+    expect(goStack.framework).toBe('go');
+    expect(goStack.projectName).toBe('gosvc');
+    expect(goStack.devPort).toBe(8080);
+    expect(goStack.gates.fullVerify).toContain('go test ./...');
+  });
+
+  it('honors .pipegravity.json overrides and detects ancestor .agents/plugins/pipegravity workspace', () => {
+    const ws = makeTempDir('cfg');
+    writeProjectConfigFile(ws, {
+      projectName: 'custom-team-service',
+      devCommand: 'npm run custom:dev',
+      devPort: 4400,
+      stageUrl: 'https://stage.team.local',
+      prodUrl: 'https://team.local',
+      gates: {
+        fastCheck: 'npm run fast',
+        fullVerify: 'npm run verify:all',
+        deployStage: 'npm run ship:stage',
+        deployStageFast: '',
+        stageE2e: '',
+        gitSync: '',
+        deployProd: 'npm run ship:prod',
+        rollbackProd: 'npm run undo:prod',
+      },
+    });
+
+    const stack = detectWorkspaceStack(ws);
+    expect(stack.hasConfigFile).toBe(true);
+    expect(stack.projectName).toBe('custom-team-service');
+    expect(stack.devPort).toBe(4400);
+    expect(stack.stageUrl).toBe('https://stage.team.local');
+    expect(stack.gates.deployProd).toBe('npm run ship:prod');
+
+    const localPluginDir = path.join(ws, '.agents', 'plugins', 'pipegravity');
+    fs.mkdirSync(localPluginDir, { recursive: true });
+    expect(detectAncestorWorkspace(localPluginDir)).toBe(path.resolve(ws));
+
+    const resolved = resolveActiveWorkspace({
+      pluginRoot: localPluginDir,
+      mcpRoots: [],
+    });
+    expect(resolved).toBe(path.resolve(ws));
+  });
+});

@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "pipegravity": {
+      "command": "node",
+      "type": "stdio",
+      "args": ["mcp/server.mjs"],
+      "tools": {
+        "open_pipegravity": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
