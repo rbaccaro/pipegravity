@@ -5,10 +5,12 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   detectAncestorWorkspace,
+  detectSafeProjectsParentDir,
   detectWorkspaceStack,
   getStateFilePath,
   healRenamedWorkspacePath,
   isAntigravityPluginRepo,
+  isUnboundWorkspaceDir,
   loadPersistedState,
   resolveActiveWorkspace,
   writeProjectConfigFile,
@@ -316,5 +318,14 @@ describe('Framework & Stack Auto-Detection (100% Agnostic)', () => {
       stateFilePath: false,
     });
     expect(fs.realpathSync(fallbackResolved)).toBe(canonicalRenamed);
+
+    // Unbound container checks ($HOME, /, os.tmpdir()) must never be treated as a single web project
+    expect(isUnboundWorkspaceDir(os.homedir())).toBe(true);
+    expect(isUnboundWorkspaceDir(os.tmpdir())).toBe(true);
+    expect(isUnboundWorkspaceDir(path.parse(os.homedir()).root)).toBe(true);
+    expect(isUnboundWorkspaceDir(canonicalRenamed)).toBe(false);
+    expect(detectSafeProjectsParentDir({ recentWorkspaces: [canonicalRenamed] })).toBe(
+      fs.realpathSync(parentAppsDir),
+    );
   });
 });

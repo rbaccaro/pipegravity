@@ -28,7 +28,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "verify": "npm run lint && npm run typecheck && npm run build && npm run validate:plugin && npm run check:license && npm test && npm run package",
+    "check:smoke": "node scripts/smoke-pack.mjs",
+    "verify": "npm run lint && npm run typecheck && npm run build && npm run validate:plugin && npm run check:license && npm test && npm run package && npm run check:smoke",
+    "maint:doctor": "node scripts/maintainer.mjs doctor",
+    "maint:pr": "node scripts/maintainer.mjs pr",
     "maint:triage": "node scripts/maintainer.mjs triage",
     "maint:test-pr": "node scripts/maintainer.mjs test-pr",
     "maint:release": "node scripts/maintainer.mjs release"

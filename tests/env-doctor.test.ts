@@ -21,7 +21,7 @@ afterEach(() => {
 });
 
 describe('Zero-Knowledge Env Doctor', () => {
-  it('reports missing and empty variable names while guaranteeing zero secret value leakage', () => {
+  it('flags missing and required-empty keys while guaranteeing zero secret value leakage', () => {
     const ws = makeTempDir();
     const ultraSecretDb = 'postgres://admin:UltraTopSecretPassword_918273@db.internal:5432/prod';
     const ultraSecretJwt = 'jwt_signing_secret_never_expose_me_00112233';
@@ -29,9 +29,10 @@ describe('Zero-Knowledge Env Doctor', () => {
     fs.writeFileSync(
       path.join(ws, '.env.example'),
       [
-        '# Required app configuration',
+        '# Required database & auth',
         'DATABASE_URL=',
         'JWT_SECRET=',
+        '# Required value in local dev',
         'EMPTY_VAR=',
         'MISSING_API_KEY=',
       ].join('\n'),
@@ -69,23 +70,55 @@ describe('Zero-Knowledge Env Doctor', () => {
     expect(serialized).not.toContain('enabled_value_xyz');
   });
 
-  it('safely initializes .env from .env.example without overwriting existing .env or exposing values', () => {
+  it('treats optional blank keys in .env.example (20 set + 9 optional blank) as 29/29 Ready (healthy: true) and syncs newly added keys safely', () => {
     const ws = makeTempDir();
-    fs.writeFileSync(path.join(ws, '.env.example'), 'PORT=8080\nSECRET_KEY=\n');
+    const lines: string[] = [];
+    for (let i = 1; i <= 20; i += 1) {
+      lines.push(`APP_DEFAULT_${i}=default_val_${i}`);
+    }
+    const optionalKeys = [
+      'DEFAULT_ORG_SLUG',
+      'BOOTSTRAP_OPERATOR_EMAIL',
+      'GCS_BUCKET',
+      'SMTP_HOST',
+      'SMTP_USER',
+      'SMTP_PASS',
+      'RESEND_API_KEY',
+      'VITE_DEFAULT_ORG_SLUG',
+      'VITE_MEDIA_BASE_URL',
+    ];
+    for (const k of optionalKeys) {
+      lines.push(`${k}=`);
+    }
+    fs.writeFileSync(path.join(ws, '.env.example'), `${lines.join('\n')}\n`);
 
     const created = initEnvFromExample(ws);
     expect(created.ok).toBe(true);
     expect(created.created).toBe(true);
-    expect(fs.existsSync(path.join(ws, '.env'))).toBe(true);
-    expect(created.envDoctor.configuredCount).toBe(1);
-    expect(created.envDoctor.emptyKeys).toEqual(['SECRET_KEY']);
+    expect(created.envDoctor.requiredCount).toBe(29);
+    expect(created.envDoctor.configuredCount).toBe(29);
+    expect(created.envDoctor.setCount).toBe(20);
+    expect(created.envDoctor.optionalEmptyKeys).toEqual(optionalKeys);
+    expect(created.envDoctor.emptyKeys).toEqual([]);
+    expect(created.envDoctor.missingKeys).toEqual([]);
+    expect(created.envDoctor.healthy).toBe(true);
 
-    // Write custom value into .env and ensure repeat calls never overwrite it
-    fs.writeFileSync(path.join(ws, '.env'), 'PORT=9000\nSECRET_KEY=top_secret_never_leak\n');
-    const second = initEnvFromExample(ws);
-    expect(second.ok).toBe(true);
-    expect(second.created).toBe(false);
-    expect(fs.readFileSync(path.join(ws, '.env'), 'utf8')).toContain('PORT=9000');
-    expect(JSON.stringify(second)).not.toContain('top_secret_never_leak');
+    // Put a private secret in .env, add a new key to .env.example, and verify incremental sync appends safely
+    fs.appendFileSync(path.join(ws, '.env'), 'SMTP_PASS="private_smtp_secret_999"\n');
+    fs.appendFileSync(path.join(ws, '.env.example'), 'NEW_FEATURE_FLAG=true\n');
+
+    const beforeSync = runEnvDoctor(ws);
+    expect(beforeSync.missingKeys).toEqual(['NEW_FEATURE_FLAG']);
+    expect(beforeSync.healthy).toBe(false);
+
+    const synced = initEnvFromExample(ws);
+    expect(synced.ok).toBe(true);
+    expect(synced.created).toBe(false);
+    expect(synced.syncedCount).toBe(1);
+    expect(synced.envDoctor.healthy).toBe(true);
+    expect(synced.envDoctor.configuredCount).toBe(30);
+    expect(fs.readFileSync(path.join(ws, '.env'), 'utf8')).toContain('private_smtp_secret_999');
+    expect(fs.readFileSync(path.join(ws, '.env'), 'utf8')).toContain('NEW_FEATURE_FLAG=true');
+    expect(JSON.stringify(synced)).not.toContain('private_smtp_secret_999');
   });
 });

@@ -16,7 +16,9 @@ PipeGravity (`pipegravity_pipegravity`) embeds a streamlined visual **`Preview`*
 
 ## 1. Opening & Configuring PipeGravity via Chat
 
-1. **Always pass `workspacePath` (Zero-Touch Auto-Start & Self-Healing):** Always call `open_pipegravity` (`mcp_pipegravity_pipegravity_open_pipegravity`) and `configure_pipegravity` with the **current conversation's active workspace absolute path** (`workspacePath`). PipeGravity automatically starts the detected preview server, self-heals renamed project folders on disk, syncs open Side Panes via `workspaceEpoch`, and allocates a dedicated loopback HMR proxy port per workspace:
+1. **Always pass `workspacePath` (1 Window = 1 Isolated Project + New Folderless Chat Flow):**
+   - When the current conversation has an active workspace folder, always pass its absolute path in `workspacePath` to `open_pipegravity` and `configure_pipegravity`. PipeGravity pins each window strictly to its own project (never listing other open projects), auto-starts the preview server, and self-heals renamed folders on disk.
+   - **If the conversation is brand-new and has NO project folder yet** (or only `$HOME`): do **not** guess a random path—check if a dedicated apps folder (like `~/Documents/Apps`) is safe and ask the user to confirm or point to the folder path they want before creating/opening it (or let them create it in 1 click inside PipeGravity's *Start a Brand-New Project* screen).
    ```json
    {
      "workspacePath": "/absolute/path/to/active/workspace",

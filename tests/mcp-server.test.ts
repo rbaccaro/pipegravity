@@ -545,9 +545,9 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     // 1. Dedicated isolated proxy ports
     expect(runningA.preview.bridgePort).not.toBe(runningB.preview.bridgePort);
 
-    // 2. candidateWorkspaces populates recent valid projects with active workspace first (excluding pluginRoot)
+    // 2. Strictly 1-window = 1-project: neither window exposes the other project in candidateWorkspaces
     expect(snapA1.candidateWorkspaces).toEqual([fs.realpathSync(projA)]);
-    expect(snapB1.candidateWorkspaces).toEqual([fs.realpathSync(projB), fs.realpathSync(projA)]);
+    expect(snapB1.candidateWorkspaces).toEqual([fs.realpathSync(projB)]);
 
     // 3. Both previews serve ONLY their own window's project simultaneously!
     const htmlA = await (await fetch(runningA.preview.bridgeUrl)).text();
@@ -585,20 +585,22 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     });
   });
 
-  it('keeps passive status polls from clobbering lastWorkspace, bumps workspaceEpoch on chat/UI switches, auto-starts preview, and exposes Project Switcher in UI bundle', async () => {
+  it('handles folderless chats via needs_project_folder + app_create_project, keeps passive polls side-effect-free, and heals renamed folders', async () => {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-epoch-state-'));
     const parentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-epoch-apps-'));
-    tempDirs.push(stateDir, parentDir);
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-fake-home-'));
+    tempDirs.push(stateDir, parentDir, fakeHome);
 
-    const appOne = path.join(parentDir, 'AppOne');
     const oldAppTwo = path.join(parentDir, 'Civic Center');
     const renamedAppTwo = path.join(parentDir, 'Civic.Center-OS');
-    fs.mkdirSync(appOne, { recursive: true });
     fs.mkdirSync(oldAppTwo, { recursive: true });
-    fs.writeFileSync(path.join(appOne, 'index.html'), '<!doctype html><h1>App One Auto-Started</h1>');
     fs.writeFileSync(path.join(oldAppTwo, 'index.html'), '<!doctype html><h1>Civic Center Renamed Live</h1>');
 
-    const client = new StdioMcpClient({ PLUGIN_DATA: stateDir });
+    const client = new StdioMcpClient({
+      PLUGIN_DATA: stateDir,
+      HOME: fakeHome,
+      USERPROFILE: fakeHome,
+    });
     clients.push(client);
 
     await client.request('initialize', {
@@ -607,27 +609,56 @@ describe('MCP Stdio Server End-to-End Integration', () => {
       clientInfo: { name: 'antigravity-zero-touch', version: '1.0.0' },
     });
 
-    // 1. Opening AppOne auto-starts preview immediately with zero clicks and sets workspaceEpoch = 1
-    const openOne = await client.request('tools/call', {
+    // 1. Brand-new folderless chat enters `needs_project_folder` with `suggestedParentDir: null` (never guessing!)
+    const unboundResp = await client.request('tools/call', {
       name: 'open_pipegravity',
-      arguments: { workspacePath: appOne },
+      arguments: {},
     });
-    const snapOne = (
-      openOne.result as {
+    const unboundSnap = (
+      unboundResp.result as {
+        structuredContent: {
+          workspaceState: string;
+          suggestedParentDir: string | null;
+          candidateWorkspaces: string[];
+        };
+      }
+    ).structuredContent;
+    expect(unboundSnap.workspaceState).toBe('needs_project_folder');
+    expect(unboundSnap.suggestedParentDir).toBeNull();
+    expect(unboundSnap.candidateWorkspaces).toEqual([]);
+
+    // Refuses to guess parent folder when none exists safely
+    const missingParentCreate = await client.request('tools/call', {
+      name: 'app_create_project',
+      arguments: { projectName: 'Bakery App' },
+    });
+    expect((missingParentCreate.result as { isError: boolean }).isError).toBe(true);
+
+    // 2. Creating a brand-new project in the user-chosen `parentDir` creates folder, initializes Git & auto-starts preview!
+    const createdResp = await client.request('tools/call', {
+      name: 'app_create_project',
+      arguments: { projectName: 'Bakery App', parentDir },
+    });
+    const createdSnap = (
+      createdResp.result as {
+        isError: boolean;
         structuredContent: {
           workspace: string;
+          workspaceState: string;
           workspaceEpoch: number;
-          activeWorkspace: string;
+          git: { isRepo: boolean };
           preview: { running: boolean; bridgeUrl: string };
         };
       }
     ).structuredContent;
-    expect(snapOne.workspaceEpoch).toBe(1);
-    expect(snapOne.activeWorkspace).toBe(fs.realpathSync(appOne));
-    expect(snapOne.preview.running).toBe(true);
-    expect(await (await fetch(snapOne.preview.bridgeUrl)).text()).toContain('App One Auto-Started');
+    expect((createdResp.result as { isError: boolean }).isError).toBe(false);
+    expect(createdSnap.workspaceState).toBe('bound');
+    expect(createdSnap.workspaceEpoch).toBe(1);
+    expect(createdSnap.git.isRepo).toBe(true);
+    expect(createdSnap.preview.running).toBe(true);
+    expect(await (await fetch(createdSnap.preview.bridgeUrl)).text()).toContain('Bakery App');
 
-    // 2. Chat configures oldAppTwo -> bumps workspaceEpoch = 2 and updates lastWorkspace to oldAppTwo
+    // 3. Chat configures oldAppTwo -> bumps workspaceEpoch = 2 and updates lastWorkspace to oldAppTwo
     const cfgTwo = await client.request('tools/call', {
       name: 'configure_pipegravity',
       arguments: {
@@ -647,29 +678,27 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(snapTwo.workspaceEpoch).toBe(2);
     expect(snapTwo.activeWorkspace).toBe(fs.realpathSync(oldAppTwo));
 
-    // 3. Passive background poll from an old pane (`appOne`, `passive: true`) MUST NOT overwrite `lastWorkspace`!
+    // 4. Passive background poll from Window 1 (`createdSnap.workspace`, `passive: true`) MUST NOT overwrite `lastWorkspace`!
     const passivePoll = await client.request('tools/call', {
       name: 'app_get_status',
-      arguments: { workspacePath: appOne, passive: true },
+      arguments: { workspacePath: createdSnap.workspace, passive: true },
     });
     const passiveSnap = (
       passivePoll.result as {
         structuredContent: {
           workspace: string;
-          workspaceEpoch: number;
-          activeWorkspace: string;
+          candidateWorkspaces: string[];
         };
       }
     ).structuredContent;
-    expect(passiveSnap.workspace).toBe(fs.realpathSync(appOne));
-    expect(passiveSnap.workspaceEpoch).toBe(2);
-    expect(passiveSnap.activeWorkspace).toBe(fs.realpathSync(oldAppTwo));
+    expect(passiveSnap.workspace).toBe(createdSnap.workspace);
+    expect(passiveSnap.candidateWorkspaces).toEqual([createdSnap.workspace]);
 
     const stateFile = path.join(stateDir, 'pipegravity-state.json');
     const persistedBeforeRename = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     expect(persistedBeforeRename.lastWorkspace).toBe(fs.realpathSync(oldAppTwo));
 
-    // 4. Rename `Civic Center` -> `Civic.Center-OS` on disk, then switch via `app_set_workspace` using the old path!
+    // 5. Rename `Civic Center` -> `Civic.Center-OS` on disk, then switch via `app_set_workspace` using the old path!
     fs.renameSync(oldAppTwo, renamedAppTwo);
     const switchRes = await client.request('tools/call', {
       name: 'app_set_workspace',
@@ -683,7 +712,6 @@ describe('MCP Stdio Server End-to-End Integration', () => {
           workspaceEpoch: number;
           healedFrom?: string;
           candidateWorkspaces: string[];
-          candidateProjects: Array<{ workspace: string; projectName: string }>;
           stack: { projectName: string };
           preview: { running: boolean; bridgeUrl: string };
         };
@@ -695,24 +723,20 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(switchedSnap.stack.projectName).toBe('Civic Center');
     expect(switchedSnap.workspaceEpoch).toBe(3);
     expect(switchedSnap.preview.running).toBe(true);
-    expect(switchedSnap.candidateWorkspaces).toEqual([
-      fs.realpathSync(renamedAppTwo),
-      fs.realpathSync(appOne),
-    ]);
+    expect(switchedSnap.candidateWorkspaces).toEqual([fs.realpathSync(renamedAppTwo)]);
     expect(await (await fetch(switchedSnap.preview.bridgeUrl)).text()).toContain(
       'Civic Center Renamed Live',
     );
 
-    // 5. Verify UI bundle contains Switch Project (`data-switch-ws` -> `app_set_workspace`), manual folder input (`set-workspace`), and centered preview cluster
+    // 6. Verify UI bundle exposes `app_create_project`, centered `pg-preview-cluster`, and NO cross-project `data-switch-ws` or `tab-btn-ship`
     const uiRes = await client.request('resources/read', { uri: 'ui://pipegravity/app.html' });
     const uiHtml = (
       uiRes.result as { contents: Array<{ text: string }> }
     ).contents[0].text;
-    expect(uiHtml).toContain('Switch Project');
-    expect(uiHtml).toContain('data-switch-ws');
-    expect(uiHtml).toContain('app_set_workspace');
+    expect(uiHtml).toContain('app_create_project');
     expect(uiHtml).toContain('set-workspace');
     expect(uiHtml).toContain('pg-preview-cluster');
+    expect(uiHtml).not.toContain('data-switch-ws');
     expect(uiHtml).not.toContain('tab-btn-ship');
   });
 });

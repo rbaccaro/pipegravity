@@ -117,11 +117,106 @@ export function isSameDirectory(dirA, dirB) {
 }
 
 function canonicalizePath(dirPath) {
+  const resolved = path.resolve(dirPath);
   try {
-    return fs.realpathSync(path.resolve(dirPath));
+    return fs.realpathSync(resolved);
   } catch {
-    return path.resolve(dirPath);
+    try {
+      const canonParent = fs.realpathSync(path.dirname(resolved));
+      return path.join(canonParent, path.basename(resolved));
+    } catch {
+      return resolved;
+    }
   }
+}
+
+/**
+ * Expands leading `~` or `~/...` to `os.homedir()` across macOS, Linux, and Windows.
+ */
+export function expandUserPath(rawPath) {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed) return '';
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+/**
+ * Returns true if `dirPath` is unset, missing, or points to a broad OS container
+ * (`$HOME`, `/`, `/Users`, `/home`, `os.tmpdir()`) that MUST NEVER be treated as a single
+ * web app repository (preventing accidental `$HOME` scanning, serving, or `git init`).
+ */
+export function isUnboundWorkspaceDir(dirPath) {
+  const expanded = expandUserPath(dirPath);
+  if (!expanded || !isValidDirectory(expanded)) return true;
+  const resolved = canonicalizePath(expanded);
+  const home = canonicalizePath(os.homedir());
+  const tmp = canonicalizePath(os.tmpdir());
+  const root = path.parse(resolved).root;
+  const usersParent = path.dirname(home);
+
+  if (
+    resolved === home ||
+    resolved === tmp ||
+    resolved === root ||
+    (usersParent && usersParent !== root && resolved === usersParent)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Detects a safe, existing dedicated parent directory for creating brand-new projects
+ * (e.g. `/Users/<name>/Documents/Apps` or `~/Projects`).
+ * Returns `null` if no dedicated parent folder can be verified safely on disk so the UI
+ * and agent explicitly ask the user to point to their preferred folder instead of guessing!
+ *
+ * @param {Record<string, any> | null} [persistedState]
+ * @returns {string | null}
+ */
+export function detectSafeProjectsParentDir(persistedState = null) {
+  const candidates = [];
+  if (Array.isArray(persistedState?.recentWorkspaces)) {
+    for (const rw of persistedState.recentWorkspaces) {
+      if (rw && isValidDirectory(rw) && !isUnboundWorkspaceDir(rw) && !isInstalledPluginCachePath(rw)) {
+        candidates.push(path.dirname(canonicalizePath(rw)));
+      }
+    }
+  }
+  if (
+    persistedState?.lastWorkspace &&
+    isValidDirectory(persistedState.lastWorkspace) &&
+    !isUnboundWorkspaceDir(persistedState.lastWorkspace) &&
+    !isInstalledPluginCachePath(persistedState.lastWorkspace)
+  ) {
+    candidates.push(path.dirname(canonicalizePath(persistedState.lastWorkspace)));
+  }
+
+  const home = os.homedir();
+  candidates.push(
+    path.join(home, 'Documents', 'Apps'),
+    path.join(home, 'Projects'),
+    path.join(home, 'Developer'),
+    path.join(home, 'Apps'),
+  );
+
+  for (const cand of candidates) {
+    if (!cand || !isValidDirectory(cand)) continue;
+    if (isUnboundWorkspaceDir(cand) || isInstalledPluginCachePath(cand) || isAntigravityPluginRepo(cand)) {
+      continue;
+    }
+    try {
+      fs.accessSync(cand, fs.constants.W_OK);
+      return canonicalizePath(cand);
+    } catch {
+      // not writable
+    }
+  }
+
+  return null;
 }
 
 /**

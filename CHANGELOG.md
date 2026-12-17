@@ -4,6 +4,23 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-16
+
+### Added & Fixed
+
+- **Template-Aware Zero-Knowledge `.env` Doctor (`src/server/env-doctor.mjs`, `src/ui/app.ts`):** Keys left intentionally blank in `.env.example` (`GCS_BUCKET=`, `SMTP_HOST=`, `RESEND_API_KEY=`, etc.) are now recognized as valid optional blank keys (`29/29 Ready`, `healthy: true`) rather than false-positive warnings, plus 1-click incremental missing-key sync when `.env` already exists.
+- **Strict 1-Window Isolation + Brand-New Folderless Project Flow (`src/server/detector.mjs`, `src/server/server.mjs`, `src/ui/app.ts`):**
+  - Removed cross-project folder lists from `#project-popover` so bound windows strictly show only their own project and Git branches.
+  - Added `needs_project_folder` mode + `app_create_project` for brand-new chats with no folder open yet (auto-suggesting a verified apps folder on disk or asking the user to specify their preferred folder path without guessing).
+  - Added calm Plugin/CLI repository handling (`isAntigravityPluginRepo`) suppressing false preview warnings on non-web repos.
+- **Zero-Click Auto-Start Preview, `/__pipegravity_status__` & Unified Topbar (`src/proxy/bridge-proxy.mjs`, `src/ui/`):**
+  - Auto-starts preview servers on open, splits `buildStandbyHtml` into a minimal `"Starting <projectName>…"` loader vs starter canvas, and polls `/__pipegravity_status__` every `900ms` to reload into the live app automatically.
+  - Consolidated the duplicate `Ship` tab into the single `Publish` button and grouped `● Preview · ↺ History · ⚙ Settings` with pixel-centered SVG icons.
+- **OpenSpec Continuity, Cold-Zip Smoke Gate & Fast Agentic CI/CD (`openspec/`, `scripts/smoke-pack.mjs`, `.github/workflows/`):**
+  - Initialized PipeGravity's own `openspec/` specs and active change checklists.
+  - Added zero-dependency `npm run check:smoke` cold-booting `dist/pipegravity.zip` outside the repo with `0` `node_modules`.
+  - Streamlined GitHub CI/CD with path-aware Cross-OS jobs, `Gate / Deterministic Verify`, and automatic squash-merge (`automerge.yml`).
+
 ## [0.2.2] - 2026-12-16
 
 ### Added & Fixed

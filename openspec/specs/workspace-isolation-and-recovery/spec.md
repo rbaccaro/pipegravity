@@ -1,18 +1,15 @@
-# Specification: Workspace Isolation, Self-Healing & Project Switching
+# Specification: Workspace Isolation, New-Project Folder Flow & Self-Healing
 
 ## Requirements
 
-### Requirement: Passive Status Polls Never Mutate Global Fallback State
-Background UI status polls (`app_get_status({ workspacePath, passive: true })`) and host resource metadata reads (`resources/list`, `resources/read`) MUST inspect session state without mutating `lastFallbackWorkspace`, `persistedState.lastWorkspace`, or `recentWorkspaces`. Only explicit user/agent actions (`open_pipegravity`, `configure_pipegravity`, `app_set_workspace`, `app_save_settings`) record workspace visits and increment `workspaceEpoch`.
+### Requirement: Strict 1-Window = 1-Project Isolation
+Each Antigravity window MUST stay pinned in memory to its own bound workspace (`candidateWorkspaces: [ws]`), with zero cross-project folder switchers in `#project-popover` and dedicated per-workspace loopback proxy ports (`45678..45689`). Background status polls (`passive: true`) MUST NOT mutate `lastFallbackWorkspace` or `persistedState.lastWorkspace` and MUST NOT cause bound windows to jump across projects.
 
-### Requirement: Monotonic `workspaceEpoch` & Explicit Workspace Switching
-The MCP server MUST increment `workspaceEpoch` and update `activeWorkspace` on `open_pipegravity`, `configure_pipegravity`, `app_set_workspace`, and workspace-changing `app_save_settings` calls so an open Side Pane smoothly adopts explicit workspace switches and resets `loadedBridgeOrigin`, `capturedErrors`, and `currentRoute`.
+### Requirement: Safe Brand-New Folderless Chat Onboarding (`needs_project_folder`)
+When PipeGravity opens in a brand-new chat with no workspace folder bound (or `$HOME` / `/` / `os.tmpdir()`), it MUST enter `workspaceState: 'needs_project_folder'` instead of scanning `$HOME` or hijacking another project. `app_create_project` MUST auto-suggest a verified dedicated parent folder (`~/Documents/Apps`, `~/Projects`, or `path.dirname(recentWorkspaces[0])`) when present on disk, and MUST ask the user to specify the folder path whenever no safe parent directory is found.
 
-### Requirement: Seamless Sibling Folder-Rename Self-Healing
-When a requested or persisted workspace directory `/parent/OldFolder` no longer exists on disk, `detector.mjs` MUST inspect immediate sibling directories in `/parent`, match renamed projects by `package.json` `"name"`, normalized folder/override slug, or recent web-project rename timestamp, and migrate `workspaceOverrides`, `stepHistory`, `lastWorkspace`, and `recentWorkspaces` automatically to the new path.
+### Requirement: Seamless Sibling Folder-Rename Self-Healing & Plugin-Repo Calm Mode
+`healRenamedWorkspacePath` MUST detect renamed sibling folders (`Civic Center` -> `Civic.Center-OS`) and migrate `workspaceOverrides` and `stepHistory` automatically. `isAntigravityPluginRepo` MUST identify non-web plugin/CLI repos (`plugin.json` + `mcp_config.json`, no web dev script or `index.html`), suppressing false preview setup warnings and skipping them during implicit fallback.
 
-### Requirement: Antigravity Plugin Source & Cache Exclusion on Fallback
-`isAntigravityPluginRepo(dir)` MUST identify directories containing both `plugin.json` and `mcp_config.json` with no web dev script (`dev`, `dev:preview`, `start`, `serve`) or `index.html`. Implicit workspace resolution and `candidateWorkspaces` MUST exclude `~/.gemini/config/plugins/*` and `isAntigravityPluginRepo` directories unless explicitly requested via `workspacePath` or live `mcpRoots`.
-
-### Requirement: 1-Click Project Switcher & Manual Folder Input
-`buildSnapshot` MUST populate `candidateWorkspaces` (and `candidateProjects`) from deduplicated valid `[ws, ...mcpRoots, ...recentWorkspaces]`. The UI MUST expose a 1-click **Switch Project** list in `#project-popover` and an editable **Project Folder Path** field in `Settings → General`.
+### Requirement: Template-Aware Zero-Knowledge `.env` Doctor
+`env-doctor.mjs` MUST read variable **names** and template-default presence only (zero secret values). Keys left blank in both `.env.example` and `.env` (unless marked `# required`) MUST be classified as `optionalEmptyKeys` and counted toward `Ready` (`healthy: true`), while `initEnvFromExample` appends newly added `.env.example` keys safely when `.env` already exists.

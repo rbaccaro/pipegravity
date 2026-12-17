@@ -125,8 +125,10 @@ export interface EnvDoctorReport {
   primaryEnvFileUri?: string | null;
   requiredCount: number;
   configuredCount: number;
+  setCount?: number;
   missingKeys: string[];
   emptyKeys: string[];
+  optionalEmptyKeys?: string[];
   extraKeys: string[];
   healthy: boolean;
 }
@@ -175,6 +177,8 @@ export interface CandidateProjectItem {
 
 export interface PipeGravitySnapshot {
   workspace: string;
+  workspaceState?: 'bound' | 'needs_project_folder';
+  suggestedParentDir?: string | null;
   workspaceEpoch?: number;
   activeWorkspace?: string;
   isPluginRepo?: boolean;

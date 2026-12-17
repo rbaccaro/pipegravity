@@ -342,8 +342,55 @@ export function buildStandbyHtml(targetPort, context = {}) {
   const projName = escapeStandbyHtml(context?.projectName || 'Your Project');
   const framework = String(context?.framework || 'custom');
   const isStarter = framework === 'starter';
+  const isPluginRepo = Boolean(context?.isPluginRepo);
   const isPaused = Boolean(context?.userStopped);
   const portNum = Number(targetPort) || 0;
+
+  if (isPluginRepo) {
+    return `<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${projName} · Plugin Repository</title>
+  <style>
+    :root {
+      --bg: #0b1120; --card: #131c2e; --text: #f8fafc; --sub: #94a3b8;
+      --border: rgba(148, 163, 184, 0.2); --badge-bg: rgba(34, 197, 94, 0.14); --badge-fg: #4ade80;
+    }
+    html[data-theme="light"] {
+      --bg: #f8fafc; --card: #ffffff; --text: #0f172a; --sub: #475569;
+      --border: rgba(15, 23, 42, 0.12); --badge-bg: rgba(22, 163, 74, 0.12); --badge-fg: #16a34a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+      background: var(--bg); color: var(--text); padding: 20px;
+    }
+    .card {
+      width: 100%; max-width: 440px; padding: 26px 24px; border-radius: 16px;
+      background: var(--card); border: 1px solid var(--border); text-align: center;
+      display: flex; flex-direction: column; align-items: center; gap: 10px;
+    }
+    .pill {
+      display: inline-flex; padding: 4px 10px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 600; background: var(--badge-bg); color: var(--badge-fg);
+    }
+    h2 { margin: 2px 0 0; font-size: 18px; font-weight: 700; }
+    p { margin: 0; font-size: 13px; color: var(--sub); line-height: 1.55; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="pill">✓ MCP Plugin / CLI Repository</span>
+    <h2>${projName}</h2>
+    <p>This repository builds a plugin/CLI rather than a browser web server. Click <strong>Publish</strong> in the top right to view OpenSpec tasks, run Lint &amp; Vitest checks, or sync with GitHub.</p>
+  </div>
+  ${buildBridgeClientScript()}
+</body>
+</html>`;
+  }
 
   const commonScripts = `
   ${buildBridgeClientScript()}
