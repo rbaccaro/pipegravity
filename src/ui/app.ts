@@ -15,7 +15,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.5' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.6' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -184,7 +184,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.5 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.6 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -3119,7 +3119,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:13px;height:13px;"></span>
           <strong style="font-size:13.5px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.5</span>
+          <span class="pg-badge">v0.3.6</span>
         </div>
         <span class="pg-badge success">AGPL-3.0-only</span>
       </div>

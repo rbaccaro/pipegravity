@@ -175,6 +175,28 @@ export function validatePluginDirectory(pluginDir, label = pluginDir) {
     }
   }
 
+  // Validate README.md images for Antigravity Marketplace strict mode
+  const readmePath = path.join(pluginDir, 'README.md');
+  if (fs.existsSync(readmePath)) {
+    const readmeText = fs.readFileSync(readmePath, 'utf8');
+    const imgMatches = readmeText.matchAll(/!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g);
+    for (const m of imgMatches) {
+      const imgRef = m[1];
+      if (/^https?:\/\//i.test(imgRef)) {
+        errors.push(
+          `[${label}] README.md references external image "${imgRef}" which is blocked by Antigravity strict mode. Use plain Markdown text or a bundled relative asset.`,
+        );
+      } else if (!imgRef.startsWith('data:')) {
+        const cleanRel = imgRef.replace(/^\.\//, '');
+        if (!fs.existsSync(path.join(pluginDir, cleanRel))) {
+          errors.push(
+            `[${label}] README.md references missing relative image "${imgRef}" inside ${label}.`,
+          );
+        }
+      }
+    }
+  }
+
   // Validate skills/*/SKILL.md frontmatter
   const skillsRoot = path.join(pluginDir, 'skills');
   if (!fs.existsSync(skillsRoot)) {

@@ -1,9 +1,6 @@
 # PipeGravity
 
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](./LICENSE)
-[![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20.0.0-brightgreen.svg)](https://nodejs.org/)
-[![MCP App](https://img.shields.io/badge/Google_Antigravity-MCP_App-2563eb.svg)](https://github.com/modelcontextprotocol/ext-apps)
-[![Zero Runtime Dependencies](https://img.shields.io/badge/runtime_deps-0-success.svg)](#architecture--security)
+**License:** [GNU AGPLv3](./LICENSE) · **Node.js:** `>= 20` · **Format:** [Antigravity MCP App](https://github.com/modelcontextprotocol/ext-apps) · **Runtime Deps:** [`0`](#architecture--security)
 
 **PipeGravity** (`pipegravity`) is an open-source (**GNU AGPLv3**), cross-platform (macOS, Linux, Windows), and zero-runtime-dependency **MCP App plugin** for **Google Antigravity**.
 
