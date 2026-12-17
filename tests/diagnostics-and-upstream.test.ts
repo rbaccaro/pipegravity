@@ -5,10 +5,12 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   clearDiagnostics,
+  isPluginDiagnosticEntry as isServerPluginDiagnosticEntry,
   readDiagnostics,
   recordDiagnostic,
   sanitizeDiagnosticText,
 } from '../src/server/diagnostics.mjs';
+import { isPluginDiagnosticEntry as isUiPluginDiagnosticEntry } from '../src/ui/mcp-resilience';
 import { buildAgnosticProposalPreview } from '../src/server/upstream-contribute.mjs';
 
 const tempDirs: string[] = [];
@@ -140,5 +142,98 @@ describe('Silent Secret-Safe Diagnostic Ring Buffer & Agnostic Upstream Proposal
     const upToDate = await checkForPluginUpdate('0.3.3', { force: true, fetchImpl: mockFetchSame });
     expect(upToDate.ok).toBe(true);
     expect(upToDate.updateAvailable).toBe(false);
+  });
+
+  it('strictly separates user-app runtime errors (e.g. HTTP 5xx) from internal PipeGravity plugin errors', () => {
+    const dir = makeTempDir();
+    const diagFile = path.join(dir, 'diagnostics.jsonl');
+
+    // Legacy v0.3.8 entries recorded app_runtime_error with source: "ui"
+    recordDiagnostic(
+      {
+        category: 'app_runtime_error',
+        source: 'ui',
+        message: '[http-5xx] HTTP 500 Internal Server Error on GET /api/bootstrap',
+      },
+      diagFile,
+    );
+    recordDiagnostic(
+      {
+        category: 'app_runtime_error',
+        source: 'preview',
+        message: '[http-5xx] HTTP 500 Internal Server Error on POST /api/submit',
+      },
+      diagFile,
+    );
+    recordDiagnostic(
+      {
+        category: 'mcp_timeout',
+        source: 'ui',
+        message: 'MCP error -32001: Request timed out',
+      },
+      diagFile,
+    );
+    recordDiagnostic(
+      {
+        category: 'preview_boot_error',
+        source: 'preview',
+        message: 'Dev server exited with code 1',
+      },
+      diagFile,
+    );
+    recordDiagnostic(
+      {
+        category: 'step_failure',
+        source: 'pipeline',
+        message: 'Lint failed (exit 1)',
+      },
+      diagFile,
+    );
+
+    const reportWithoutPluginErrors = readDiagnostics({ limit: 25 }, diagFile);
+    expect(reportWithoutPluginErrors.totalCount).toBe(5);
+    expect(reportWithoutPluginErrors.pluginErrorsCount).toBe(0);
+    expect(reportWithoutPluginErrors.entries.filter((e) => isServerPluginDiagnosticEntry(e))).toHaveLength(0);
+    expect(reportWithoutPluginErrors.entries.filter((e) => isUiPluginDiagnosticEntry(e))).toHaveLength(0);
+
+    // Genuine internal plugin errors must still be classified as plugin errors
+    recordDiagnostic(
+      {
+        category: 'ui_error',
+        source: 'ui',
+        message: 'TypeError: Cannot read properties of undefined',
+      },
+      diagFile,
+    );
+    recordDiagnostic(
+      {
+        category: 'server_error',
+        source: 'server',
+        message: 'Unhandled RPC exception',
+      },
+      diagFile,
+    );
+    recordDiagnostic(
+      {
+        category: 'proxy_error',
+        source: 'proxy',
+        message: 'Bridge proxy bind failure',
+      },
+      diagFile,
+    );
+
+    const reportWithPluginErrors = readDiagnostics({ limit: 25 }, diagFile);
+    expect(reportWithPluginErrors.pluginErrorsCount).toBe(3);
+    expect(reportWithPluginErrors.entries.filter((e) => isServerPluginDiagnosticEntry(e))).toHaveLength(3);
+    expect(reportWithPluginErrors.entries.filter((e) => isUiPluginDiagnosticEntry(e))).toHaveLength(3);
+
+    // Transient MCP transport errors tagged ui_error are still suppressed in UI
+    expect(
+      isUiPluginDiagnosticEntry({
+        category: 'ui_error',
+        source: 'ui',
+        message: 'MCP error -32001: Request timed out',
+      }),
+    ).toBe(false);
   });
 });

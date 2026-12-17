@@ -13,6 +13,7 @@ import {
   connectWithRetry,
   formatMcpErrorForToast,
   getToolTimeoutMs,
+  isPluginDiagnosticEntry,
   isTransientMcpTransportError,
 } from './mcp-resilience';
 import type {
@@ -472,11 +473,16 @@ async function callAppTool(
   }
 }
 
-function logSilentDiagnostic(category: string, message: string, stack = '') {
+function logSilentDiagnostic(
+  category: string,
+  message: string,
+  stack = '',
+  source: 'ui' | 'preview' = 'ui',
+) {
   try {
     void callAppTool('app_log_diagnostic', {
       category,
-      source: 'ui',
+      source,
       message: String(message || '').slice(0, 800),
       stack: String(stack || '').slice(0, 1500),
     });
@@ -3932,22 +3938,14 @@ function renderSettingsDrawer() {
       </div>
 
       ${
-        (snapshot.diagnostics?.entries || []).filter(
-          (e) => e.category === 'ui_error' || e.source === 'ui' || e.source === 'server' || e.source === 'proxy',
-        ).length > 0
+        (snapshot.diagnostics?.entries || []).filter((e) => isPluginDiagnosticEntry(e)).length > 0
           ? `
         <div class="pg-pub-blocker" style="gap:6px;padding:8px 10px;">
           <div class="pg-pub-stage-head">
             <span class="pg-pub-stage-title" style="color:var(--pg-danger);font-size:11.5px;">${ICONS.alert}<span>Captured Plugin Error(s)</span></span>
           </div>
           ${(snapshot.diagnostics?.entries || [])
-            .filter(
-              (e) =>
-                e.category === 'ui_error' ||
-                e.source === 'ui' ||
-                e.source === 'server' ||
-                e.source === 'proxy',
-            )
+            .filter((e) => isPluginDiagnosticEntry(e))
             .slice(0, 2)
             .map(
               (entry, idx) => `
@@ -4128,8 +4126,8 @@ function renderSettingsDrawer() {
     void openUrlOrPane(discUrl);
   });
 
-  const pluginDiagEntries = (snapshot.diagnostics?.entries || []).filter(
-    (e) => e.category === 'ui_error' || e.source === 'ui' || e.source === 'server' || e.source === 'proxy',
+  const pluginDiagEntries = (snapshot.diagnostics?.entries || []).filter((e) =>
+    isPluginDiagnosticEntry(e),
   );
 
   body.querySelectorAll('[data-diag-fix-pr]').forEach((btn) => {
@@ -4665,7 +4663,7 @@ function setupDomListeners() {
       const err = data.error as CapturedRuntimeError;
       capturedErrors = [err, ...capturedErrors].slice(0, 50);
       renderErrorsUI();
-      logSilentDiagnostic('app_runtime_error', `[${err.kind}] ${err.message}`, err.stack);
+      logSilentDiagnostic('app_runtime_error', `[${err.kind}] ${err.message}`, err.stack, 'preview');
 
       const sig = `${err.kind}|${err.route}|${err.message.slice(0, 120)}`;
       if (snapshot?.autoHeal && canSendMessage() && !autoHealedSignatures.has(sig)) {

@@ -187,6 +187,19 @@ export function recordDiagnostic(
   return record;
 }
 
+export const PLUGIN_ERROR_CATEGORIES = new Set(['server_error', 'ui_error', 'proxy_error']);
+
+/**
+ * Returns true strictly when a diagnostic entry represents an internal PipeGravity plugin error
+ * (`server_error`, `ui_error`, `proxy_error`) rather than a user-app runtime error (`app_runtime_error`),
+ * pipeline gate failure (`step_failure`), dev-server boot error (`preview_boot_error`), or transient
+ * transport timeout (`mcp_timeout`) — regardless of `source`.
+ */
+export function isPluginDiagnosticEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  return PLUGIN_ERROR_CATEGORIES.has(String(entry.category || ''));
+}
+
 export function readDiagnostics(
   { limit = 25 } = {},
   diagFilePath = getDiagnosticsFilePath(),
@@ -194,8 +207,7 @@ export function readDiagnostics(
   const all = loadRawEntries(diagFilePath);
   const newestFirst = [...all].reverse();
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 25));
-  const pluginCategories = new Set(['server_error', 'ui_error', 'proxy_error']);
-  const pluginErrorsCount = all.filter((e) => pluginCategories.has(e.category)).length;
+  const pluginErrorsCount = all.filter((e) => isPluginDiagnosticEntry(e)).length;
 
   return {
     totalCount: all.length,

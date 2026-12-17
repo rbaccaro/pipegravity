@@ -113,3 +113,24 @@ export async function connectWithRetry(
   }
   throw lastErr;
 }
+
+export const PLUGIN_DIAGNOSTIC_CATEGORIES = new Set([
+  'ui_error',
+  'server_error',
+  'proxy_error',
+]);
+
+/**
+ * Returns true strictly when a diagnostic entry represents an internal PipeGravity plugin error
+ * (`ui_error`, `server_error`, `proxy_error`) and NOT a user-app preview runtime error
+ * (`app_runtime_error`, e.g. HTTP 5xx from the previewed app), `preview_boot_error`,
+ * `step_failure`, or transient `mcp_timeout` — even if legacy entries recorded `source: "ui"`.
+ */
+export function isPluginDiagnosticEntry(
+  entry: { category?: string; source?: string; message?: string } | null | undefined,
+): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  if (!PLUGIN_DIAGNOSTIC_CATEGORIES.has(String(entry.category || ''))) return false;
+  if (isTransientMcpTransportError({ message: entry.message || '' })) return false;
+  return true;
+}
