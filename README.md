@@ -9,6 +9,8 @@
 
 Built to make Antigravity welcoming for **non-technical builders, designers, founders**, and **open-source engineering teams** alike, PipeGravity gives you a calm **`Preview` + `Publish`** workspace beside your chat — seamlessly connecting **Live HMR Preview**, **Visual Element Selection**, **OpenSpec**, **Lint & TypeScript**, **Playwright Browser E2E**, **GitHub**, and **Google Cloud / Firebase** with **zero `node_modules` at runtime** and **zero Settings setup**.
 
+> **Save $300–$1,200+ per year vs. proprietary credit-based AI builders:** PipeGravity is 100% free and open-source (AGPLv3) with zero platform markups, credit lock-in, or per-seat fees — previewing, visual element selection, running checks, GitHub PRs, and deploying to your own cloud free tiers cost **$0**.
+
 ![PipeGravity live preview, Antigravity chat integration, and Settings drawer](docs/images/pipegravity-preview.png)
 
 ---
