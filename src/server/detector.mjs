@@ -916,9 +916,47 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
   let framework = 'custom';
   let defaultPort = 8080;
   let defaultDevCmd = '';
+  let selectedScriptKey = null;
+
+  /**
+   * Detects heavy full-stack / backend / container dev scripts that should NOT be
+   * auto-selected for lightweight local UI Live Preview when a frontend-only option exists.
+   */
+  const isHeavyFullStackDevScript = (rawCmd) => {
+    const cmd = String(rawCmd || '').trim();
+    if (!cmd) return false;
+    return /\b(?:docker[\s-]compose|podman[\s-]compose|docker\s+run|nodemon|ts-node-dev|ts-node|tsx\b[^&|;]*\bserver|node\b[^&|;]*\bserver|bun\b[^&|;]*\bserver|supabase\s+start|pg_ctl|postgres|redis-server|mongod)\b/i.test(
+      cmd,
+    );
+  };
+
+  const FRONTEND_PREVIEW_SCRIPT_KEYS = [
+    'dev:preview',
+    'dev:ui',
+    'dev:web',
+    'dev:client',
+    'dev:frontend',
+  ];
+
+  const pickLightweightFrontendScript = (primaryKeys, fallbackCmd) => {
+    for (const key of FRONTEND_PREVIEW_SCRIPT_KEYS) {
+      if (scripts[key]) {
+        selectedScriptKey = key;
+        return formatRunScript(pm || 'npm', key);
+      }
+    }
+    for (const key of primaryKeys) {
+      if (scripts[key] && !isHeavyFullStackDevScript(scripts[key])) {
+        selectedScriptKey = key;
+        return formatRunScript(pm || 'npm', key);
+      }
+    }
+    selectedScriptKey = null;
+    return fallbackCmd;
+  };
 
   const pickNodeDevScript = () => {
-    for (const key of ['dev:preview', 'dev', 'start', 'serve']) {
+    for (const key of [...FRONTEND_PREVIEW_SCRIPT_KEYS, 'dev', 'start', 'serve']) {
       if (scripts[key]) return key;
     }
     return null;
@@ -927,16 +965,16 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
   if (nextConfig || allDeps.next) {
     framework = 'nextjs';
     defaultPort = 3000;
-    defaultDevCmd = scripts.dev ? formatRunScript(pm || 'npm', 'dev') : 'npx next dev';
+    defaultDevCmd = pickLightweightFrontendScript(['dev'], 'npx next dev');
   } else if (nuxtConfig || allDeps.nuxt) {
     framework = 'nuxt';
     defaultPort = 3000;
-    defaultDevCmd = scripts.dev ? formatRunScript(pm || 'npm', 'dev') : 'npx nuxi dev';
+    defaultDevCmd = pickLightweightFrontendScript(['dev'], 'npx nuxi dev');
   } else if (svelteConfig || allDeps['@sveltejs/kit']) {
     framework = 'sveltekit';
     const cfgPort = extractPortFromConfigFile(workspaceDir, viteConfig);
     defaultPort = cfgPort || 5173;
-    defaultDevCmd = scripts.dev ? formatRunScript(pm || 'npm', 'dev') : 'npx vite dev';
+    defaultDevCmd = pickLightweightFrontendScript(['dev'], 'npx vite dev');
   } else if (
     remixOrRrConfig ||
     allDeps['@remix-run/dev'] ||
@@ -945,43 +983,45 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     framework = 'remix';
     const cfgPort = extractPortFromConfigFile(workspaceDir, viteConfig);
     defaultPort = cfgPort || 5173;
-    defaultDevCmd = scripts.dev ? formatRunScript(pm || 'npm', 'dev') : 'npx vite';
+    defaultDevCmd = pickLightweightFrontendScript(['dev'], 'npx vite');
   } else if (astroConfig || allDeps.astro) {
     framework = 'astro';
     defaultPort = 4321;
-    defaultDevCmd = scripts.dev ? formatRunScript(pm || 'npm', 'dev') : 'npx astro dev';
+    defaultDevCmd = pickLightweightFrontendScript(['dev'], 'npx astro dev');
   } else if (angularConfig || allDeps['@angular/core']) {
     framework = 'angular';
     defaultPort = 4200;
-    const key = scripts.start ? 'start' : scripts.dev ? 'dev' : null;
-    defaultDevCmd = key ? formatRunScript(pm || 'npm', key) : 'npx ng serve';
+    defaultDevCmd = pickLightweightFrontendScript(['start', 'dev'], 'npx ng serve');
   } else if (viteConfig || allDeps.vite) {
     framework = 'vite';
     const cfgPort = extractPortFromConfigFile(workspaceDir, viteConfig);
     defaultPort = cfgPort || 5173;
-    const devScriptKey = scripts['dev:preview'] ? 'dev:preview' : scripts.dev ? 'dev' : null;
-    defaultDevCmd = devScriptKey
-      ? formatRunScript(pm || 'npm', devScriptKey)
-      : 'npx vite';
+    defaultDevCmd = pickLightweightFrontendScript(['dev'], 'npx vite');
   } else if (allDeps.expo) {
     framework = 'expo';
     defaultPort = 8081;
-    const key = scripts.web ? 'web' : scripts.start ? 'start' : null;
-    defaultDevCmd = key ? formatRunScript(pm || 'npm', key) : 'npx expo start --web';
+    defaultDevCmd = pickLightweightFrontendScript(['web', 'start'], 'npx expo start --web');
   } else if (allDeps['react-scripts']) {
     framework = 'cra';
     defaultPort = 3000;
-    defaultDevCmd = scripts.start ? formatRunScript(pm || 'npm', 'start') : 'npx react-scripts start';
+    defaultDevCmd = pickLightweightFrontendScript(['start'], 'npx react-scripts start');
   } else if (pkgJson) {
-    const devScriptKey = pickNodeDevScript();
-    if (devScriptKey) {
+    const previewKey = FRONTEND_PREVIEW_SCRIPT_KEYS.find((k) => Boolean(scripts[k])) || null;
+    const devScriptKey = previewKey || pickNodeDevScript();
+    if (previewKey) {
       framework = 'node';
-      defaultDevCmd = formatRunScript(pm || 'npm', devScriptKey);
-      defaultPort = extractPortFromCommand(scripts[devScriptKey]) || 3000;
-    } else if (staticEntry) {
+      selectedScriptKey = previewKey;
+      defaultDevCmd = formatRunScript(pm || 'npm', previewKey);
+      defaultPort = extractPortFromCommand(scripts[previewKey]) || 3000;
+    } else if (staticEntry && (!devScriptKey || isHeavyFullStackDevScript(scripts[devScriptKey]))) {
       framework = 'static';
       defaultPort = 4173;
       defaultDevCmd = BUILTIN_STATIC_CMD;
+    } else if (devScriptKey) {
+      framework = 'node';
+      selectedScriptKey = devScriptKey;
+      defaultDevCmd = formatRunScript(pm || 'npm', devScriptKey);
+      defaultPort = extractPortFromCommand(scripts[devScriptKey]) || 3000;
     } else {
       framework = 'node';
       defaultPort = 3000;
@@ -1045,11 +1085,9 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     defaultDevCmd = BUILTIN_STATIC_CMD;
   }
 
-  // Refine port if explicitly passed inside package.json dev script
-  if (pkgJson) {
-    const rawScript =
-      scripts['dev:preview'] || scripts.dev || scripts.start || scripts.serve || '';
-    const scriptPort = extractPortFromCommand(rawScript);
+  // Refine port if explicitly passed inside the selected package.json dev script
+  if (pkgJson && selectedScriptKey && scripts[selectedScriptKey]) {
+    const scriptPort = extractPortFromCommand(scripts[selectedScriptKey]);
     if (scriptPort) defaultPort = scriptPort;
   }
 
