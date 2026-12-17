@@ -82,12 +82,25 @@ function cmdDoctor() {
         : cleanedRecent[0] || null;
 
     for (const key of Object.keys(state.workspaceOverrides || {})) {
-      if (!isValidDirectory(key)) {
+      const val = state.workspaceOverrides[key];
+      if (
+        !isValidDirectory(key) ||
+        isInstalledPluginCachePath(key) ||
+        !val ||
+        Object.keys(val).length === 0
+      ) {
         delete state.workspaceOverrides[key];
       }
     }
     for (const key of Object.keys(state.stepHistory || {})) {
-      if (!isValidDirectory(key)) {
+      const val = state.stepHistory[key];
+      if (
+        !isValidDirectory(key) ||
+        isInstalledPluginCachePath(key) ||
+        isAntigravityPluginRepo(key) ||
+        !val ||
+        Object.keys(val).length === 0
+      ) {
         delete state.stepHistory[key];
       }
     }

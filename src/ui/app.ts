@@ -7,6 +7,7 @@ import {
 import { z } from 'zod';
 import { ICONS } from './icons';
 import type {
+  BrowseFoldersResult,
   CapturedRuntimeError,
   CheckpointCommit,
   PipeGravitySnapshot,
@@ -14,7 +15,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.2.3' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.2.4' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -37,6 +38,11 @@ let epochSwitchInFlight = false;
 let newProjectNameDraft = '';
 let newProjectParentDraft = '';
 let existingFolderDraft = '';
+let manualFolderOverlayMode: 'choose' | 'create' | null = null;
+let awaitingChatWorkspaceBind = false;
+let folderBrowserTarget: 'open_existing' | 'new_parent' | null = null;
+let folderBrowserData: BrowseFoldersResult | null = null;
+let folderBrowserLoading = false;
 let checkpoints: CheckpointCommit[] = [];
 let activeMode: 'preview' | 'publish' = 'preview';
 let activeDrawer: 'history' | 'settings' | null = null;
@@ -496,16 +502,102 @@ function renderPreviewStartupBanner() {
   });
 }
 
+async function loadFolderBrowser(
+  dirPath?: string,
+  target: 'open_existing' | 'new_parent' = 'open_existing',
+) {
+  folderBrowserTarget = target;
+  folderBrowserLoading = true;
+  renderUnboundProjectOverlay();
+  try {
+    const res = await app.callServerTool({
+      name: 'app_browse_folders',
+      arguments: dirPath ? { dirPath } : {},
+    });
+    if (!res.isError && res.structuredContent) {
+      folderBrowserData = res.structuredContent as unknown as BrowseFoldersResult;
+      if (target === 'new_parent' && folderBrowserData.currentDir) {
+        newProjectParentDraft = folderBrowserData.currentDir;
+      }
+    }
+  } catch {
+    // ignore
+  } finally {
+    folderBrowserLoading = false;
+    renderUnboundProjectOverlay();
+  }
+}
+
+function renderFolderBrowserWidget(mode: 'open_existing' | 'new_parent'): string {
+  if (folderBrowserTarget !== mode) return '';
+  if (folderBrowserLoading && !folderBrowserData) {
+    return `<div class="pg-subtitle" style="padding:6px 0;">Loading folders…</div>`;
+  }
+  if (!folderBrowserData) return '';
+
+  const cur = folderBrowserData.currentDir;
+  const parent = folderBrowserData.parentDir;
+  const entries = folderBrowserData.entries;
+
+  return `
+    <div class="pg-folder-browser">
+      <div class="pg-folder-browser-head">
+        ${
+          parent
+            ? `<button class="pg-pill-btn" data-browse-nav="${escapeHtml(parent)}" data-browse-mode="${mode}" type="button">↑ Up</button>`
+            : ''
+        }
+        <span class="pg-folder-browser-path" title="${escapeHtml(cur)}">${escapeHtml(cur)}</span>
+        ${
+          mode === 'new_parent'
+            ? `<button class="pg-pill-btn primary" data-pick-parent="${escapeHtml(cur)}" type="button">${ICONS.check} Save Here</button>`
+            : folderBrowserData.canSelectAsProject
+              ? `<button class="pg-pill-btn primary" data-open-folder="${escapeHtml(cur)}" type="button">Open Current</button>`
+              : ''
+        }
+        <button class="pg-pill-btn" data-close-browser="1" type="button" title="Close browser">${ICONS.close}</button>
+      </div>
+      <div class="pg-folder-list">
+        ${
+          entries.length === 0
+            ? `<div class="pg-subtitle" style="padding:10px;">No subfolders inside this directory.</div>`
+            : entries
+                .map(
+                  (ent) => `
+                  <div class="pg-folder-row">
+                    <button class="pg-folder-nav-btn" data-browse-nav="${escapeHtml(ent.path)}" data-browse-mode="${mode}" type="button" title="${escapeHtml(ent.path)}">
+                      ${ICONS.folder}
+                      <span>${escapeHtml(ent.name)}</span>
+                      ${ent.framework ? `<span class="pg-badge">${escapeHtml(ent.framework)}</span>` : ''}
+                    </button>
+                    ${
+                      mode === 'open_existing' && !ent.isPluginRepo
+                        ? `<button class="pg-pill-btn ${ent.isProject ? 'primary' : ''}" data-open-folder="${escapeHtml(ent.path)}" type="button">Open</button>`
+                        : mode === 'new_parent' && !ent.isProject && !ent.isPluginRepo
+                          ? `<button class="pg-pill-btn" data-pick-parent="${escapeHtml(ent.path)}" type="button">Use</button>`
+                          : ''
+                    }
+                  </div>
+                `,
+                )
+                .join('')
+        }
+      </div>
+    </div>
+  `;
+}
+
 function renderUnboundProjectOverlay() {
   const overlay = $('unbound-project-overlay');
   const subbar = document.querySelector('#panel-preview .pg-subbar') as HTMLElement | null;
   const isUnbound = snapshot?.workspaceState === 'needs_project_folder';
+  const showOverlay = Boolean(isUnbound || manualFolderOverlayMode !== null);
 
-  overlay.classList.toggle('visible', Boolean(isUnbound));
+  overlay.classList.toggle('visible', showOverlay);
   if (subbar) {
-    subbar.style.display = isUnbound ? 'none' : 'flex';
+    subbar.style.display = showOverlay ? 'none' : 'flex';
   }
-  if (!isUnbound || !snapshot) {
+  if (!showOverlay || !snapshot) {
     overlay.innerHTML = '';
     return;
   }
@@ -515,47 +607,111 @@ function renderUnboundProjectOverlay() {
     newProjectParentDraft = suggestedParent;
   }
   const allowMsg = canSendMessage();
+  const openIdeProjects = snapshot.openIdeProjects || [];
+  const createFirst = manualFolderOverlayMode === 'create' || (isUnbound && openIdeProjects.length === 0 && manualFolderOverlayMode !== 'choose');
+
+  const openExistingCard = `
+    <div class="pg-card">
+      <div class="pg-card-head">
+        <strong style="font-size:13.5px;">Open an Existing Project Folder</strong>
+        <button id="btn-browse-existing" class="pg-btn ${folderBrowserTarget === 'open_existing' ? '' : 'primary'}" type="button">
+          ${ICONS.folder} ${folderBrowserTarget === 'open_existing' ? 'Hide Folders' : 'Browse Folders…'}
+        </button>
+      </div>
+      <div class="pg-subtitle">Pick your project folder visually below, or paste its folder path:</div>
+      ${renderFolderBrowserWidget('open_existing')}
+      <div class="pg-actions-row">
+        <input id="unbound-existing-dir" class="pg-input mono" style="flex:1;" type="text" placeholder="e.g. ~/Documents/Apps/my-existing-app" value="${escapeHtml(existingFolderDraft)}" />
+        <button id="btn-open-existing-dir" class="pg-btn" type="button">Open Path</button>
+      </div>
+    </div>
+  `;
+
+  const createNewCard = `
+    <div class="pg-card">
+      <div class="pg-card-head">
+        <strong style="font-size:13.5px;">Start a Brand-New Project</strong>
+        <span class="pg-badge">${isUnbound ? 'No Folder Open Yet' : 'New Folder'}</span>
+      </div>
+      <div class="pg-subtitle">
+        Create a clean folder with live preview &amp; version history ready${
+          suggestedParent
+            ? ''
+            : ' — pick or enter where you want your new project saved'
+        }.
+      </div>
+      <div class="pg-field-grid">
+        <label class="pg-field-label">New Project Name
+          <input id="unbound-proj-name" class="pg-input" type="text" placeholder="e.g. cozy-bakery" value="${escapeHtml(newProjectNameDraft)}" />
+        </label>
+        <label class="pg-field-label">${suggestedParent ? 'Save Inside Folder' : 'Save Inside Folder (Required)'}
+          <div class="pg-actions-row" style="width:100%;">
+            <input id="unbound-parent-dir" class="pg-input mono" style="flex:1;" type="text" placeholder="Click Browse… or type e.g. ~/Documents/Apps" value="${escapeHtml(newProjectParentDraft)}" />
+            <button id="btn-browse-parent" class="pg-btn" type="button">${ICONS.folder} Browse…</button>
+          </div>
+        </label>
+      </div>
+      ${renderFolderBrowserWidget('new_parent')}
+      <div class="pg-actions-row">
+        <button id="btn-create-unbound-proj" class="pg-btn primary" type="button">${ICONS.sparkles} Create Folder &amp; Launch Preview</button>
+      </div>
+    </div>
+  `;
 
   overlay.innerHTML = `
     <div class="pg-unbound-box">
-      <div class="pg-card">
-        <div class="pg-card-head">
-          <strong style="font-size:14px;">Start a Brand-New Project</strong>
-          <span class="pg-badge">No Folder Open Yet</span>
-        </div>
-        <div class="pg-subtitle">
-          This chat isn't linked to a project folder yet. Create a clean folder for your new app below${
-            suggestedParent
-              ? ''
-              : ' — since no default projects folder was found automatically, please enter where you would like to save it'
-          }.
-        </div>
-        <div class="pg-field-grid">
-          <label class="pg-field-label">New Project Name
-            <input id="unbound-proj-name" class="pg-input" type="text" placeholder="e.g. cozy-bakery" value="${escapeHtml(newProjectNameDraft)}" />
-          </label>
-          <label class="pg-field-label">${suggestedParent ? 'Save Inside Folder' : 'Save Inside Folder (Required)'}
-            <input id="unbound-parent-dir" class="pg-input mono" type="text" placeholder="e.g. ~/Documents/Projects" value="${escapeHtml(newProjectParentDraft)}" />
-          </label>
-        </div>
-        <div class="pg-actions-row">
-          <button id="btn-create-unbound-proj" class="pg-btn primary" type="button">${ICONS.sparkles} Create Folder &amp; Launch Preview</button>
-          ${
-            allowMsg
-              ? `<button id="btn-ask-chat-folder" class="pg-btn" type="button">Ask Chat to Help Pick Folder</button>`
-              : ''
-          }
-        </div>
-      </div>
+      ${
+        !isUnbound && snapshot.workspace
+          ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+               <strong style="font-size:13px;">Choose or Create Project Folder</strong>
+               <button id="btn-cancel-folder-overlay" class="pg-btn" type="button">← Back to ${escapeHtml(snapshot.stack.projectName)}</button>
+             </div>`
+          : ''
+      }
 
-      <div class="pg-card">
-        <strong style="font-size:13px;">Already Have a Project Folder?</strong>
-        <div class="pg-subtitle">Point this window directly to your existing project folder:</div>
-        <div class="pg-actions-row">
-          <input id="unbound-existing-dir" class="pg-input mono" style="flex:1;" type="text" placeholder="e.g. ~/Documents/Apps/my-existing-app" value="${escapeHtml(existingFolderDraft)}" />
-          <button id="btn-open-existing-dir" class="pg-btn" type="button">Open Folder</button>
-        </div>
-      </div>
+      ${
+        allowMsg
+          ? `<div class="pg-card" style="border-color:rgba(37,99,235,0.35);background:var(--pg-accent-soft);">
+               <div class="pg-card-head">
+                 <div style="min-width:0;flex:1;">
+                   <strong style="font-size:13px;">Working in an Antigravity Chat?</strong>
+                   <div class="pg-subtitle">Let this window's chat agent connect its exact project folder automatically in 1 click.</div>
+                 </div>
+                 <button id="btn-ask-chat-folder" class="pg-btn primary" type="button">${ICONS.sparkles} Detect Folder from Chat</button>
+               </div>
+             </div>`
+          : ''
+      }
+
+      ${
+        openIdeProjects.length > 0
+          ? `<div class="pg-card">
+               <div class="pg-card-head">
+                 <strong style="font-size:13.5px;">Confirm Folder for This Window</strong>
+                 <span class="pg-badge">${openIdeProjects.length} open in Antigravity</span>
+               </div>
+               <div class="pg-subtitle">Multiple workspaces are open across Antigravity. Click the project that belongs to this window:</div>
+               <div style="display:flex;flex-direction:column;gap:6px;">
+                 ${openIdeProjects
+                   .map(
+                     (item) => `
+                     <div class="pg-folder-row" style="border:1px solid var(--pg-border);border-radius:8px;">
+                       <div style="min-width:0;flex:1;">
+                         <div style="font-weight:600;font-size:12.5px;">${escapeHtml(item.projectName)}</div>
+                         <div class="pg-subtitle" style="font-family:var(--pg-mono);font-size:10.5px;">${escapeHtml(formatShortFolderPath(item.workspace))}</div>
+                       </div>
+                       <span class="pg-badge">${escapeHtml(item.framework)}</span>
+                       <button class="pg-btn primary" data-open-folder="${escapeHtml(item.workspace)}" type="button">Use Folder</button>
+                     </div>
+                   `,
+                   )
+                   .join('')}
+               </div>
+             </div>`
+          : ''
+      }
+
+      ${createFirst ? `${createNewCard}${openExistingCard}` : `${openExistingCard}${createNewCard}`}
     </div>
   `;
 
@@ -573,6 +729,76 @@ function renderUnboundProjectOverlay() {
     existingFolderDraft = existInp.value;
   });
 
+  document.getElementById('btn-cancel-folder-overlay')?.addEventListener('click', () => {
+    manualFolderOverlayMode = null;
+    folderBrowserTarget = null;
+    renderUnboundProjectOverlay();
+  });
+
+  document.getElementById('btn-browse-existing')?.addEventListener('click', () => {
+    if (folderBrowserTarget === 'open_existing') {
+      folderBrowserTarget = null;
+      renderUnboundProjectOverlay();
+      return;
+    }
+    const startDir =
+      existingFolderDraft.trim() ||
+      (snapshot?.workspace ? snapshot.workspace : '') ||
+      suggestedParent ||
+      undefined;
+    void loadFolderBrowser(startDir, 'open_existing');
+  });
+
+  document.getElementById('btn-browse-parent')?.addEventListener('click', () => {
+    if (folderBrowserTarget === 'new_parent') {
+      folderBrowserTarget = null;
+      renderUnboundProjectOverlay();
+      return;
+    }
+    const startDir = newProjectParentDraft.trim() || suggestedParent || undefined;
+    void loadFolderBrowser(startDir, 'new_parent');
+  });
+
+  overlay.querySelectorAll('[data-close-browser]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      folderBrowserTarget = null;
+      renderUnboundProjectOverlay();
+    });
+  });
+
+  overlay.querySelectorAll('[data-browse-nav]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetDir = (btn as HTMLElement).dataset.browseNav || '';
+      const mode = ((btn as HTMLElement).dataset.browseMode || 'open_existing') as
+        | 'open_existing'
+        | 'new_parent';
+      if (targetDir) {
+        void loadFolderBrowser(targetDir, mode);
+      }
+    });
+  });
+
+  overlay.querySelectorAll('[data-pick-parent]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const chosen = (btn as HTMLElement).dataset.pickParent || '';
+      if (chosen) {
+        newProjectParentDraft = chosen;
+        folderBrowserTarget = null;
+        renderUnboundProjectOverlay();
+        showToast(`Saving inside ${formatShortFolderPath(chosen)}`);
+      }
+    });
+  });
+
+  overlay.querySelectorAll('[data-open-folder]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const chosen = (btn as HTMLElement).dataset.openFolder || '';
+      if (chosen) {
+        await switchWorkspaceFromUi(chosen);
+      }
+    });
+  });
+
   document.getElementById('btn-create-unbound-proj')?.addEventListener('click', async () => {
     const projName = (nameInp?.value || newProjectNameDraft).trim();
     const parentDir = (parentInp?.value || newProjectParentDraft).trim();
@@ -581,7 +807,8 @@ function renderUnboundProjectOverlay() {
       return;
     }
     if (!parentDir) {
-      showToast('Please enter the parent folder path where your project should be saved.');
+      showToast('Click Browse… to pick the parent folder where your project should be saved.');
+      void loadFolderBrowser(undefined, 'new_parent');
       return;
     }
     const res = await app.callServerTool({
@@ -598,6 +825,9 @@ function renderUnboundProjectOverlay() {
     if (res.structuredContent) {
       const createdSnap = res.structuredContent as unknown as PipeGravitySnapshot;
       newProjectNameDraft = '';
+      manualFolderOverlayMode = null;
+      folderBrowserTarget = null;
+      awaitingChatWorkspaceBind = false;
       applySnapshot(createdSnap, { allowWorkspaceSwitch: true });
       ensureSettingsDraft(true);
       showToast(`Created ${createdSnap.stack.projectName}!`);
@@ -617,16 +847,17 @@ function renderUnboundProjectOverlay() {
   document.getElementById('btn-open-existing-dir')?.addEventListener('click', async () => {
     const target = (existInp?.value || existingFolderDraft).trim();
     if (!target) {
-      showToast('Enter the path to your existing project folder.');
+      void loadFolderBrowser(undefined, 'open_existing');
       return;
     }
     await switchWorkspaceFromUi(target);
   });
 
   document.getElementById('btn-ask-chat-folder')?.addEventListener('click', () => {
+    awaitingChatWorkspaceBind = true;
     void sendPromptToAgent(
-      'I want to start a new project (or open an existing folder) with PipeGravity, and this chat has no workspace folder bound yet. Please ask me where I want my project folder located, then pass that `workspacePath` to `open_pipegravity`.',
-      'Asked chat to help choose your project folder.',
+      'Please connect PipeGravity to this conversation\'s active workspace folder by calling `open_pipegravity` with `workspacePath` (or if this chat has no project folder yet, ask me where I want to create it).',
+      'Asked chat to connect this window\'s project folder.',
     );
   });
 }
@@ -721,9 +952,22 @@ async function switchWorkspaceFromUi(targetWorkspace: string) {
   if (res.structuredContent) {
     const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot;
     projectPopoverOpen = false;
+    manualFolderOverlayMode = null;
+    folderBrowserTarget = null;
+    awaitingChatWorkspaceBind = false;
     applySnapshot(nextSnap, { allowWorkspaceSwitch: true });
     ensureSettingsDraft(true);
     showToast(`Switched to ${nextSnap.stack.projectName}`);
+    if (canUpdateContext() && nextSnap.workspace) {
+      await app.updateModelContext({
+        content: [
+          {
+            type: 'text',
+            text: `Active PipeGravity workspace folder set to \`${nextSnap.workspace}\`.`,
+          },
+        ],
+      });
+    }
   }
 }
 
@@ -755,6 +999,11 @@ function renderProjectPopover() {
       <span class="pg-badge">${escapeHtml(snapshot.stack.framework)}</span>
     </div>
 
+    <div class="pg-actions-row">
+      <button id="pop-btn-change-folder" class="pg-pill-btn ${snapshot.isPluginRepo ? 'primary' : ''}" type="button">${ICONS.folder} Change Folder…</button>
+      <button id="pop-btn-new-project" class="pg-pill-btn" type="button">${ICONS.plus} New Project</button>
+    </div>
+
     <div style="border-top:1px solid var(--pg-border);padding-top:9px;">
       <div style="font-weight:600;font-size:12px;margin-bottom:5px;">
         ${ICONS.branch} Git Branch ${g.isFork ? '<span class="pg-badge">Fork</span>' : ''}
@@ -784,6 +1033,28 @@ function renderProjectPopover() {
       }
     </div>
   `;
+
+  document.getElementById('pop-btn-change-folder')?.addEventListener('click', () => {
+    projectPopoverOpen = false;
+    renderProjectPopover();
+    openDrawer(null);
+    setMode('preview');
+    manualFolderOverlayMode = 'choose';
+    const parentCandidate = snapshot?.workspace
+      ? snapshot.workspace.replace(/[\\/][^\\/]+$/, '')
+      : snapshot?.suggestedParentDir || undefined;
+    void loadFolderBrowser(parentCandidate || undefined, 'open_existing');
+  });
+
+  document.getElementById('pop-btn-new-project')?.addEventListener('click', () => {
+    projectPopoverOpen = false;
+    renderProjectPopover();
+    openDrawer(null);
+    setMode('preview');
+    manualFolderOverlayMode = 'create';
+    folderBrowserTarget = null;
+    renderUnboundProjectOverlay();
+  });
 
   document.getElementById('pop-btn-go-git')?.addEventListener('click', () => {
     projectPopoverOpen = false;
@@ -1908,7 +2179,7 @@ function renderSettingsDrawer() {
           <div style="display:flex;align-items:center;gap:8px;">
             <span class="pg-logo-dot" style="width:14px;height:14px;border-radius:4px;"></span>
             <strong style="font-size:14px;">PipeGravity</strong>
-            <span class="pg-badge">v0.2.3</span>
+            <span class="pg-badge">v0.2.4</span>
           </div>
           <span class="pg-badge success">AGPL-3.0-only</span>
         </div>
@@ -2536,11 +2807,13 @@ function applySnapshot(
 ) {
   const nextEpoch = next.workspaceEpoch ?? 0;
   const epochAdvanced = snapshot !== null && nextEpoch > lastSeenWorkspaceEpoch;
-  const currentlyUnbound = !pinnedWorkspace || snapshot?.workspaceState === 'needs_project_folder';
+  const currentlyUnbound =
+    !pinnedWorkspace ||
+    snapshot?.workspaceState === 'needs_project_folder' ||
+    awaitingChatWorkspaceBind;
 
-  // Only an UNBOUND (folderless) pane adopts a newly created/configured workspace from background epoch bumps.
-  // Any window already bound to its own project stays 100% locked to its own project unless switched via
-  // direct `ontoolresult` for this conversation, `app_set_workspace`, or sibling folder-rename self-healing!
+  // Only an UNBOUND pane (or a pane explicitly waiting on "Detect Folder from Chat") adopts a newly
+  // configured workspace from background epoch bumps. Bound windows stay strictly isolated.
   if (
     !opts.allowWorkspaceSwitch &&
     currentlyUnbound &&
@@ -2557,6 +2830,9 @@ function applySnapshot(
       })
       .then((res) => {
         if (res.structuredContent) {
+          manualFolderOverlayMode = null;
+          folderBrowserTarget = null;
+          awaitingChatWorkspaceBind = false;
           applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot, {
             allowWorkspaceSwitch: true,
           });
@@ -2570,6 +2846,12 @@ function applySnapshot(
 
   if (nextEpoch > lastSeenWorkspaceEpoch) {
     lastSeenWorkspaceEpoch = nextEpoch;
+  }
+
+  if (opts.allowWorkspaceSwitch && next.workspace) {
+    manualFolderOverlayMode = null;
+    folderBrowserTarget = null;
+    awaitingChatWorkspaceBind = false;
   }
 
   const canSwitchWorkspace =
@@ -2754,6 +3036,11 @@ function setupDomListeners() {
       if (projectPopoverOpen) {
         projectPopoverOpen = false;
         renderProjectPopover();
+      }
+      if (manualFolderOverlayMode !== null) {
+        manualFolderOverlayMode = null;
+        folderBrowserTarget = null;
+        renderUnboundProjectOverlay();
       }
     }
   });

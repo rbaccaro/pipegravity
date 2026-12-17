@@ -4,6 +4,18 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-16
+
+### Added & Fixed
+
+- **Smart Multi-Root Workspace Detection (`src/server/server.mjs`, `src/server/detector.mjs`):**
+  - Side Pane `+` launches (`open_pipegravity({})` with empty args) now automatically skip open Antigravity plugin source repositories (`isAntigravityPluginRepo === true`, such as `PipeGravity` itself) so the user's actual web app workspace (`Civic.Center-OS`, etc.) is detected and auto-started immediately.
+  - Eliminated cross-window `lastFallbackWorkspace` leakage on `{}` window launches so folderless chats reliably enter `needs_project_folder` mode, and multi-app sessions prompt 1-click confirmation instead of guessing the wrong window's project.
+- **Visual Folder Browser & Topbar `Change Folder…` / `+ New Project` (`src/ui/app.ts`, `src/server/detector.mjs`):**
+  - Added `app_browse_folders` + an inline clickable visual Folder Browser (`Browse Folders…`) so non-technical users never have to type raw filesystem paths.
+  - Added `Change Folder…`, `+ New Project`, and 1-click `Detect Folder from Chat` actions inside `#project-popover` and the folder setup screen while preserving strict 1-window = 1-project isolation.
+- **Lean Single-Job GitHub CI (`ci.yml`):** Streamlined PR verification from a 6-job multi-OS matrix down to a single ~25-second `Gate / Deterministic Verify` runner on `ubuntu-latest` with zero runner-queue or Windows boot overhead.
+
 ## [0.2.3] - 2026-12-16
 
 ### Added & Fixed
