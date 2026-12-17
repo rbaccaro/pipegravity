@@ -8,78 +8,56 @@
   </head>
   <body>
     <div id="app-shell">
-      <!-- Single Unified Top Command Bar -->
+      <!-- Single Unified Pill Header -->
       <header class="pg-topbar">
         <div class="pg-topbar-left">
-          <button id="btn-project-menu" class="pg-project-pill" type="button" title="Git branch for this project">
-            <span class="pg-logo-dot" aria-hidden="true"></span>
-            <span id="hdr-project" class="pg-project-name">project</span>
-            <span class="pg-sep">·</span>
-            <span id="hdr-branch" class="pg-branch-label">main</span>
-            <span id="hdr-chevron" class="pg-icon-inline"></span>
+          <nav class="pg-preview-cluster" aria-label="Project, History &amp; Settings">
+            <button id="tab-btn-preview" class="pg-brand-pill active" aria-pressed="true" type="button" title="Live Preview">
+              <span id="preview-live-dot" class="pg-dot"></span>
+              <span id="hdr-project" class="pg-project-name">PipeGravity</span>
+            </button>
+            <span class="pg-cluster-divider" aria-hidden="true"></span>
+            <button id="btn-open-history" class="pg-icon-pill" type="button" title="Version History &amp; Checkpoints" aria-label="Version History"></button>
+            <button id="btn-open-settings" class="pg-icon-pill" type="button" title="Settings" aria-label="Settings">
+              <span id="settings-icon-slot"></span>
+              <span id="env-warn-dot" class="pg-corner-dot" style="display:none"></span>
+            </button>
+          </nav>
+
+          <button id="btn-errors" class="pg-pill-btn danger-soft" type="button" style="display:none" title="View captured runtime errors">
+            <span id="err-count">0</span> Issues
           </button>
         </div>
 
-        <nav class="pg-preview-cluster" aria-label="Preview, History &amp; Settings">
-          <button id="tab-btn-preview" class="pg-preview-tab active" aria-pressed="true" type="button" title="Live Preview">
-            <span id="preview-live-dot" class="pg-dot"></span>
-            Preview
-          </button>
-          <button id="btn-open-history" class="pg-icon-pill" type="button" title="Version History &amp; Checkpoints" aria-label="Version History"></button>
-          <button id="btn-open-settings" class="pg-icon-pill" type="button" title="Settings, Support &amp; About" aria-label="Settings, Support &amp; About">
-            <span id="settings-icon-slot"></span>
-            <span id="env-warn-dot" class="pg-corner-dot" style="display:none"></span>
-          </button>
-        </nav>
+        <div id="header-center-bar" class="pg-center-bar">
+          <button id="btn-device-cycle" class="pg-header-icon-btn" type="button" title="Switch viewport (Desktop / Tablet / Mobile)" aria-label="Switch viewport"></button>
+          <button id="btn-rotate" class="pg-header-icon-btn" type="button" title="Rotate Portrait / Landscape" style="display:none" aria-label="Rotate viewport"></button>
+          <span id="viewport-dims" class="pg-dims-label" style="display:none"></span>
+
+          <div class="pg-address-pill">
+            <button id="btn-nav-reload" class="pg-url-reload" type="button" title="Reload preview (or start if paused)" aria-label="Reload preview"></button>
+            <form id="route-form" class="pg-route-form">
+              <input id="route-input" class="pg-url-input" type="text" value="/" aria-label="Preview route" placeholder="/" />
+            </form>
+          </div>
+
+          <button id="btn-inspect" class="pg-header-icon-btn" type="button" title="Select any UI element to edit in chat" aria-label="Select Element"></button>
+          <button id="btn-popout" class="pg-header-icon-btn" type="button" title="Open preview in browser" aria-label="Open in browser"></button>
+        </div>
 
         <div class="pg-topbar-right">
-          <button id="btn-publish-cta" class="pg-publish-btn" aria-pressed="false" type="button" title="Plan, verify, sync GitHub &amp; publish live">
-            <span id="publish-run-dot" class="pg-dot warn" style="display:none"></span>
-            <span id="publish-live-dot" class="pg-dot live" style="display:none"></span>
-            Publish
+          <button id="btn-publish-cta" class="pg-publish-btn" aria-expanded="false" type="button" title="Publish live">
+            <span id="publish-status-dot" class="pg-dot"></span>
+            <span>Publish</span>
           </button>
         </div>
       </header>
 
-      <!-- Floating Project & Git Branch Popover -->
-      <div id="project-popover" class="pg-popover" role="dialog" aria-label="Project &amp; Branch Switcher"></div>
+      <!-- Floating Publish Popover (Over Live Preview) -->
+      <div id="publish-popover" class="pg-popover pg-publish-popover" role="dialog" aria-label="Publish"></div>
 
       <main id="main-content" class="pg-main">
-        <!-- MODE 1: CLEAN LIVE PREVIEW (Persistent iframe container — never destroyed across mode switches) -->
-        <section id="panel-preview" class="pg-panel active" role="tabpanel">
-          <div class="pg-subbar">
-            <button id="btn-toggle-server" class="pg-pill-btn primary" type="button" title="Start or stop preview server">Start</button>
-            <button id="btn-restart-server" class="pg-pill-btn" type="button" title="Restart preview server process" style="display:none">
-              <span id="icon-restart-slot"></span>
-              <span>Restart</span>
-            </button>
-
-            <form id="route-form" class="pg-url-pill">
-              <button id="btn-nav-reload" class="pg-url-reload" type="button" title="Reload preview" aria-label="Reload"></button>
-              <input id="route-input" class="pg-url-input" type="text" value="/" aria-label="Preview path" placeholder="/" />
-            </form>
-
-            <div class="pg-viewport-seg" role="group" aria-label="Viewport size">
-              <button class="pg-seg-btn active" data-device="desktop" type="button" title="Desktop"></button>
-              <button class="pg-seg-btn" data-device="tablet" type="button" title="Tablet (768×1024)"></button>
-              <button class="pg-seg-btn" data-device="mobile" type="button" title="Mobile (390×844)"></button>
-              <button id="btn-rotate" class="pg-seg-btn" type="button" title="Rotate Portrait / Landscape" style="display:none"></button>
-            </div>
-            <span id="viewport-dims" class="pg-dims-label" style="display:none"></span>
-
-            <div class="pg-subbar-right">
-              <button id="btn-inspect" class="pg-pill-btn" type="button" title="Click any UI element to edit it in chat">
-                <span id="icon-select-slot"></span>
-                <span>Select</span>
-              </button>
-              <button id="btn-errors" class="pg-pill-btn danger-soft" type="button" style="display:none" title="View captured runtime errors">
-                <span id="err-count">0</span> Issues
-              </button>
-              <button id="btn-preview-theme" class="pg-seg-btn solo" type="button" title="Toggle Light/Dark inside preview"></button>
-              <button id="btn-popout" class="pg-seg-btn solo" type="button" title="Open in browser"></button>
-            </div>
-          </div>
-
+        <section id="panel-preview" class="pg-panel active" role="region" aria-label="Live Preview">
           <div id="width-tip-bar" class="pg-width-tip">
             <span>↔ <strong>Tip:</strong> Drag the left divider to <strong>50%+ width</strong> — or click <strong>Maximize (⤢)</strong> above for a full-screen canvas with floating chat.</span>
             <button id="btn-dismiss-width-tip" class="pg-pill-btn" type="button">Got it ×</button>
@@ -110,39 +88,36 @@
             <div id="error-list" class="pg-error-list"></div>
           </div>
         </section>
-
-        <!-- MODE 2: UNIFIED PUBLISH FLOW (OpenSpec · Check & Playwright · GitHub · Cloud Publish) -->
-        <section id="panel-publish" class="pg-panel pg-scroll-panel" role="region" aria-label="Publish">
-          <div id="ship-flow-container" class="pg-ship-column"></div>
-        </section>
       </main>
 
-      <!-- Slide-Over Backdrop & Drawers (History + Settings & Env Doctor) -->
+      <!-- Slide-Over Backdrop & Drawers (History + 5-Scope Settings) -->
       <div id="drawer-backdrop" class="pg-drawer-backdrop"></div>
 
       <aside id="drawer-history" class="pg-drawer" aria-label="Version History">
         <div class="pg-drawer-head">
-          <div>
-            <div class="pg-drawer-title">Version History</div>
-            <div class="pg-subtitle">Save safe restore points &amp; jump back anytime</div>
+          <div class="pg-drawer-head-text">
+            <div class="pg-drawer-title">History</div>
+            <div class="pg-drawer-tagline">Save &amp; restore project snapshots</div>
           </div>
-          <button id="btn-close-history" class="pg-seg-btn solo" type="button" aria-label="Close"></button>
+          <button id="btn-close-history" class="pg-header-icon-btn" type="button" aria-label="Close"></button>
         </div>
         <div id="drawer-history-body" class="pg-drawer-body"></div>
       </aside>
 
-      <aside id="drawer-settings" class="pg-drawer" aria-label="Settings, Support &amp; About">
+      <aside id="drawer-settings" class="pg-drawer" aria-label="Settings">
         <div class="pg-drawer-head">
-          <div>
-            <div class="pg-drawer-title">Settings, Support &amp; About</div>
-            <div id="drawer-settings-subtitle" class="pg-subtitle">Auto-detected or chat-configured — 100% manually editable</div>
+          <div class="pg-drawer-head-text">
+            <div class="pg-drawer-title">Settings</div>
+            <div id="drawer-settings-subtitle" class="pg-drawer-tagline">Folder, preview server &amp; .env</div>
           </div>
-          <button id="btn-close-settings" class="pg-seg-btn solo" type="button" aria-label="Close"></button>
+          <button id="btn-close-settings" class="pg-header-icon-btn" type="button" aria-label="Close"></button>
         </div>
-        <div class="pg-drawer-tabs" role="tablist" aria-label="Settings sections">
-          <button id="set-tab-config" class="pg-drawer-tab active" role="tab" aria-selected="true" data-settings-tab="config" type="button">Settings</button>
-          <button id="set-tab-support" class="pg-drawer-tab" role="tab" aria-selected="false" data-settings-tab="support" type="button">Support</button>
-          <button id="set-tab-about" class="pg-drawer-tab" role="tab" aria-selected="false" data-settings-tab="about" type="button">About</button>
+        <div class="pg-drawer-tabs pg-scope-tabs" role="tablist" aria-label="Settings scopes">
+          <button id="scope-tab-project" class="pg-drawer-tab active" role="tab" aria-selected="true" data-settings-scope="project" type="button">Project</button>
+          <button id="scope-tab-github" class="pg-drawer-tab" role="tab" aria-selected="false" data-settings-scope="github" type="button">GitHub</button>
+          <button id="scope-tab-checks" class="pg-drawer-tab" role="tab" aria-selected="false" data-settings-scope="checks" type="button">Checks</button>
+          <button id="scope-tab-cloud" class="pg-drawer-tab" role="tab" aria-selected="false" data-settings-scope="cloud" type="button">Cloud</button>
+          <button id="scope-tab-about" class="pg-drawer-tab" role="tab" aria-selected="false" data-settings-scope="about" type="button">About</button>
         </div>
         <div id="drawer-settings-body" class="pg-drawer-body"></div>
       </aside>

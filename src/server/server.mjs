@@ -69,7 +69,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.2.4';
+const SERVER_VERSION = '0.2.5';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {

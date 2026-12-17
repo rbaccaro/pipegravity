@@ -33,7 +33,7 @@ export function buildAgnosticProposalPreview({
   description = '',
   projectName = '',
   includeDiagnostics = true,
-  version = '0.2.4',
+  version = '0.2.5',
   diagFilePath = '',
 } = {}) {
   const diagReport = includeDiagnostics
@@ -81,7 +81,7 @@ export function submitUpstreamProposal({
   description = '',
   projectName = '',
   includeDiagnostics = true,
-  version = '0.2.4',
+  version = '0.2.5',
   diagFilePath = '',
 } = {}) {
   const preview = buildAgnosticProposalPreview({
