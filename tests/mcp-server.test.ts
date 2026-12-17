@@ -954,8 +954,12 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(cloneSnap.git.isRepo).toBe(true);
     expect(cloneSnap.stack.framework).toBe('static');
 
-    // Verify bundled UI includes app_clone_repo action
+    // Verify bundled UI includes app_clone_repo & stage-gated Publish actions
     const uiHtml = fs.readFileSync(path.join(REPO_ROOT, 'ui', 'app.html'), 'utf8');
     expect(uiHtml).toContain('app_clone_repo');
+    expect(uiHtml).toContain('PR to GitHub');
+    expect(uiHtml).toContain('Deploy to Stage');
+    expect(uiHtml).toContain('Promote to Production');
+    expect(uiHtml).toContain('Fix preview error');
   });
 });
