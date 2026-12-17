@@ -6,6 +6,15 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 import { ICONS } from './icons';
+import {
+  AUX_PANE_TIMEOUT_MS,
+  UI_MESSAGE_TIMEOUT_MS,
+  UPDATE_CONTEXT_TIMEOUT_MS,
+  connectWithRetry,
+  formatMcpErrorForToast,
+  getToolTimeoutMs,
+  isTransientMcpTransportError,
+} from './mcp-resilience';
 import type {
   BrowseFoldersResult,
   CapturedRuntimeError,
@@ -18,7 +27,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.7' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.8' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -120,6 +129,11 @@ let cloudAccountsLoaded = false;
 let cloudAccountsLoading = false;
 let cloudLoginInFlight = false;
 let cloudProjectsLoading = false;
+let cloudCreateProjectInFlight = false;
+let showCreateGcpProject = false;
+let showManualGcpProject = false;
+let showCustomGcpRegion = false;
+let newGcpProjectIdDraft = '';
 let cloudGcloudInstalled = true;
 let cloudAccounts: CloudAccountItem[] = [];
 const cloudProjectsByAccount: Record<string, CloudProjectItem[]> = {};
@@ -152,6 +166,7 @@ let settingsDraft: SettingsFormDraft | null = null;
 const autoHealedSignatures = new Set<string>();
 let pollTimer: number | null = null;
 let elapsedTimer: number | null = null;
+let statusPollInFlight = false;
 
 function $(id: string): HTMLElement {
   const el = document.getElementById(id);
@@ -212,7 +227,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.7 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.8 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -346,6 +361,7 @@ async function sendPromptToAgent(
       const sendRawRequest = app.request.bind(app) as unknown as (
         request: { method: string; params: Record<string, unknown> },
         resultSchema: typeof BgMessageResponseSchema,
+        options?: { timeout?: number },
       ) => Promise<z.infer<typeof BgMessageResponseSchema>>;
 
       const res = await sendRawRequest(
@@ -362,30 +378,98 @@ async function sendPromptToAgent(
           },
         },
         BgMessageResponseSchema,
+        { timeout: UI_MESSAGE_TIMEOUT_MS },
       );
       if (!res?.isError) {
         showToast(toastText);
         return;
       }
-    } catch {
-      // Fall back cleanly to foreground message
+    } catch (err) {
+      if (isTransientMcpTransportError(err)) {
+        // Background message was already dispatched; never resend a duplicate foreground message on timeout
+        logSilentDiagnostic(
+          'mcp_timeout',
+          `Background ui/message timed out: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        showToast(toastText);
+        return;
+      }
+      // Non-timeout error (e.g. host does not support target:"new") -> fall back cleanly to foreground
     }
   }
 
-  await app.sendMessage({
-    role: 'user',
-    content: [{ type: 'text', text: prompt }],
-  });
-  showToast(toastText);
+  try {
+    await app.sendMessage(
+      {
+        role: 'user',
+        content: [{ type: 'text', text: prompt }],
+      },
+      { timeout: UI_MESSAGE_TIMEOUT_MS },
+    );
+    showToast(toastText);
+  } catch (err) {
+    if (isTransientMcpTransportError(err)) {
+      logSilentDiagnostic(
+        'mcp_timeout',
+        `ui/message transport error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      showToast(formatMcpErrorForToast(err, toastText));
+      return;
+    }
+    throw err;
+  }
 }
 
-function callAppTool(name: string, args: Record<string, unknown> = {}) {
-  const ws = pinnedWorkspace || snapshot?.workspace || '';
+async function safeUpdateModelContext(
+  params: Parameters<typeof app.updateModelContext>[0],
+): Promise<boolean> {
+  try {
+    await app.updateModelContext(params, { timeout: UPDATE_CONTEXT_TIMEOUT_MS });
+    return true;
+  } catch (err) {
+    if (isTransientMcpTransportError(err)) {
+      logSilentDiagnostic(
+        'mcp_timeout',
+        `updateModelContext timed out: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+    throw err;
+  }
+}
+
+async function callAppTool(
+  name: string,
+  args: Record<string, unknown> = {},
+  opts: { skipWorkspace?: boolean } = {},
+) {
+  const ws = opts.skipWorkspace ? '' : pinnedWorkspace || snapshot?.workspace || '';
   const mergedArgs = ws && args.workspacePath === undefined ? { workspacePath: ws, ...args } : args;
-  return app.callServerTool({
-    name,
-    arguments: mergedArgs,
-  });
+  const timeout = getToolTimeoutMs(name, mergedArgs);
+  try {
+    return await app.callServerTool(
+      {
+        name,
+        arguments: mergedArgs,
+      },
+      { timeout },
+    );
+  } catch (err) {
+    if (isTransientMcpTransportError(err)) {
+      if (name !== 'app_log_diagnostic') {
+        logSilentDiagnostic(
+          'mcp_timeout',
+          `${name} timed out after ${timeout}ms: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return {
+        isError: true,
+        content: [{ type: 'text' as const, text: formatMcpErrorForToast(err) }],
+        structuredContent: undefined,
+      };
+    }
+    throw err;
+  }
 }
 
 function logSilentDiagnostic(category: string, message: string, stack = '') {
@@ -405,6 +489,7 @@ async function requestToggleAuxPane(tabType: 'browserView' | 'fileView', uri: st
   const sendExtensionRequest = app.request.bind(app) as unknown as (
     request: { method: string; params: Record<string, unknown> },
     resultSchema: typeof AuxPaneResponseSchema,
+    options?: { timeout?: number },
   ) => Promise<z.infer<typeof AuxPaneResponseSchema>>;
 
   return sendExtensionRequest(
@@ -413,6 +498,7 @@ async function requestToggleAuxPane(tabType: 'browserView' | 'fileView', uri: st
       params: { tabType, uri },
     },
     AuxPaneResponseSchema,
+    { timeout: AUX_PANE_TIMEOUT_MS },
   );
 }
 
@@ -699,10 +785,11 @@ async function loadFolderBrowser(
   folderBrowserLoading = true;
   renderUnboundProjectOverlay();
   try {
-    const res = await app.callServerTool({
-      name: 'app_browse_folders',
-      arguments: dirPath ? { dirPath } : {},
-    });
+    const res = await callAppTool(
+      'app_browse_folders',
+      dirPath ? { dirPath } : {},
+      { skipWorkspace: true },
+    );
     if (!res.isError && res.structuredContent) {
       folderBrowserData = res.structuredContent as unknown as BrowseFoldersResult;
       if (target === 'new_parent' && folderBrowserData.currentDir) {
@@ -1063,10 +1150,11 @@ function renderUnboundProjectOverlay() {
       void loadFolderBrowser(undefined, 'new_parent');
       return;
     }
-    const res = await app.callServerTool({
-      name: 'app_create_project',
-      arguments: { projectName: projName, parentDir },
-    });
+    const res = await callAppTool(
+      'app_create_project',
+      { projectName: projName, parentDir },
+      { skipWorkspace: true },
+    );
     if (res.isError) {
       const msg =
         (res.content?.[0] as { text?: string } | undefined)?.text ||
@@ -1083,7 +1171,7 @@ function renderUnboundProjectOverlay() {
       ensureSettingsDraft(true);
       showToast(`Created ${formatDisplayProjectName(createdSnap.stack.projectName)}!`);
       if (canUpdateContext() && createdSnap.workspace) {
-        await app.updateModelContext({
+        await safeUpdateModelContext({
           content: [
             {
               type: 'text',
@@ -1111,10 +1199,11 @@ function renderUnboundProjectOverlay() {
     cloneInFlight = true;
     renderUnboundProjectOverlay();
     try {
-      const res = await app.callServerTool({
-        name: 'app_clone_repo',
-        arguments: { repoUrl, parentDir },
-      });
+      const res = await callAppTool(
+        'app_clone_repo',
+        { repoUrl, parentDir },
+        { skipWorkspace: true },
+      );
       if (res.isError) {
         const msg =
           (res.content?.[0] as { text?: string } | undefined)?.text ||
@@ -1131,7 +1220,7 @@ function renderUnboundProjectOverlay() {
         ensureSettingsDraft(true);
         showToast(`Opened ${formatDisplayProjectName(clonedSnap.stack.projectName)}!`);
         if (canUpdateContext() && clonedSnap.workspace) {
-          await app.updateModelContext({
+          await safeUpdateModelContext({
             content: [
               {
                 type: 'text',
@@ -1239,10 +1328,11 @@ function formatShortFolderPath(fullPath: string): string {
 async function switchWorkspaceFromUi(targetWorkspace: string) {
   const trimmed = String(targetWorkspace || '').trim();
   if (!trimmed) return;
-  const res = await app.callServerTool({
-    name: 'app_set_workspace',
-    arguments: { workspacePath: trimmed },
-  });
+  const res = await callAppTool(
+    'app_set_workspace',
+    { workspacePath: trimmed },
+    { skipWorkspace: true },
+  );
   if (res.isError) {
     const errText =
       (res.content?.[0] as { text?: string } | undefined)?.text ||
@@ -1258,7 +1348,7 @@ async function switchWorkspaceFromUi(targetWorkspace: string) {
     ensureSettingsDraft(true);
     showToast(`Switched to ${formatDisplayProjectName(nextSnap.stack.projectName)}`);
     if (canUpdateContext() && nextSnap.workspace) {
-      await app.updateModelContext({
+      await safeUpdateModelContext({
         content: [
           {
             type: 'text',
@@ -1796,46 +1886,9 @@ function renderPublishPopover() {
   });
 
   if (!hasAnyCloud) {
-    if (!cloudAccountsLoaded && !cloudAccountsLoading) {
-      void loadCloudAccounts(false);
-    }
-    const pubAcctSel = pop.querySelector('#pub-gcp-account') as HTMLSelectElement | null;
-    pubAcctSel?.addEventListener('change', () => {
-      const d = ensureSettingsDraft();
-      if (d) d.gcpAccount = pubAcctSel.value.trim();
-      cloudReauthRequired = false;
-      cloudAuthError = '';
-      if (pubAcctSel.value.trim()) {
-        void loadCloudProjects(pubAcctSel.value.trim(), false);
-      }
-      renderPublishPopover();
-    });
-    const pubProjSel = pop.querySelector('#pub-gcp-project-select') as HTMLSelectElement | null;
-    pubProjSel?.addEventListener('change', () => {
-      const d = ensureSettingsDraft();
-      if (d) d.gcpProjectId = pubProjSel.value.trim();
-      const inp = pop.querySelector('#pub-gcp-project') as HTMLInputElement | null;
-      if (inp) inp.value = pubProjSel.value.trim();
-    });
-    const pubProjInp = pop.querySelector('#pub-gcp-project') as HTMLInputElement | null;
-    pubProjInp?.addEventListener('input', () => {
-      const d = ensureSettingsDraft();
-      if (d) d.gcpProjectId = pubProjInp.value.trim();
-    });
-    const pubRegSel = pop.querySelector('#pub-gcp-region') as HTMLSelectElement | null;
-    pubRegSel?.addEventListener('change', () => {
-      const d = ensureSettingsDraft();
-      if (d) d.gcpRegion = pubRegSel.value.trim();
-    });
-    pop.querySelector('#pub-cloud-login')?.addEventListener('click', () => {
-      const d = ensureSettingsDraft();
-      const reauthEmail = cloudReauthRequired ? d?.gcpAccount || '' : '';
-      void triggerCloudLogin(reauthEmail);
-    });
-    pop.querySelector('#pub-cloud-save')?.addEventListener('click', () => {
-      const d = ensureSettingsDraft();
-      if (!d) return;
-      void saveCloudIdentityOnly(d.gcpAccount, d.gcpProjectId, d.gcpRegion);
+    pop.querySelector('#pub-cloud-open-settings')?.addEventListener('click', () => {
+      setPublishPopoverOpen(false);
+      openDrawer('settings', 'cloud');
     });
   }
 
@@ -2293,15 +2346,32 @@ async function triggerCloudLogin(account = '') {
       if (data.ok) {
         const signedIn = data.signedInAccount || data.account || account;
         const d = ensureSettingsDraft();
+        const projects = Array.isArray(data.projects) ? data.projects : [];
+        if (signedIn) {
+          cloudProjectsByAccount[signedIn] = projects;
+        }
+        let nextProjId = d?.gcpProjectId || '';
+        if (!nextProjId && projects.length === 1) {
+          nextProjId = projects[0].projectId;
+        }
         if (d && signedIn) {
           d.gcpAccount = signedIn;
-        }
-        if (signedIn && Array.isArray(data.projects)) {
-          cloudProjectsByAccount[signedIn] = data.projects;
+          d.gcpProjectId = nextProjId;
         }
         cloudReauthRequired = Boolean(data.reauthRequired);
         cloudAuthError = data.projectsError || '';
-        showToast(data.message || 'Signed in Google account.');
+        if (signedIn) {
+          // Persist the newly connected account immediately so reloads never lose it
+          await saveCloudIdentityOnly(signedIn, nextProjId, d?.gcpRegion || '', { silent: true });
+          if (projects.length === 0 && !cloudReauthRequired) {
+            showCreateGcpProject = true;
+            showToast(`Connected ${signedIn}. No GCP projects yet — create one below or click Connect.`);
+          } else {
+            showToast(data.message || `Connected and saved ${signedIn}.`);
+          }
+        } else {
+          showToast(data.message || 'Signed in Google account.');
+        }
       } else {
         cloudReauthRequired = Boolean(data.reauthRequired);
         cloudAuthError = data.error || 'Google Cloud sign-in did not complete.';
@@ -2314,18 +2384,88 @@ async function triggerCloudLogin(account = '') {
   }
 }
 
-async function saveCloudIdentityOnly(gcpAccount: string, gcpProjectId: string, gcpRegion: string) {
+async function createCloudProjectAndSave(account: string, projectId: string, projectName: string) {
+  if (cloudCreateProjectInFlight) return;
+  const cleanAcct = account.trim();
+  const cleanId = projectId.trim().toLowerCase();
+  if (!cleanAcct) {
+    showToast('Select or add a Google account first.');
+    return;
+  }
+  if (!cleanId) {
+    showToast('Enter a GCP Project ID (e.g. my-app-prod).');
+    return;
+  }
+  cloudCreateProjectInFlight = true;
+  cloudAuthError = '';
+  refreshActiveCloudViews();
+  showToast(`Creating GCP project "${cleanId}"…`);
+  try {
+    const res = await callAppTool('app_cloud_auth', {
+      action: 'create_project',
+      account: cleanAcct,
+      projectId: cleanId,
+      projectName: projectName.trim() || cleanId,
+    });
+    const data = (res.structuredContent as { cloudAuthResult?: CloudAuthResult } | undefined)
+      ?.cloudAuthResult;
+    if (data?.ok) {
+      const createdId = data.createdProjectId || cleanId;
+      if (Array.isArray(data.projects)) {
+        cloudProjectsByAccount[cleanAcct] = data.projects;
+      }
+      const d = ensureSettingsDraft();
+      if (d) {
+        d.gcpAccount = cleanAcct;
+        d.gcpProjectId = createdId;
+      }
+      showCreateGcpProject = false;
+      newGcpProjectIdDraft = '';
+      await saveCloudIdentityOnly(cleanAcct, createdId, d?.gcpRegion || '', { silent: true });
+      showToast(`Created and saved GCP project "${createdId}".`);
+    } else {
+      cloudReauthRequired = Boolean(data?.reauthRequired);
+      cloudAuthError = data?.error || `Could not create GCP project "${cleanId}".`;
+      showToast(cloudAuthError);
+    }
+  } finally {
+    cloudCreateProjectInFlight = false;
+    refreshActiveCloudViews();
+  }
+}
+
+function suggestGcpProjectId(projectName: string): string {
+  const base = String(projectName || 'my-app')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/^[^a-z]+/, '')
+    .slice(0, 22);
+  const suffix = Math.floor(1000 + Math.random() * 9000);
+  const candidate = `${base || 'pg-app'}-${suffix}`;
+  return candidate.length < 6 ? `pg-app-${suffix}` : candidate.slice(0, 30);
+}
+
+async function saveCloudIdentityOnly(
+  gcpAccount: string,
+  gcpProjectId: string,
+  gcpRegion: string,
+  opts: { silent?: boolean } = {},
+) {
+  const cleanAcct = gcpAccount.trim();
+  const cleanProj = gcpProjectId.trim();
+  const cleanReg = gcpRegion.trim();
   const res = await callAppTool('app_save_settings', {
     cloud: {
-      gcpAccount: gcpAccount.trim(),
-      gcpProjectId: gcpProjectId.trim(),
-      gcpRegion: gcpRegion.trim(),
+      gcpAccount: cleanAcct,
+      gcpProjectId: cleanProj,
+      gcpRegion: cleanReg,
     },
   });
   if (res.isError) {
     const errMsg =
       (res.content?.[0] as { text?: string } | undefined)?.text || 'Could not save Cloud identity.';
-    showToast(errMsg);
+    if (!opts.silent) showToast(errMsg);
     return;
   }
   if (res.structuredContent) {
@@ -2334,7 +2474,15 @@ async function saveCloudIdentityOnly(gcpAccount: string, gcpProjectId: string, g
     });
     ensureSettingsDraft(true);
   }
-  showToast('Saved workspace Google Cloud account & project.');
+  if (!opts.silent) {
+    if (cleanAcct && !cleanProj) {
+      showToast(`Saved Google account (${cleanAcct}). Create or pick a GCP project when ready.`);
+    } else if (cleanAcct && cleanProj) {
+      showToast(`Saved ${cleanAcct} → ${cleanProj} for this workspace.`);
+    } else {
+      showToast('Saved workspace Google Cloud settings.');
+    }
+  }
   refreshActiveCloudViews();
 }
 
@@ -2372,76 +2520,20 @@ function buildCloudSetupPrompt(provider: 'firebase' | 'cloudrun'): string {
 function renderCompactCloudIdentityPicker(
   savedCloud?: { gcpAccount?: string; gcpProjectId?: string; gcpRegion?: string },
 ): string {
-  const d = ensureSettingsDraft();
-  const acct = (d?.gcpAccount ?? savedCloud?.gcpAccount ?? '').trim();
-  const proj = (d?.gcpProjectId ?? savedCloud?.gcpProjectId ?? '').trim();
-  const reg = (d?.gcpRegion ?? savedCloud?.gcpRegion ?? '').trim();
-  const accountOptions = Array.from(
-    new Set([...cloudAccounts.map((a) => a.account), ...(acct ? [acct] : [])]),
-  );
-  const projects = acct ? cloudProjectsByAccount[acct] || [] : [];
+  const acct = (savedCloud?.gcpAccount ?? '').trim();
+  const proj = (savedCloud?.gcpProjectId ?? '').trim();
+  const summary = acct && proj ? `${acct} · ${proj}` : acct ? `${acct} (no project yet)` : 'No Google Cloud account linked yet';
 
   return `
-    <div class="pg-subcard" style="margin-top:8px;padding:8px 10px;">
-      <div class="pg-card-head" style="margin-bottom:4px;">
-        <strong style="font-size:11.5px;">Workspace Google Cloud Identity</strong>
-        ${
-          cloudReauthRequired
-            ? `<span class="pg-badge warn">Re-auth needed</span>`
-            : acct && proj
-              ? `<span class="pg-badge success">Scoped</span>`
-              : `<span class="pg-badge">Isolated</span>`
-        }
-      </div>
-      <div class="pg-field-grid" style="gap:6px;">
-        <label class="pg-field-label" style="font-size:11px;">Google Account
-          <select id="pub-gcp-account" class="pg-input mono" style="height:28px;font-size:11.5px;">
-            <option value="">${cloudAccountsLoading ? 'Loading accounts…' : 'Select Google account…'}</option>
-            ${accountOptions
-              .map(
-                (email) =>
-                  `<option value="${escapeHtml(email)}" ${email === acct ? 'selected' : ''}>${escapeHtml(email)}</option>`,
-              )
-              .join('')}
-          </select>
-        </label>
-        <div class="pg-actions-row" style="gap:6px;">
-          <button id="pub-cloud-login" class="pg-btn" style="font-size:11px;height:26px;" ${cloudLoginInFlight ? 'disabled' : ''} type="button">
-            ${cloudLoginInFlight ? 'Signing in…' : '+ Add / Re-auth Account'}
-          </button>
-          <button id="pub-cloud-save" class="pg-btn primary" style="font-size:11px;height:26px;" type="button">Save</button>
+    <div class="pg-pub-url-row" style="margin-top:8px;padding:7px 10px;background:var(--pg-bg-elevated);border-radius:8px;">
+      <div style="min-width:0;">
+        <div class="pg-subtitle" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(summary)}">
+          ${acct ? `<strong>Cloud:</strong> ${escapeHtml(summary)}` : escapeHtml(summary)}
         </div>
-        ${
-          projects.length > 0
-            ? `<label class="pg-field-label" style="font-size:11px;">GCP Project
-                <select id="pub-gcp-project-select" class="pg-input mono" style="height:28px;font-size:11.5px;">
-                  <option value="">Select GCP project…</option>
-                  ${projects
-                    .map(
-                      (p) =>
-                        `<option value="${escapeHtml(p.projectId)}" ${p.projectId === proj ? 'selected' : ''}>${escapeHtml(p.projectId)}${p.name && p.name !== p.projectId ? ` (${escapeHtml(p.name)})` : ''}</option>`,
-                    )
-                    .join('')}
-                </select>
-              </label>`
-            : ''
-        }
-        <div style="display:grid;grid-template-columns:1fr 110px;gap:6px;">
-          <input id="pub-gcp-project" class="pg-input mono" style="height:28px;font-size:11.5px;" type="text" placeholder="${cloudProjectsLoading ? 'Loading projects…' : 'GCP Project ID'}" value="${escapeHtml(proj)}" />
-          <select id="pub-gcp-region" class="pg-input mono" style="height:28px;font-size:11.5px;">
-            <option value="">Region…</option>
-            ${COMMON_GCP_REGIONS.map(
-              (r) => `<option value="${r}" ${r === reg ? 'selected' : ''}>${r}</option>`,
-            ).join('')}
-            ${reg && !COMMON_GCP_REGIONS.includes(reg) ? `<option value="${escapeHtml(reg)}" selected>${escapeHtml(reg)}</option>` : ''}
-          </select>
-        </div>
-        ${
-          cloudAuthError
-            ? `<div class="pg-subtitle" style="color:var(--pg-danger);font-size:11px;">${escapeHtml(cloudAuthError)}</div>`
-            : ''
-        }
       </div>
+      <button id="pub-cloud-open-settings" class="pg-pub-link-btn" style="font-size:11.5px;white-space:nowrap;" type="button">
+        ${acct ? 'Change →' : 'Connect Account →'}
+      </button>
     </div>
   `;
 }
@@ -2625,6 +2717,7 @@ function renderSettingsDrawer() {
         <div class="pg-actions-row">
           <button id="pop-btn-change-folder" class="pg-btn ${snapshot.isPluginRepo ? 'primary' : ''}" type="button">${ICONS.folder} Change Folder…</button>
           <button id="pop-btn-new-project" class="pg-btn" type="button">${ICONS.plus} New Project</button>
+          ${s.hasConfigFile && s.configFileUri ? `<button id="btn-open-config-file" class="pg-file-chip" type="button">.pipegravity.json ↗</button>` : ''}
         </div>
       </div>
 
@@ -2727,7 +2820,6 @@ function renderSettingsDrawer() {
           <button id="btn-refresh-env" class="pg-btn" type="button">Re-Scan</button>
           ${ed.primaryEnvFileUri ? `<button id="btn-open-env-file" class="pg-file-chip" type="button">.env ↗</button>` : ''}
           ${ed.exampleFileUri ? `<button id="btn-open-env-example" class="pg-file-chip" type="button">.env.example ↗</button>` : ''}
-          ${s.hasConfigFile && s.configFileUri ? `<button id="btn-open-config-file" class="pg-file-chip" type="button">.pipegravity.json ↗</button>` : ''}
         </div>
       </div>
 
@@ -2850,50 +2942,7 @@ function renderSettingsDrawer() {
           ? `
         <div class="pg-subcard">
           <div class="pg-card-head">
-            <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;">${ICONS.branch}<span>Git Branch</span></strong>
-            <div class="pg-actions-row">
-              ${g.isFork ? '<span class="pg-badge">Fork</span>' : ''}
-              <span class="pg-badge">${escapeHtml(g.branch)}</span>
-            </div>
-          </div>
-          ${
-            g.localBranches.length > 1
-              ? `<select id="pop-branch-select" class="pg-input mono">
-                  ${g.localBranches
-                    .map(
-                      (b) =>
-                        `<option value="${escapeHtml(b)}" ${b === g.branch ? 'selected' : ''}>${escapeHtml(b)}</option>`,
-                    )
-                    .join('')}
-                </select>`
-              : ''
-          }
-          <div class="pg-actions-row">
-            <input id="pop-new-branch" class="pg-input" style="flex:1;" type="text" placeholder="New branch (e.g. feat/navbar)" value="${escapeHtml(newBranchDraft)}" />
-            <button id="pop-btn-create-branch" class="pg-btn" type="button">+ Create</button>
-          </div>
-        </div>
-
-        <div class="pg-subcard">
-          <div class="pg-card-head">
-            <strong style="font-size:12.5px;">Save &amp; Sync</strong>
-            <div class="pg-actions-row">
-              <span class="pg-badge">${ICONS.shield} Secret-Safe</span>
-              ${renderStepPill('Sync', snapshot.steps.git_sync)}
-            </div>
-          </div>
-          <div class="pg-actions-row">
-            <input id="commit-msg-input" class="pg-input" style="flex:1;" type="text" placeholder="What changed?" value="${escapeHtml(commitMessageDraft)}" />
-            <button id="btn-git-sync" class="pg-btn primary" ${isRunning ? 'disabled' : ''} type="button">
-              ${g.remoteUrl ? '⬆ Sync' : 'Commit'}
-            </button>
-          </div>
-          ${showGitRun && run ? renderRunConsoleBlock(run) : ''}
-        </div>
-
-        <div class="pg-subcard">
-          <div class="pg-card-head">
-            <strong style="font-size:12.5px;">Git Remote &amp; GitHub</strong>
+            <strong style="font-size:12.5px;">GitHub Account &amp; Remote</strong>
             ${
               g.ghAuthenticated
                 ? `<span class="pg-badge success">@${escapeHtml(s.githubAccount || g.ghLogin || 'connected')}</span>`
@@ -2902,8 +2951,8 @@ function renderSettingsDrawer() {
           </div>
           ${
             g.ghAuthenticated && ((g.ghAccounts && g.ghAccounts.length > 0) || draft.githubAccount)
-              ? `<div style="display:flex;gap:6px;align-items:center;margin-bottom:6px;">
-                  <select id="set-gh-account" class="pg-input mono" style="flex:1;height:28px;font-size:11.5px;" title="Workspace-scoped GitHub CLI account (never changes global gh auth)">
+              ? `<label class="pg-field-label" style="margin-bottom:6px;">Workspace GitHub Account
+                  <select id="set-gh-account" class="pg-input mono" style="height:28px;font-size:11.5px;" title="Auto-saves for this workspace only — never changes global gh auth">
                     <option value="">Default active gh (@${escapeHtml(g.ghLogin || 'auto')})</option>
                     ${Array.from(
                       new Set([
@@ -2917,8 +2966,7 @@ function renderSettingsDrawer() {
                       )
                       .join('')}
                   </select>
-                  <button id="btn-save-gh-account" class="pg-btn" style="height:28px;font-size:11.5px;" type="button">Pin</button>
-                </div>`
+                </label>`
               : ''
           }
           ${
@@ -3038,6 +3086,49 @@ function renderSettingsDrawer() {
               : ''
           }
         </div>
+
+        <div class="pg-subcard">
+          <div class="pg-card-head">
+            <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;">${ICONS.branch}<span>Git Branch</span></strong>
+            <div class="pg-actions-row">
+              ${g.isFork ? '<span class="pg-badge">Fork</span>' : ''}
+              <span class="pg-badge">${escapeHtml(g.branch)}</span>
+            </div>
+          </div>
+          ${
+            g.localBranches.length > 1
+              ? `<select id="pop-branch-select" class="pg-input mono">
+                  ${g.localBranches
+                    .map(
+                      (b) =>
+                        `<option value="${escapeHtml(b)}" ${b === g.branch ? 'selected' : ''}>${escapeHtml(b)}</option>`,
+                    )
+                    .join('')}
+                </select>`
+              : ''
+          }
+          <div class="pg-actions-row">
+            <input id="pop-new-branch" class="pg-input" style="flex:1;" type="text" placeholder="New branch (e.g. feat/navbar)" value="${escapeHtml(newBranchDraft)}" />
+            <button id="pop-btn-create-branch" class="pg-btn" type="button">+ Create</button>
+          </div>
+        </div>
+
+        <div class="pg-subcard">
+          <div class="pg-card-head">
+            <strong style="font-size:12.5px;">Save &amp; Sync</strong>
+            <div class="pg-actions-row">
+              <span class="pg-badge">${ICONS.shield} Secret-Safe</span>
+              ${renderStepPill('Sync', snapshot.steps.git_sync)}
+            </div>
+          </div>
+          <div class="pg-actions-row">
+            <input id="commit-msg-input" class="pg-input" style="flex:1;" type="text" placeholder="What changed?" value="${escapeHtml(commitMessageDraft)}" />
+            <button id="btn-git-sync" class="pg-btn primary" ${isRunning ? 'disabled' : ''} type="button">
+              ${g.remoteUrl ? '⬆ Sync' : 'Commit'}
+            </button>
+          </div>
+          ${showGitRun && run ? renderRunConsoleBlock(run) : ''}
+        </div>
       `
           : ''
       }
@@ -3081,11 +3172,8 @@ function renderSettingsDrawer() {
       void triggerStep('git_sync', false, commitMessageDraft);
     });
     const ghAcctSel = document.getElementById('set-gh-account') as HTMLSelectElement | null;
-    ghAcctSel?.addEventListener('change', () => {
-      draft.githubAccount = ghAcctSel.value.trim();
-    });
-    document.getElementById('btn-save-gh-account')?.addEventListener('click', async () => {
-      const targetAcct = (ghAcctSel?.value ?? draft.githubAccount ?? '').trim();
+    ghAcctSel?.addEventListener('change', async () => {
+      const targetAcct = ghAcctSel.value.trim();
       draft.githubAccount = targetAcct;
       const res = await callAppTool('app_save_settings', { githubAccount: targetAcct });
       if (res.structuredContent) {
@@ -3095,7 +3183,7 @@ function renderSettingsDrawer() {
       }
       showToast(
         targetAcct
-          ? `Pinned @${targetAcct} for this workspace (global gh unchanged).`
+          ? `Workspace GitHub account set to @${targetAcct} (global gh unchanged).`
           : 'Using default active gh account for this workspace.',
       );
     });
@@ -3431,10 +3519,26 @@ function renderSettingsDrawer() {
     const accountOptions = Array.from(
       new Set([...cloudAccounts.map((a) => a.account), ...(draft.gcpAccount ? [draft.gcpAccount] : [])]),
     );
+    const projectsLoadedForAccount = Boolean(
+      draft.gcpAccount && Array.isArray(cloudProjectsByAccount[draft.gcpAccount]),
+    );
     const projectsForAccount = draft.gcpAccount
       ? cloudProjectsByAccount[draft.gcpAccount] || []
       : [];
+    const hasZeroProjects =
+      projectsLoadedForAccount &&
+      projectsForAccount.length === 0 &&
+      !cloudProjectsLoading &&
+      !cloudReauthRequired;
+    const hasCustomProject = Boolean(
+      draft.gcpProjectId && !projectsForAccount.some((p) => p.projectId === draft.gcpProjectId),
+    );
+    const showManualProjectInput = showManualGcpProject || hasCustomProject;
     const isCustomRegion = Boolean(draft.gcpRegion && !COMMON_GCP_REGIONS.includes(draft.gcpRegion));
+    const showCustomRegionInput = showCustomGcpRegion || isCustomRegion;
+    if ((hasZeroProjects || showCreateGcpProject) && !newGcpProjectIdDraft) {
+      newGcpProjectIdDraft = suggestGcpProjectId(s.projectName);
+    }
 
     body.innerHTML = `
       <div class="pg-subcard">
@@ -3445,35 +3549,37 @@ function renderSettingsDrawer() {
               ? `<span class="pg-badge warn">Re-auth needed</span>`
               : draft.gcpAccount && draft.gcpProjectId
                 ? `<span class="pg-badge success">Workspace-Isolated</span>`
-                : `<span class="pg-badge">Per-Workspace</span>`
+                : draft.gcpAccount
+                  ? `<span class="pg-badge success">Account Connected</span>`
+                  : `<span class="pg-badge">Per-Workspace</span>`
           }
         </div>
         <div class="pg-subtitle" style="margin-bottom:8px;">
-          Scoped to <strong>${escapeHtml(formatDisplayProjectName(s.projectName))}</strong> only — never mutates global <code>gcloud config</code>.
+          Auto-saves for <strong>${escapeHtml(formatDisplayProjectName(s.projectName))}</strong> only — never mutates global <code>gcloud config</code>.
         </div>
         ${
           !cloudGcloudInstalled
-            ? `<div class="pg-subtitle" style="color:var(--pg-warn);margin-bottom:8px;">Google Cloud CLI (<code>gcloud</code>) was not detected on PATH. You can still type a Project ID &amp; Region manually below.</div>`
+            ? `<div class="pg-subtitle" style="color:var(--pg-warn);margin-bottom:8px;">Google Cloud CLI (<code>gcloud</code>) was not detected on PATH. You can enter a Project ID &amp; Region manually below.</div>`
             : ''
         }
         <div class="pg-field-grid">
           <label class="pg-field-label">Google Account
-            <select id="set-gcp-account" class="pg-input mono">
-              <option value="">${cloudAccountsLoading ? 'Loading signed-in accounts…' : 'Select Google account…'}</option>
-              ${accountOptions
-                .map(
-                  (email) =>
-                    `<option value="${escapeHtml(email)}" ${email === draft.gcpAccount ? 'selected' : ''}>${escapeHtml(email)}</option>`,
-                )
-                .join('')}
-            </select>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <select id="set-gcp-account" class="pg-input mono" style="flex:1;min-width:0;">
+                <option value="">${cloudAccountsLoading ? 'Loading signed-in accounts…' : 'Select Google account…'}</option>
+                ${accountOptions
+                  .map(
+                    (email) =>
+                      `<option value="${escapeHtml(email)}" ${email === draft.gcpAccount ? 'selected' : ''}>${escapeHtml(email)}</option>`,
+                  )
+                  .join('')}
+              </select>
+              <button id="btn-cloud-login" class="pg-btn" ${cloudLoginInFlight ? 'disabled' : ''} type="button" title="Add or re-authenticate a Google account">
+                ${cloudLoginInFlight ? 'Signing in…' : cloudReauthRequired ? 'Re-auth' : '+ Add'}
+              </button>
+              <button id="btn-cloud-refresh-accounts" class="pg-btn" ${cloudAccountsLoading ? 'disabled' : ''} type="button" title="Refresh signed-in accounts">↻</button>
+            </div>
           </label>
-          <div class="pg-actions-row">
-            <button id="btn-cloud-login" class="pg-btn" ${cloudLoginInFlight ? 'disabled' : ''} type="button">
-              ${cloudLoginInFlight ? 'Waiting for browser sign-in…' : '+ Add / Re-auth Google Account'}
-            </button>
-            <button id="btn-cloud-refresh-accounts" class="pg-btn" ${cloudAccountsLoading ? 'disabled' : ''} type="button" title="Refresh signed-in accounts">↻</button>
-          </div>
 
           <label class="pg-field-label">GCP / Firebase Project
             <div style="display:flex;gap:6px;align-items:center;">
@@ -3484,7 +3590,7 @@ function renderSettingsDrawer() {
                     : draft.gcpAccount
                       ? projectsForAccount.length
                         ? 'Select GCP project…'
-                        : 'No projects loaded (type ID below)'
+                        : 'No projects yet — click + New'
                       : 'Select a Google account first…'
                 }</option>
                 ${projectsForAccount
@@ -3493,50 +3599,99 @@ function renderSettingsDrawer() {
                       `<option value="${escapeHtml(p.projectId)}" ${p.projectId === draft.gcpProjectId ? 'selected' : ''}>${escapeHtml(p.projectId)}${p.name && p.name !== p.projectId ? ` — ${escapeHtml(p.name)}` : ''}</option>`,
                   )
                   .join('')}
+                <option value="__manual__" ${showManualProjectInput ? 'selected' : ''}>Enter Project ID manually…</option>
               </select>
-              <button id="btn-cloud-refresh-projects" class="pg-btn" ${!draft.gcpAccount || cloudProjectsLoading ? 'disabled' : ''} type="button" title="Refresh GCP projects for selected account">↻</button>
+              <button id="btn-toggle-create-gcp-project" class="pg-btn" ${!draft.gcpAccount ? 'disabled' : ''} type="button" title="Create a new GCP project under this account">+ New</button>
+              <button id="btn-cloud-refresh-projects" class="pg-btn" ${!draft.gcpAccount || cloudProjectsLoading ? 'disabled' : ''} type="button" title="Refresh GCP projects">↻</button>
             </div>
           </label>
-          <label class="pg-field-label">Project ID (Manual Fallback)
-            <input id="set-gcp-project" class="pg-input mono" type="text" placeholder="my-gcp-project-id" value="${escapeHtml(draft.gcpProjectId)}" />
-          </label>
+          ${
+            showManualProjectInput
+              ? `<div class="pg-actions-row" style="gap:6px;">
+                  <input id="set-gcp-project" class="pg-input mono" style="flex:1;" type="text" placeholder="my-gcp-project-id" value="${escapeHtml(draft.gcpProjectId)}" />
+                  <button id="btn-save-cloud-identity" class="pg-btn primary" type="button">Save ID</button>
+                </div>`
+              : ''
+          }
+          ${
+            draft.gcpAccount && (hasZeroProjects || showCreateGcpProject)
+              ? `<div class="pg-subcard" style="background:var(--pg-bg-elevated);padding:8px 10px;margin:2px 0;">
+                  <div class="pg-subtitle" style="margin-bottom:6px;">
+                    ${
+                      hasZeroProjects
+                        ? `No GCP projects exist yet for <strong>${escapeHtml(draft.gcpAccount)}</strong>. Create one here:`
+                        : `Create a new GCP project under <strong>${escapeHtml(draft.gcpAccount)}</strong>:`
+                    }
+                  </div>
+                  <div class="pg-actions-row" style="gap:6px;">
+                    <input id="set-new-gcp-project-id" class="pg-input mono" style="flex:1;" type="text" placeholder="my-app-1234" value="${escapeHtml(newGcpProjectIdDraft)}" />
+                    <button id="btn-create-gcp-project" class="pg-btn primary" ${cloudCreateProjectInFlight ? 'disabled' : ''} type="button">
+                      ${cloudCreateProjectInFlight ? 'Creating…' : 'Create'}
+                    </button>
+                  </div>
+                  <div class="pg-actions-row" style="margin-top:6px;gap:6px;">
+                    ${
+                      allowMsg
+                        ? `<button id="btn-ask-create-gcp-project" class="pg-btn" type="button">${ICONS.sparkles} Ask Agent</button>`
+                        : ''
+                    }
+                    <button id="btn-open-gcp-console" class="pg-btn" type="button">Cloud Console ↗</button>
+                  </div>
+                </div>`
+              : ''
+          }
 
           <label class="pg-field-label">Cloud Region
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
-              <select id="set-gcp-region-select" class="pg-input mono">
-                <option value="">Select region…</option>
-                ${COMMON_GCP_REGIONS.map(
-                  (r) => `<option value="${r}" ${r === draft.gcpRegion ? 'selected' : ''}>${r}</option>`,
-                ).join('')}
-                <option value="__custom__" ${isCustomRegion ? 'selected' : ''}>Custom…</option>
-              </select>
-              <input id="set-gcp-region" class="pg-input mono" type="text" placeholder="us-west1" value="${escapeHtml(draft.gcpRegion)}" />
-            </div>
+            <select id="set-gcp-region-select" class="pg-input mono">
+              <option value="">Select region…</option>
+              ${COMMON_GCP_REGIONS.map(
+                (r) => `<option value="${r}" ${r === draft.gcpRegion ? 'selected' : ''}>${r}</option>`,
+              ).join('')}
+              <option value="__custom__" ${showCustomRegionInput ? 'selected' : ''}>Custom region…</option>
+            </select>
           </label>
+          ${
+            showCustomRegionInput
+              ? `<div class="pg-actions-row" style="gap:6px;">
+                  <input id="set-gcp-region" class="pg-input mono" style="flex:1;" type="text" placeholder="us-west1" value="${escapeHtml(draft.gcpRegion)}" />
+                  <button id="btn-save-cloud-region" class="pg-btn primary" type="button">Save Region</button>
+                </div>`
+              : ''
+          }
         </div>
         ${
           cloudAuthError
             ? `<div class="pg-subtitle" style="color:var(--pg-danger);margin-top:6px;">${escapeHtml(cloudAuthError)}</div>`
             : ''
         }
-        <div class="pg-actions-row" style="margin-top:8px;">
-          <button id="btn-save-cloud-identity" class="pg-btn primary" type="button">Save Account &amp; Project</button>
-        </div>
       </div>
 
       <div class="pg-subcard">
         <div class="pg-card-head">
-          <strong style="font-size:12.5px;">Quick Cloud Connect</strong>
-          ${s.ecosystem.cloud.providerLabel ? `<span class="pg-badge success">${escapeHtml(s.ecosystem.cloud.providerLabel)}</span>` : ''}
+          <strong style="font-size:12.5px;">Hosting Provider</strong>
+          ${
+            s.ecosystem.cloud.providerLabel
+              ? `<span class="pg-badge success">${escapeHtml(s.ecosystem.cloud.providerLabel)}</span>`
+              : `<span class="pg-badge">Not connected</span>`
+          }
         </div>
+        ${
+          draft.prodUrl || draft.stageUrl
+            ? `<div class="pg-actions-row" style="margin-bottom:6px;">
+                ${draft.prodUrl ? `<button class="pg-file-chip" data-ext-url="${escapeHtml(draft.prodUrl)}" type="button">Live: ${escapeHtml(formatDisplayHost(draft.prodUrl))} ↗</button>` : ''}
+                ${draft.stageUrl ? `<button class="pg-file-chip" data-ext-url="${escapeHtml(draft.stageUrl)}" type="button">Preview: ${escapeHtml(formatDisplayHost(draft.stageUrl))} ↗</button>` : ''}
+              </div>`
+            : ''
+        }
         <div class="pg-actions-row">
           <button id="btn-setup-firebase" class="pg-btn primary" type="button">${ICONS.sparkles} Firebase Hosting</button>
           <button id="btn-setup-cloudrun" class="pg-btn primary" type="button">${ICONS.sparkles} Google Cloud Run</button>
         </div>
       </div>
 
-      <div class="pg-subcard">
-        <div class="pg-field-grid">
+      <details class="pg-details">
+        <summary>URLs &amp; Deploy Commands (Advanced)</summary>
+        <div class="pg-field-grid" style="margin-top:6px;">
           <label class="pg-field-label">Live Website URL (Production)
             <input id="set-prod-url" class="pg-input mono" type="text" placeholder="https://example.com" value="${escapeHtml(draft.prodUrl)}" />
           </label>
@@ -3553,28 +3708,42 @@ function renderSettingsDrawer() {
             <input id="set-g-rollback" class="pg-input mono" type="text" value="${escapeHtml(draft.rollbackProd)}" />
           </label>
         </div>
-        <div class="pg-actions-row" style="margin-top:4px;">
+        <div class="pg-actions-row" style="margin-top:8px;">
           <button id="btn-save-settings" class="pg-btn primary" type="button">Save Cloud Settings</button>
           <button id="btn-export-config" class="pg-btn" type="button">Export JSON</button>
         </div>
-      </div>
+      </details>
     `;
+
+    body.querySelectorAll('[data-ext-url]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const u = (btn as HTMLElement).dataset.extUrl || '';
+        if (u) void openUrlOrPane(u);
+      });
+    });
 
     const acctSel = document.getElementById('set-gcp-account') as HTMLSelectElement | null;
     acctSel?.addEventListener('change', () => {
       draft.gcpAccount = acctSel.value.trim();
       cloudReauthRequired = false;
       cloudAuthError = '';
+      void saveCloudIdentityOnly(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion);
       if (draft.gcpAccount) {
         void loadCloudProjects(draft.gcpAccount, false);
       }
-      renderSettingsDrawer();
     });
     const projSel = document.getElementById('set-gcp-project-select') as HTMLSelectElement | null;
     const projInp = document.getElementById('set-gcp-project') as HTMLInputElement | null;
     projSel?.addEventListener('change', () => {
+      if (projSel.value === '__manual__') {
+        showManualGcpProject = true;
+        renderSettingsDrawer();
+        (document.getElementById('set-gcp-project') as HTMLInputElement | null)?.focus();
+        return;
+      }
+      showManualGcpProject = false;
       draft.gcpProjectId = projSel.value.trim();
-      if (projInp) projInp.value = draft.gcpProjectId;
+      void saveCloudIdentityOnly(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion);
     });
     projInp?.addEventListener('input', () => {
       draft.gcpProjectId = projInp.value.trim();
@@ -3582,15 +3751,15 @@ function renderSettingsDrawer() {
     const regSel = document.getElementById('set-gcp-region-select') as HTMLSelectElement | null;
     const regInp = document.getElementById('set-gcp-region') as HTMLInputElement | null;
     regSel?.addEventListener('change', () => {
-      if (regSel.value && regSel.value !== '__custom__') {
-        draft.gcpRegion = regSel.value;
-        if (regInp) regInp.value = draft.gcpRegion;
-      } else if (regSel.value === '__custom__' && regInp) {
-        regInp.focus();
-      } else {
-        draft.gcpRegion = '';
-        if (regInp) regInp.value = '';
+      if (regSel.value === '__custom__') {
+        showCustomGcpRegion = true;
+        renderSettingsDrawer();
+        (document.getElementById('set-gcp-region') as HTMLInputElement | null)?.focus();
+        return;
       }
+      showCustomGcpRegion = false;
+      draft.gcpRegion = regSel.value.trim();
+      void saveCloudIdentityOnly(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion);
     });
     regInp?.addEventListener('input', () => {
       draft.gcpRegion = regInp.value.trim();
@@ -3606,9 +3775,42 @@ function renderSettingsDrawer() {
     document.getElementById('btn-cloud-refresh-projects')?.addEventListener('click', () => {
       if (draft.gcpAccount) void loadCloudProjects(draft.gcpAccount, true);
     });
+    document.getElementById('btn-toggle-create-gcp-project')?.addEventListener('click', () => {
+      showCreateGcpProject = !showCreateGcpProject;
+      if (showCreateGcpProject && !newGcpProjectIdDraft) {
+        newGcpProjectIdDraft = suggestGcpProjectId(s.projectName);
+      }
+      renderSettingsDrawer();
+    });
+    const newProjIdInp = document.getElementById('set-new-gcp-project-id') as HTMLInputElement | null;
+    newProjIdInp?.addEventListener('input', () => {
+      newGcpProjectIdDraft = newProjIdInp.value;
+    });
+    document.getElementById('btn-create-gcp-project')?.addEventListener('click', () => {
+      const targetId = (newProjIdInp?.value || newGcpProjectIdDraft || '').trim();
+      const targetAcct = (acctSel?.value || draft.gcpAccount || '').trim();
+      void createCloudProjectAndSave(targetAcct, targetId, s.projectName);
+    });
+    document.getElementById('btn-ask-create-gcp-project')?.addEventListener('click', () => {
+      const targetAcct = (acctSel?.value || draft.gcpAccount || '').trim();
+      const targetReg = (regInp?.value || draft.gcpRegion || 'us-west1').trim();
+      void sendPromptToAgent(
+        `Please create a new Google Cloud project for \`${snapshot?.workspace || ''}\` under \`--account=${targetAcct}\` (region \`${targetReg}\`) without mutating global \`gcloud config\`, and save \`cloud: { gcpAccount, gcpProjectId, gcpRegion }\` into PipeGravity via \`configure_pipegravity\`.`,
+        'Asked agent to create a new GCP project.',
+      );
+    });
+    document.getElementById('btn-open-gcp-console')?.addEventListener('click', () => {
+      void openUrlOrPane('https://console.cloud.google.com/projectcreate');
+    });
     document.getElementById('btn-save-cloud-identity')?.addEventListener('click', () => {
-      captureCurrentSettingsInputs();
-      void saveCloudIdentityOnly(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion);
+      const projVal = (projInp?.value ?? draft.gcpProjectId ?? '').trim();
+      draft.gcpProjectId = projVal;
+      void saveCloudIdentityOnly(draft.gcpAccount, projVal, draft.gcpRegion);
+    });
+    document.getElementById('btn-save-cloud-region')?.addEventListener('click', () => {
+      const regVal = (regInp?.value ?? draft.gcpRegion ?? '').trim();
+      draft.gcpRegion = regVal;
+      void saveCloudIdentityOnly(draft.gcpAccount, draft.gcpProjectId, regVal);
     });
 
     document.getElementById('btn-setup-firebase')?.addEventListener('click', () => {
@@ -3658,7 +3860,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:13px;height:13px;"></span>
           <strong style="font-size:13.5px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.7</span>
+          <span class="pg-badge">v0.3.8</span>
         </div>
         <span class="pg-badge success">AGPL-3.0-only</span>
       </div>
@@ -3724,7 +3926,7 @@ function renderSettingsDrawer() {
         <strong style="font-size:12.5px;">Feedback &amp; Pull Requests</strong>
         ${
           g.ghAuthenticated
-            ? `<span class="pg-badge success">@${escapeHtml(g.ghLogin || 'GitHub')}</span>`
+            ? `<span class="pg-badge success">@${escapeHtml(s.githubAccount || g.ghLogin || 'GitHub')}</span>`
             : `<span class="pg-badge">GitHub Guest</span>`
         }
       </div>
@@ -4179,6 +4381,21 @@ function applySnapshot(
   ensurePollingMode();
 }
 
+async function runSingleFlightStatusPoll() {
+  if (!pinnedWorkspace || statusPollInFlight || document.hidden) return;
+  statusPollInFlight = true;
+  try {
+    const res = await callAppTool('app_get_status', { passive: true });
+    if (res.structuredContent) {
+      applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot, { fromPoll: true });
+    }
+  } catch {
+    // ignore
+  } finally {
+    statusPollInFlight = false;
+  }
+}
+
 function ensurePollingMode() {
   if (pollTimer !== null) {
     window.clearInterval(pollTimer);
@@ -4197,15 +4414,8 @@ function ensurePollingMode() {
     return;
   }
 
-  pollTimer = window.setInterval(async () => {
-    try {
-      const res = await callAppTool('app_get_status', { passive: true });
-      if (res.structuredContent) {
-        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot, { fromPoll: true });
-      }
-    } catch {
-      // ignore
-    }
+  pollTimer = window.setInterval(() => {
+    void runSingleFlightStatusPoll();
   }, intervalMs);
 
   if (running) {
@@ -4434,7 +4644,7 @@ function setupDomListeners() {
           .filter(Boolean)
           .join('\n');
 
-        await app.updateModelContext({
+        const ok = await safeUpdateModelContext({
           content: [
             {
               type: 'text',
@@ -4447,7 +4657,9 @@ function setupDomListeners() {
             },
           ],
         });
-        showToast(`Attached ${label} to your next chat message.`);
+        if (ok) {
+          showToast(`Attached ${label} to your next chat message.`);
+        }
       }
     } else if (data.type === 'runtime-error' && data.error) {
       const err = data.error as CapturedRuntimeError;
@@ -4488,9 +4700,20 @@ function syncHostTheme(ctx: ReturnType<typeof app.getHostContext>) {
 }
 
 async function boot() {
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && pinnedWorkspace) {
+      void runSingleFlightStatusPoll();
+    }
+  });
+
   window.addEventListener('error', (ev) => {
     const msg = ev.message || 'UI uncaught error';
     const stk = ev.error instanceof Error ? ev.error.stack || '' : '';
+    if (isTransientMcpTransportError(ev.error || msg)) {
+      logSilentDiagnostic('mcp_timeout', msg, stk);
+      showToast(formatMcpErrorForToast(ev.error || msg));
+      return;
+    }
     logSilentDiagnostic('ui_error', msg, stk);
     surfacePluginRuntimeError('ui_error', msg, stk);
   });
@@ -4498,6 +4721,12 @@ async function boot() {
     const r = ev.reason;
     const msg = r instanceof Error ? r.message : String(r || 'UI unhandled rejection');
     const stk = r instanceof Error ? r.stack || '' : '';
+    if (isTransientMcpTransportError(r)) {
+      ev.preventDefault();
+      logSilentDiagnostic('mcp_timeout', msg, stk);
+      showToast(formatMcpErrorForToast(r));
+      return;
+    }
     logSilentDiagnostic('ui_error', msg, stk);
     surfacePluginRuntimeError('ui_error', msg, stk);
   });
@@ -4523,7 +4752,7 @@ async function boot() {
     syncHostTheme(ctx as ReturnType<typeof app.getHostContext>);
   };
 
-  await app.connect();
+  await connectWithRetry(() => app.connect());
   syncHostTheme(app.getHostContext());
 
   if (!snapshot) {

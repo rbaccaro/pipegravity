@@ -6,6 +6,7 @@ import { buildChildEnv, killProcessTree } from './platform.mjs';
 import { scanWorkspaceSecrets } from './secret-scanner.mjs';
 
 let ghStateCache = { checkedAt: 0, installed: false, authenticated: false, login: '', accounts: [] };
+let ghRefreshInFlight = false;
 
 const VALID_GH_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 
@@ -254,9 +255,44 @@ export function normalizeBranchName(rawInput, fallbackPrefix = 'feat') {
   return cleaned;
 }
 
+function refreshGhStatusAsync() {
+  if (ghRefreshInFlight) return;
+  ghRefreshInFlight = true;
+  void runProcessAsync('gh', ['--version'], { env: buildChildEnv(), timeoutMs: 2500 })
+    .then(async (ver) => {
+      const installed = ver.status === 0;
+      let authenticated = false;
+      let login = '';
+      let accounts = [];
+      if (installed) {
+        const auth = await runProcessAsync('gh', ['auth', 'status'], {
+          env: buildChildEnv(),
+          timeoutMs: 3500,
+        });
+        authenticated = auth.status === 0;
+        const combined = `${auth.stdout || ''}\n${auth.stderr || ''}`;
+        accounts = parseGhAuthStatusAccounts(combined);
+        const activeAcct = accounts.find((a) => a.active) || accounts[0];
+        if (activeAcct) login = activeAcct.login;
+      }
+      ghStateCache = { checkedAt: Date.now(), installed, authenticated, login, accounts };
+    })
+    .catch(() => {
+      ghStateCache = { ...ghStateCache, checkedAt: Date.now() };
+    })
+    .finally(() => {
+      ghRefreshInFlight = false;
+    });
+}
+
 export function checkGhStatus(force = false) {
   const now = Date.now();
-  if (!force && now - ghStateCache.checkedAt < 30000) {
+  if (!force && ghStateCache.checkedAt > 0) {
+    if (now - ghStateCache.checkedAt < 30000) {
+      return ghStateCache;
+    }
+    // Stale-while-revalidate: return cached status immediately and refresh asynchronously
+    refreshGhStatusAsync();
     return ghStateCache;
   }
   let installed = false;

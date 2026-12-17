@@ -1142,6 +1142,6 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     const uiHtml = fs.readFileSync(path.join(REPO_ROOT, 'ui', 'app.html'), 'utf8');
     expect(uiHtml).toContain('app_cloud_auth');
     expect(uiHtml).toContain('Google Cloud Account');
-    expect(uiHtml).toContain('+ Add / Re-auth Google Account');
+    expect(uiHtml).toContain('Add or re-authenticate a Google account');
   });
 });

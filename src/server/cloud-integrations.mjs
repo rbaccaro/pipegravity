@@ -7,13 +7,32 @@ import { buildChildEnv, pathToFileUri } from './platform.mjs';
 const VALID_GCP_EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 
 let gcloudCache = { checkedAt: 0, installed: false };
+let gcloudRefreshInFlight = false;
+
+function refreshGcloudCliAsync() {
+  if (gcloudRefreshInFlight) return;
+  gcloudRefreshInFlight = true;
+  void runGcloudAsync(['--version'], { timeoutMs: 2500 })
+    .then((res) => {
+      gcloudCache = { checkedAt: Date.now(), installed: Boolean(res.ok) };
+    })
+    .catch(() => {
+      gcloudCache = { ...gcloudCache, checkedAt: Date.now() };
+    })
+    .finally(() => {
+      gcloudRefreshInFlight = false;
+    });
+}
 
 function probeGcloudCli() {
   const now = Date.now();
-  if (now - gcloudCache.checkedAt < 30000) {
-    return {
-      installed: gcloudCache.installed,
-    };
+  if (gcloudCache.checkedAt > 0) {
+    if (now - gcloudCache.checkedAt < 30000) {
+      return { installed: gcloudCache.installed };
+    }
+    // Stale-while-revalidate: never block passive status polls with spawnSync
+    refreshGcloudCliAsync();
+    return { installed: gcloudCache.installed };
   }
 
   let installed = false;
@@ -301,6 +320,9 @@ export async function loginGcloudAccount(account = '') {
     };
   }
 
+  const beforeRes = await listGcloudAccounts();
+  const beforeSet = new Set((beforeRes.accounts || []).map((a) => a.account));
+
   const args = ['auth', 'login'];
   if (cleanAccount) args.push(cleanAccount);
   args.push('--no-activate', '--update-adc', '--quiet');
@@ -327,11 +349,13 @@ export async function loginGcloudAccount(account = '') {
     };
   }
 
-  // Extract newly authenticated email from gcloud output if account wasn't pre-specified
+  // Extract newly authenticated email from gcloud output or diffing before/after accounts
   const loggedInMatch = `${res.stderr}\n${res.stdout}`.match(
     /logged in as \[([^\]]+@[^\]]+)\]/i,
   );
-  const signedInAccount = cleanAccount || (loggedInMatch ? loggedInMatch[1].trim() : '');
+  const newlyAdded = (accountsRes.accounts || []).find((a) => !beforeSet.has(a.account))?.account || '';
+  const signedInAccount =
+    cleanAccount || (loggedInMatch ? loggedInMatch[1].trim() : '') || newlyAdded;
 
   return {
     ok: true,
@@ -342,6 +366,88 @@ export async function loginGcloudAccount(account = '') {
     message: signedInAccount
       ? `Signed in ${signedInAccount} (without changing global gcloud active account).`
       : 'Signed in Google account (without changing global gcloud active account).',
+  };
+}
+
+const VALID_GCP_PROJECT_ID_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+
+/**
+ * Creates a new GCP project strictly under the selected Google account without mutating
+ * global `gcloud config`.
+ * @param {string} account
+ * @param {string} projectId
+ * @param {string} [projectName]
+ */
+export async function createGcloudProject(account, projectId, projectName = '') {
+  const cleanAccount = String(account || '').trim();
+  const cleanId = String(projectId || '').trim().toLowerCase();
+  const cleanName = String(projectName || cleanId).trim().slice(0, 30);
+
+  if (!cleanAccount || !VALID_GCP_EMAIL_RE.test(cleanAccount)) {
+    return {
+      ok: false,
+      gcloudInstalled: true,
+      account: cleanAccount,
+      projects: [],
+      reauthRequired: false,
+      error: 'Select a valid Google account email first.',
+    };
+  }
+  if (!VALID_GCP_PROJECT_ID_RE.test(cleanId)) {
+    return {
+      ok: false,
+      gcloudInstalled: true,
+      account: cleanAccount,
+      projects: [],
+      reauthRequired: false,
+      error:
+        'Project ID must be 6–30 characters, start with a lowercase letter, and contain only lowercase letters, digits, and hyphens.',
+    };
+  }
+
+  const args = ['projects', 'create', cleanId, `--account=${cleanAccount}`, '--quiet'];
+  if (cleanName) args.push(`--name=${cleanName}`);
+
+  const res = await runGcloudAsync(args, {
+    extraEnv: { CLOUDSDK_CORE_ACCOUNT: cleanAccount },
+    timeoutMs: 45000,
+  });
+
+  if (res.notInstalled) {
+    return {
+      ok: false,
+      gcloudInstalled: false,
+      account: cleanAccount,
+      projects: [],
+      reauthRequired: false,
+      error: 'Google Cloud CLI (gcloud) is not installed on this machine.',
+    };
+  }
+
+  if (!res.ok) {
+    const reauthRequired = detectGcloudReauthRequired(res.stderr, res.stdout);
+    return {
+      ok: false,
+      gcloudInstalled: true,
+      account: cleanAccount,
+      projects: [],
+      reauthRequired,
+      error: reauthRequired
+        ? `Session expired for ${cleanAccount}. Click "+ Add / Re-auth Google Account" to sign in again.`
+        : (res.stderr || `Could not create GCP project "${cleanId}".`).trim().slice(0, 400),
+    };
+  }
+
+  const listRes = await listGcloudProjects(cleanAccount);
+  const projects = listRes.ok ? listRes.projects : [{ projectId: cleanId, name: cleanName || cleanId }];
+  return {
+    ok: true,
+    gcloudInstalled: true,
+    account: cleanAccount,
+    createdProjectId: cleanId,
+    projects,
+    reauthRequired: false,
+    message: `Created GCP project "${cleanId}" under ${cleanAccount}.`,
   };
 }
 

@@ -31,6 +31,7 @@ import {
 } from './detector.mjs';
 import {
   buildCloudStepEnv,
+  createGcloudProject,
   listGcloudAccounts,
   listGcloudProjects,
   loginGcloudAccount,
@@ -71,7 +72,7 @@ import { BUILTIN_STATIC_CMD, startBuiltinStaticServer } from './static-server.mj
 import {
   buildAgnosticProposalPreview,
   resolveUpstreamContribDir,
-  submitUpstreamProposal,
+  submitUpstreamProposalAsync,
   UPSTREAM_REPO_URL,
 } from './upstream-contribute.mjs';
 import {
@@ -87,7 +88,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.7';
+const SERVER_VERSION = '0.3.8';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -1021,11 +1022,19 @@ const TOOLS = [
         workspacePath: { type: 'string' },
         action: {
           type: 'string',
-          enum: ['list_accounts', 'list_projects', 'login'],
+          enum: ['list_accounts', 'list_projects', 'login', 'create_project'],
         },
         account: {
           type: 'string',
-          description: 'Optional Google account email for list_projects or re-authenticating in login.',
+          description: 'Optional Google account email for list_projects, create_project, or re-authenticating in login.',
+        },
+        projectId: {
+          type: 'string',
+          description: 'GCP project ID to create when action is "create_project".',
+        },
+        projectName: {
+          type: 'string',
+          description: 'Optional human-friendly display name when action is "create_project".',
         },
       },
       required: ['action'],
@@ -1712,8 +1721,43 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
   const startedAt = Date.now();
   const runId = `${stepName}-${startedAt}`;
 
-  // Built-in GitHub Sync flow (or secret-scan preflight before custom gitSync command)
+  // Built-in GitHub Sync flow (upfront secret scan + non-blocking background execution)
   if (stepName === 'git_sync' && !stack.gates.gitSync) {
+    const scan = scanWorkspaceSecrets(ws);
+    if (!scan.ok) {
+      const msg = scan.violations
+        .map((v) => `  - ${v.file}${v.line ? `:${v.line}` : ''} [${v.rule}]: ${v.reason}`)
+        .join('\n');
+      const finishedAt = Date.now();
+      session.currentRun = {
+        runId,
+        step: stepName,
+        label: def.label,
+        command: 'PipeGravity GitHub Sync (Secret Scan + Commit + Rebase + Push)',
+        status: 'failed',
+        startedAt,
+        finishedAt,
+        exitCode: 2,
+        logTail: `[SECRET SCANNER BLOCKED SYNC]\n${msg}\n`,
+      };
+      setWorkspaceStepRecord(ws, def.recordKey, {
+        status: 'failed',
+        durationMs: finishedAt - startedAt,
+        finishedAt: new Date(finishedAt).toISOString(),
+      });
+      const snap = await buildSnapshot(ws);
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: 'GitHub Sync was blocked by the secret scanner.',
+          },
+        ],
+        structuredContent: snap,
+      };
+    }
+
     session.currentRun = {
       runId,
       step: stepName,
@@ -1728,7 +1772,7 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
     const abortController = new AbortController();
     session.activeAbortController = abortController;
 
-    const syncRes = await executeGitSync(
+    void executeGitSync(
       ws,
       commitMessage,
       (chunk) => {
@@ -1742,44 +1786,59 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
           session.activeChild = child;
         },
       },
-    );
+    )
+      .then((syncRes) => {
+        if (session.activeAbortController === abortController) {
+          session.activeAbortController = null;
+        }
+        session.activeChild = null;
+        if (!session.currentRun || session.currentRun.runId !== runId) return;
 
-    if (session.activeAbortController === abortController) {
-      session.activeAbortController = null;
-    }
-    session.activeChild = null;
+        const finishedAt = Date.now();
+        const wasCancelled =
+          syncRes.cancelled ||
+          abortController.signal.aborted ||
+          session.currentRun.status === 'cancelled';
+        const status = wasCancelled ? 'cancelled' : syncRes.ok ? 'passed' : 'failed';
+        session.currentRun.status = status;
+        session.currentRun.finishedAt = finishedAt;
+        session.currentRun.exitCode = syncRes.exitCode;
+        session.currentRun.logTail = `${session.currentRun.logTail}\n[${status.toUpperCase()} · ${(
+          (finishedAt - startedAt) /
+          1000
+        ).toFixed(1)}s]\n`.slice(-28000);
 
-    const finishedAt = Date.now();
-    const wasCancelled =
-      syncRes.cancelled ||
-      abortController.signal.aborted ||
-      session.currentRun?.status === 'cancelled';
-    const status = wasCancelled ? 'cancelled' : syncRes.ok ? 'passed' : 'failed';
-    session.currentRun.status = status;
-    session.currentRun.finishedAt = finishedAt;
-    session.currentRun.exitCode = syncRes.exitCode;
-    session.currentRun.logTail = `${session.currentRun.logTail}\n[${status.toUpperCase()} · ${(
-      (finishedAt - startedAt) /
-      1000
-    ).toFixed(1)}s]\n`.slice(-28000);
+        setWorkspaceStepRecord(ws, def.recordKey, {
+          status,
+          durationMs: finishedAt - startedAt,
+          finishedAt: new Date(finishedAt).toISOString(),
+        });
+      })
+      .catch((err) => {
+        if (session.activeAbortController === abortController) {
+          session.activeAbortController = null;
+        }
+        session.activeChild = null;
+        if (!session.currentRun || session.currentRun.runId !== runId) return;
 
-    setWorkspaceStepRecord(ws, def.recordKey, {
-      status,
-      durationMs: finishedAt - startedAt,
-      finishedAt: new Date(finishedAt).toISOString(),
-    });
+        const finishedAt = Date.now();
+        session.currentRun.status = 'failed';
+        session.currentRun.finishedAt = finishedAt;
+        session.currentRun.exitCode = 1;
+        session.currentRun.logTail = `${session.currentRun.logTail}\nSync error: ${
+          err instanceof Error ? err.message : String(err)
+        }\n`.slice(-28000);
+        setWorkspaceStepRecord(ws, def.recordKey, {
+          status: 'failed',
+          durationMs: finishedAt - startedAt,
+          finishedAt: new Date(finishedAt).toISOString(),
+        });
+      });
 
     const snap = await buildSnapshot(ws);
     return {
-      isError: !syncRes.ok,
-      content: [
-        {
-          type: 'text',
-          text: syncRes.ok
-            ? 'GitHub Sync completed cleanly.'
-            : 'GitHub Sync failed or was blocked by the secret scanner.',
-        },
-      ],
+      isError: false,
+      content: [{ type: 'text', text: 'Started GitHub Sync in background.' }],
       structuredContent: snap,
     };
   }
@@ -2359,6 +2418,25 @@ async function handleToolCall(name, args = {}) {
         structuredContent: { cloudAuthResult },
       };
     }
+    if (action === 'create_project') {
+      const cloudAuthResult = await createGcloudProject(
+        account,
+        String(args.projectId || ''),
+        String(args.projectName || ''),
+      );
+      return {
+        isError: false,
+        content: [
+          {
+            type: 'text',
+            text: cloudAuthResult.ok
+              ? cloudAuthResult.message || `Created GCP project ${cloudAuthResult.createdProjectId}.`
+              : cloudAuthResult.error || 'Could not create GCP project.',
+          },
+        ],
+        structuredContent: { cloudAuthResult },
+      };
+    }
     return {
       isError: true,
       content: [{ type: 'text', text: `Unknown app_cloud_auth action: ${action}` }],
@@ -2655,7 +2733,7 @@ async function handleToolCall(name, args = {}) {
   if (name === 'app_propose_upstream') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-    const result = submitUpstreamProposal({
+    const result = await submitUpstreamProposalAsync({
       kind: args.kind === 'bug' ? 'bug' : 'feature',
       title: args.title || '',
       description: args.description || '',
