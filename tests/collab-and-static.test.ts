@@ -7,6 +7,7 @@ import {
   cloneGitRepository,
   initGitRepository,
   manageBranch,
+  manageGitRemote,
   normalizeBranchName,
   normalizeCloneRepoUrl,
   parseGithubRepoSlug,
@@ -171,6 +172,43 @@ describe('Beginner Git Collaboration, Static Server & Marketplace Manifest Valid
     const reopen = cloneGitRepository(`file://${sourceRepo}`, destParent, 'my-cloned-app');
     expect(reopen.ok).toBe(true);
     expect(reopen.alreadyExisted).toBe(true);
+  });
+
+  it('connects, updates, and safely disconnects a Git origin remote without affecting commits', () => {
+    const ws = makeTempDir('git-remote');
+    fs.writeFileSync(path.join(ws, 'index.html'), '<h1>Remote Test</h1>\n');
+    initGitRepository(ws, {
+      userName: 'Remote Tester',
+      userEmail: 'remote@example.com',
+      createGitignore: false,
+      initialBranch: 'main',
+    });
+
+    // Reject option-injection URLs
+    expect(manageGitRemote(ws, { action: 'connect', remoteUrl: '--upload-pack=evil' }).ok).toBe(
+      false,
+    );
+
+    // Connect via owner/repo shorthand
+    const conn = manageGitRemote(ws, { action: 'connect', remoteUrl: 'rbaccaro/pipegravity' });
+    expect(conn.ok).toBe(true);
+    expect(readGitSnapshot(ws).remoteUrl).toBe('https://github.com/rbaccaro/pipegravity.git');
+
+    // Update existing origin URL
+    const upd = manageGitRemote(ws, {
+      action: 'connect',
+      remoteUrl: 'https://github.com/rbaccaro/other-app.git',
+    });
+    expect(upd.ok).toBe(true);
+    expect(readGitSnapshot(ws).remoteUrl).toBe('https://github.com/rbaccaro/other-app.git');
+
+    // Safely disconnect origin while keeping local repo & commits intact
+    const disc = manageGitRemote(ws, { action: 'disconnect' });
+    expect(disc.ok).toBe(true);
+    const afterDisc = readGitSnapshot(ws);
+    expect(afterDisc.isRepo).toBe(true);
+    expect(afterDisc.remoteUrl).toBe('');
+    expect(fs.existsSync(path.join(ws, 'index.html'))).toBe(true);
   });
 
   it('validates repository root against strict Antigravity Marketplace plugin rules', () => {

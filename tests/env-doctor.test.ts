@@ -121,4 +121,34 @@ describe('Zero-Knowledge Env Doctor', () => {
     expect(fs.readFileSync(path.join(ws, '.env'), 'utf8')).toContain('NEW_FEATURE_FLAG=true');
     expect(JSON.stringify(synced)).not.toContain('private_smtp_secret_999');
   });
+
+  it('detects .env keys without .env.example, scans monorepo apps/*, and generates names-only .env.example without secret leakage', () => {
+    const ws = makeTempDir();
+    const webDir = path.join(ws, 'apps', 'web');
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(webDir, '.env.local'),
+      'API_URL=https://api.example.com\nSECRET_TOKEN=super_secret_do_not_copy_42\nEMPTY_KEY=\n',
+    );
+
+    const before = runEnvDoctor(ws);
+    expect(before.hasExample).toBe(false);
+    expect(before.scanSubdir).toBe('apps/web');
+    expect(before.envFilesFound).toEqual(['apps/web/.env.local']);
+    expect(before.detectedKeyCount).toBe(3);
+    expect(before.setCount).toBe(2);
+    expect(before.emptyKeys).toEqual(['EMPTY_KEY']);
+    expect(before.healthy).toBe(false);
+    expect(JSON.stringify(before)).not.toContain('super_secret_do_not_copy_42');
+
+    // Generate names-only .env.example from existing .env.local
+    const generated = initEnvFromExample(ws);
+    expect(generated.ok).toBe(true);
+    expect(generated.syncedCount).toBe(3);
+    const exampleContent = fs.readFileSync(path.join(webDir, '.env.example'), 'utf8');
+    expect(exampleContent).toContain('API_URL=');
+    expect(exampleContent).toContain('SECRET_TOKEN=');
+    expect(exampleContent).not.toContain('super_secret_do_not_copy_42');
+    expect(exampleContent).not.toContain('https://api.example.com');
+  });
 });

@@ -44,6 +44,7 @@ import {
   initGitRepository,
   listCheckpoints,
   manageBranch,
+  manageGitRemote,
   readGitSnapshot,
   restoreCheckpoint,
   saveCheckpoint,
@@ -75,7 +76,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.2.9';
+const SERVER_VERSION = '0.3.0';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -311,6 +312,27 @@ function resolveRequestWorkspaceInfo(args = {}, { passive = false } = {}) {
     const resolved = canonicalWorkspacePath(envDefaultWorkspace);
     if (!passive) recordWorkspaceVisit(resolved, resolved);
     return { ws: resolved, healedFrom: null, unbound: false, openIdeRoots: [] };
+  }
+
+  // Workspace-scoped hosts spawn the MCP server with cwd = active project root.
+  // Accept process.cwd() ONLY if it is a real project directory (never homedir, /, or plugin cache).
+  try {
+    const cwd = canonicalWorkspacePath(process.cwd());
+    if (
+      isValidDirectory(cwd) &&
+      !isUnboundWorkspaceDir(cwd) &&
+      !isInstalledPluginCachePath(cwd) &&
+      !isSameDirectory(cwd, PLUGIN_ROOT) &&
+      !isAntigravityPluginRepo(cwd) &&
+      (fs.existsSync(path.join(cwd, '.git')) ||
+        fs.existsSync(path.join(cwd, 'package.json')) ||
+        fs.existsSync(path.join(cwd, 'index.html')))
+    ) {
+      if (!passive) recordWorkspaceVisit(cwd, cwd);
+      return { ws: cwd, healedFrom: null, unbound: false, openIdeRoots: [] };
+    }
+  } catch {
+    // ignore inaccessible cwd
   }
 
   return {
@@ -772,14 +794,26 @@ const TOOLS = [
   },
   {
     name: 'app_github_collab',
-    title: 'Publish, Fork, or Sync GitHub Repository',
-    description: 'Publish a new repo to GitHub, fork a cloned repo to your GitHub account, or sync a fork with upstream.',
+    title: 'Connect, Disconnect, Publish, Fork, or Sync GitHub Repository',
+    description:
+      'Connect or disconnect the Git origin remote, publish a new repo to GitHub, fork a cloned repo, or sync a fork with upstream.',
     inputSchema: {
       type: 'object',
       properties: {
         workspacePath: { type: 'string' },
-        action: { type: 'string', enum: ['publish_repo', 'fork_repo', 'sync_upstream'] },
+        action: {
+          type: 'string',
+          enum: [
+            'publish_repo',
+            'fork_repo',
+            'sync_upstream',
+            'connect_remote',
+            'disconnect_remote',
+          ],
+        },
         repoName: { type: 'string' },
+        remoteUrl: { type: 'string' },
+        remoteName: { type: 'string' },
         visibility: { type: 'string', enum: ['private', 'public'] },
         baseBranch: { type: 'string' },
       },
@@ -1002,11 +1036,27 @@ async function buildSnapshot(ws, extra = {}) {
           };
         })
       : [];
+    const openSet = new Set(openIdeProjects.map((p) => p.workspace));
+    const recentProjects = [];
+    for (const rawDir of persistedState.recentWorkspaces || []) {
+      if (!rawDir || !isValidDirectory(rawDir) || isUnboundWorkspaceDir(rawDir)) continue;
+      const canon = canonicalWorkspacePath(rawDir);
+      if (openSet.has(canon) || isInstalledPluginCachePath(canon)) continue;
+      openSet.add(canon);
+      const st = detectWorkspaceStack(canon, getWorkspaceOverrides(canon));
+      recentProjects.push({
+        workspace: canon,
+        projectName: st.projectName,
+        framework: st.framework,
+      });
+      if (recentProjects.length >= 4) break;
+    }
     return {
       workspace: '',
       workspaceState: 'needs_project_folder',
       suggestedParentDir,
       openIdeProjects,
+      recentProjects,
       isPluginRepo: false,
       candidateWorkspaces: [],
       candidateProjects: [],
@@ -2126,10 +2176,17 @@ async function handleToolCall(name, args = {}) {
   if (name === 'app_github_collab') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-    const collabResult = githubCollabAction(ws, {
-      ...args,
-      baseBranch: args.baseBranch || stack.baseBranch,
-    });
+    const collabResult =
+      args.action === 'connect_remote' || args.action === 'disconnect_remote'
+        ? manageGitRemote(ws, {
+            action: args.action === 'disconnect_remote' ? 'disconnect' : 'connect',
+            remoteUrl: args.remoteUrl,
+            remoteName: args.remoteName || 'origin',
+          })
+        : githubCollabAction(ws, {
+            ...args,
+            baseBranch: args.baseBranch || stack.baseBranch,
+          });
     const snap = await buildSnapshot(ws, { collabResult });
     return {
       isError: !collabResult.ok,
