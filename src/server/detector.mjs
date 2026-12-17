@@ -791,13 +791,21 @@ export function readProjectConfigFile(workspaceDir) {
  * Exports non-secret project defaults and gate commands to `<workspace>/.pipegravity.json`.
  */
 export function writeProjectConfigFile(workspaceDir, config) {
+  const cloudCfg = {
+    gcpAccount: String(config.cloud?.gcpAccount || '').trim() || undefined,
+    gcpProjectId: String(config.cloud?.gcpProjectId || '').trim() || undefined,
+    gcpRegion: String(config.cloud?.gcpRegion || '').trim() || undefined,
+  };
+  const hasCloudCfg = Boolean(cloudCfg.gcpAccount || cloudCfg.gcpProjectId || cloudCfg.gcpRegion);
   const clean = {
     projectName: String(config.projectName || '').trim() || undefined,
     devCommand: String(config.devCommand || '').trim() || undefined,
     devPort: Number(config.devPort) || undefined,
     baseBranch: String(config.baseBranch || '').trim() || undefined,
+    githubAccount: String(config.githubAccount || '').trim() || undefined,
     stageUrl: String(config.stageUrl || '').trim() || undefined,
     prodUrl: String(config.prodUrl || '').trim() || undefined,
+    ...(hasCloudCfg ? { cloud: cloudCfg } : {}),
     gates: {
       fastCheck: String(config.gates?.fastCheck || '').trim(),
       fullVerify: String(config.gates?.fullVerify || '').trim(),
@@ -824,6 +832,10 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
   const mergedOverrides = {
     ...projectFileConfig,
     ...runtimeOverrides,
+    cloud: {
+      ...(projectFileConfig.cloud || {}),
+      ...(runtimeOverrides.cloud || {}),
+    },
     gates: {
       ...(projectFileConfig.gates || {}),
       ...(runtimeOverrides.gates || {}),
@@ -1041,6 +1053,29 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     if (scriptPort) defaultPort = scriptPort;
   }
 
+  // Resolve workspace-scoped Cloud & GitHub identity BEFORE auto-detecting deploy commands
+  const resolvedCloud = {
+    gcpAccount: String(mergedOverrides.cloud?.gcpAccount ?? '').trim(),
+    gcpProjectId: String(mergedOverrides.cloud?.gcpProjectId ?? '').trim(),
+    gcpRegion: String(mergedOverrides.cloud?.gcpRegion ?? '').trim(),
+  };
+  const githubAccount = String(mergedOverrides.githubAccount ?? '').trim();
+
+  const buildFirebaseScopeFlags = () => {
+    const parts = [];
+    const projId = resolvedCloud.gcpProjectId || ecosystem.cloud.firebase.projectId || '';
+    if (projId && /^[a-z0-9][a-z0-9-]{2,62}$/i.test(projId)) {
+      parts.push(`--project ${projId}`);
+    }
+    if (
+      resolvedCloud.gcpAccount &&
+      /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(resolvedCloud.gcpAccount)
+    ) {
+      parts.push(`--account ${resolvedCloud.gcpAccount}`);
+    }
+    return parts.length ? ` ${parts.join(' ')}` : '';
+  };
+
   // Auto-detect Gate Commands (Lint, Typecheck, Tests, Playwright E2E, Staging & Cloud Deploy)
   let autoFastCheck = '';
   let autoFullVerify = '';
@@ -1104,7 +1139,7 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     } else if (scripts['deploy:preview']) {
       autoDeployStage = formatRunScript(pm, 'deploy:preview');
     } else if (ecosystem.cloud.firebase.hasHosting) {
-      const fbStage = 'npx -y firebase-tools hosting:channel:deploy preview --non-interactive';
+      const fbStage = `npx -y firebase-tools hosting:channel:deploy preview --non-interactive${buildFirebaseScopeFlags()}`;
       autoDeployStage = scripts.build ? `${formatRunScript(pm, 'build')} && ${fbStage}` : fbStage;
     }
 
@@ -1123,7 +1158,7 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     } else if (scripts.deploy) {
       autoDeployProd = formatRunScript(pm, 'deploy');
     } else if (ecosystem.cloud.firebase.hasHosting) {
-      const fbProd = 'npx -y firebase-tools deploy --only hosting --non-interactive';
+      const fbProd = `npx -y firebase-tools deploy --only hosting --non-interactive${buildFirebaseScopeFlags()}`;
       autoDeployProd = scripts.build ? `${formatRunScript(pm, 'build')} && ${fbProd}` : fbProd;
     }
 
@@ -1145,8 +1180,9 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     autoFullVerify = 'cargo test && cargo build';
   } else if (ecosystem.cloud.firebase.hasHosting) {
     // Even a static HTML site with firebase.json gets instant Firebase Hosting Preview & Prod!
-    autoDeployStage = 'npx -y firebase-tools hosting:channel:deploy preview --non-interactive';
-    autoDeployProd = 'npx -y firebase-tools deploy --only hosting --non-interactive';
+    const fbFlags = buildFirebaseScopeFlags();
+    autoDeployStage = `npx -y firebase-tools hosting:channel:deploy preview --non-interactive${fbFlags}`;
+    autoDeployProd = `npx -y firebase-tools deploy --only hosting --non-interactive${fbFlags}`;
   }
 
   const inferredStageUrl = inferUrlFromScripts(
@@ -1208,6 +1244,10 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     ecosystem.cloud.providerLabel = 'Custom Deploy';
   }
 
+  if (resolvedCloud.gcpProjectId) {
+    ecosystem.cloud.gcloud.projectId = resolvedCloud.gcpProjectId;
+  }
+
   return {
     projectName,
     framework,
@@ -1217,8 +1257,10 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     devCommand,
     devPort,
     baseBranch,
+    githubAccount,
     stageUrl: mergedOverrides.stageUrl ?? inferredStageUrl ?? '',
     prodUrl: mergedOverrides.prodUrl ?? inferredProdUrl ?? '',
+    cloud: resolvedCloud,
     ecosystem,
     gates: resolvedGates,
   };

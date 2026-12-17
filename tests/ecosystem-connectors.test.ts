@@ -3,8 +3,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { inspectCloudAndQuality } from '../src/server/cloud-integrations.mjs';
-import { detectWorkspaceStack } from '../src/server/detector.mjs';
+import {
+  buildCloudStepEnv,
+  detectGcloudReauthRequired,
+  inspectCloudAndQuality,
+  parseGcloudAuthListJson,
+  parseGcloudProjectsListJson,
+} from '../src/server/cloud-integrations.mjs';
+import { detectWorkspaceStack, writeProjectConfigFile } from '../src/server/detector.mjs';
+import { parseGhAuthStatusAccounts } from '../src/server/git-ops.mjs';
 import { inspectOpenSpec } from '../src/server/openspec.mjs';
 
 const tempDirs: string[] = [];
@@ -103,10 +110,25 @@ describe('OpenSpec, Lint, Playwright & Google Cloud / Firebase Connectors', () =
     expect(stack.gates.e2eTest).toBe('npx playwright test');
     expect(stack.gates.stageE2e).toBe('npx playwright test');
     expect(stack.gates.deployStage).toBe(
-      'npm run build && npx -y firebase-tools hosting:channel:deploy preview --non-interactive',
+      'npm run build && npx -y firebase-tools hosting:channel:deploy preview --non-interactive --project demo-antigravity-app',
     );
     expect(stack.gates.deployProd).toBe(
-      'npm run build && npx -y firebase-tools deploy --only hosting --non-interactive',
+      'npm run build && npx -y firebase-tools deploy --only hosting --non-interactive --project demo-antigravity-app',
+    );
+
+    // When workspace cloud.gcpAccount & cloud.gcpProjectId are set, Firebase commands scope both flags!
+    const scopedStack = detectWorkspaceStack(ws, {
+      cloud: {
+        gcpAccount: 'faculty@ucr.edu',
+        gcpProjectId: 'ucr-hosting-site',
+        gcpRegion: 'us-west1',
+      },
+    });
+    expect(scopedStack.gates.deployStage).toBe(
+      'npm run build && npx -y firebase-tools hosting:channel:deploy preview --non-interactive --project ucr-hosting-site --account faculty@ucr.edu',
+    );
+    expect(scopedStack.gates.deployProd).toBe(
+      'npm run build && npx -y firebase-tools deploy --only hosting --non-interactive --project ucr-hosting-site --account faculty@ucr.edu',
     );
   });
 
@@ -130,5 +152,100 @@ describe('OpenSpec, Lint, Playwright & Google Cloud / Firebase Connectors', () =
     expect(eco.cloud.activeProvider).toBe('google-cloud-run');
     expect(eco.cloud.providerLabel).toBe('Google Cloud Run');
     expect(eco.cloud.backends).toContain('Supabase');
+  });
+
+  it('builds per-workspace CLOUDSDK_* env vars and round-trips cloud config in .pipegravity.json', () => {
+    const wsA = makeTempDir('cloud-iso-a');
+    const wsB = makeTempDir('cloud-iso-b');
+
+    writeProjectConfigFile(wsA, {
+      projectName: 'uni-portal',
+      cloud: {
+        gcpAccount: 'student@university.edu',
+        gcpProjectId: 'uni-portal-prod',
+        gcpRegion: 'us-west1',
+      },
+      gates: {},
+    });
+
+    const stackA = detectWorkspaceStack(wsA);
+    const stackB = detectWorkspaceStack(wsB);
+
+    expect(stackA.cloud).toEqual({
+      gcpAccount: 'student@university.edu',
+      gcpProjectId: 'uni-portal-prod',
+      gcpRegion: 'us-west1',
+    });
+    expect(stackA.ecosystem.cloud.gcloud.projectId).toBe('uni-portal-prod');
+    expect(buildCloudStepEnv(stackA.cloud)).toEqual({
+      CLOUDSDK_CORE_ACCOUNT: 'student@university.edu',
+      CLOUDSDK_CORE_PROJECT: 'uni-portal-prod',
+      CLOUDSDK_RUN_REGION: 'us-west1',
+    });
+
+    // Workspace B stays completely isolated (no bleed from Workspace A or global gcloud)
+    expect(stackB.cloud).toEqual({
+      gcpAccount: '',
+      gcpProjectId: '',
+      gcpRegion: '',
+    });
+    expect(buildCloudStepEnv(stackB.cloud)).toEqual({});
+  });
+
+  it('parses gcloud auth/projects JSON and detects expired or reauth-required tokens', () => {
+    const accounts = parseGcloudAuthListJson(
+      JSON.stringify([
+        { account: 'personal@gmail.com', status: 'ACTIVE' },
+        { account: 'dev@company.com', status: '' },
+        { account: 'personal@gmail.com', status: 'ACTIVE' },
+      ]),
+    );
+    expect(accounts).toEqual([
+      { account: 'personal@gmail.com', status: 'ACTIVE', active: true },
+      { account: 'dev@company.com', status: 'INACTIVE', active: false },
+    ]);
+
+    const projects = parseGcloudProjectsListJson(
+      JSON.stringify([
+        { projectId: 'z-staging', name: 'Z Staging' },
+        { projectId: 'a-prod', name: 'A Prod' },
+      ]),
+    );
+    expect(projects).toEqual([
+      { projectId: 'a-prod', name: 'A Prod' },
+      { projectId: 'z-staging', name: 'Z Staging' },
+    ]);
+
+    expect(
+      detectGcloudReauthRequired(
+        'ERROR: (gcloud.projects.list) There was a problem refreshing your current auth tokens: Reauthentication failed. cannot prompt during non-interactive execution.',
+      ),
+    ).toBe(true);
+    expect(detectGcloudReauthRequired('invalid_grant: Token has been expired or revoked.')).toBe(true);
+    expect(detectGcloudReauthRequired('ERROR: Permission denied on resource project foo.')).toBe(false);
+  });
+
+  it('parses multi-account gh auth status output and round-trips workspace githubAccount', () => {
+    const multiGhOutput = [
+      'github.com',
+      '  ✓ Logged in to github.com account rbaccaro (/Users/me/.config/gh/hosts.yml)',
+      '  - Active account: true',
+      '  ✓ Logged in to github.com account ucr-lab-dev (/Users/me/.config/gh/hosts.yml)',
+      '  - Active account: false',
+    ].join('\n');
+
+    expect(parseGhAuthStatusAccounts(multiGhOutput)).toEqual([
+      { login: 'rbaccaro', active: true },
+      { login: 'ucr-lab-dev', active: false },
+    ]);
+
+    const ws = makeTempDir('gh-acct-iso');
+    writeProjectConfigFile(ws, {
+      projectName: 'lab-site',
+      githubAccount: 'ucr-lab-dev',
+      gates: {},
+    });
+    const stack = detectWorkspaceStack(ws);
+    expect(stack.githubAccount).toBe('ucr-lab-dev');
   });
 });

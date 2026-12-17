@@ -10,12 +10,15 @@ import type {
   BrowseFoldersResult,
   CapturedRuntimeError,
   CheckpointCommit,
+  CloudAccountItem,
+  CloudAuthResult,
+  CloudProjectItem,
   PipeGravitySnapshot,
   SelectedElementPayload,
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.6' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.7' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -102,14 +105,39 @@ let activePluginError: { message: string; stack: string; category: string } | nu
 const dismissedPluginErrorKeys = new Set<string>();
 let widthTipDismissed = false;
 
+// Multi-account Google Cloud discovery state (strictly per-workspace selection)
+const COMMON_GCP_REGIONS = [
+  'us-west1',
+  'us-central1',
+  'us-east1',
+  'us-west2',
+  'europe-west1',
+  'europe-west4',
+  'asia-east1',
+  'asia-northeast1',
+];
+let cloudAccountsLoaded = false;
+let cloudAccountsLoading = false;
+let cloudLoginInFlight = false;
+let cloudProjectsLoading = false;
+let cloudGcloudInstalled = true;
+let cloudAccounts: CloudAccountItem[] = [];
+const cloudProjectsByAccount: Record<string, CloudProjectItem[]> = {};
+let cloudAuthError = '';
+let cloudReauthRequired = false;
+
 interface SettingsFormDraft {
   workspace: string;
   projectName: string;
   devCommand: string;
   devPort: number;
   baseBranch: string;
+  githubAccount: string;
   stageUrl: string;
   prodUrl: string;
+  gcpAccount: string;
+  gcpProjectId: string;
+  gcpRegion: string;
   fastCheck: string;
   fullVerify: string;
   e2eTest: string;
@@ -184,7 +212,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.6 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.7 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -1633,6 +1661,7 @@ function renderPublishPopover() {
         ? `
       <details class="pg-details" ${!g.isRepo ? 'open' : ''}>
         <summary>+ Connect Cloud Hosting (Firebase / Cloud Run)</summary>
+        ${renderCompactCloudIdentityPicker(snapshot.stack.cloud)}
         <div class="pg-pub-url-group" style="margin-top:6px;">
           <div class="pg-pub-url-row" style="padding:8px 10px;">
             <div>
@@ -1766,15 +1795,63 @@ function renderPublishPopover() {
     showToast(cr?.ok ? cr.message || 'Synced with upstream.' : cr?.error || 'Sync failed.');
   });
 
+  if (!hasAnyCloud) {
+    if (!cloudAccountsLoaded && !cloudAccountsLoading) {
+      void loadCloudAccounts(false);
+    }
+    const pubAcctSel = pop.querySelector('#pub-gcp-account') as HTMLSelectElement | null;
+    pubAcctSel?.addEventListener('change', () => {
+      const d = ensureSettingsDraft();
+      if (d) d.gcpAccount = pubAcctSel.value.trim();
+      cloudReauthRequired = false;
+      cloudAuthError = '';
+      if (pubAcctSel.value.trim()) {
+        void loadCloudProjects(pubAcctSel.value.trim(), false);
+      }
+      renderPublishPopover();
+    });
+    const pubProjSel = pop.querySelector('#pub-gcp-project-select') as HTMLSelectElement | null;
+    pubProjSel?.addEventListener('change', () => {
+      const d = ensureSettingsDraft();
+      if (d) d.gcpProjectId = pubProjSel.value.trim();
+      const inp = pop.querySelector('#pub-gcp-project') as HTMLInputElement | null;
+      if (inp) inp.value = pubProjSel.value.trim();
+    });
+    const pubProjInp = pop.querySelector('#pub-gcp-project') as HTMLInputElement | null;
+    pubProjInp?.addEventListener('input', () => {
+      const d = ensureSettingsDraft();
+      if (d) d.gcpProjectId = pubProjInp.value.trim();
+    });
+    const pubRegSel = pop.querySelector('#pub-gcp-region') as HTMLSelectElement | null;
+    pubRegSel?.addEventListener('change', () => {
+      const d = ensureSettingsDraft();
+      if (d) d.gcpRegion = pubRegSel.value.trim();
+    });
+    pop.querySelector('#pub-cloud-login')?.addEventListener('click', () => {
+      const d = ensureSettingsDraft();
+      const reauthEmail = cloudReauthRequired ? d?.gcpAccount || '' : '';
+      void triggerCloudLogin(reauthEmail);
+    });
+    pop.querySelector('#pub-cloud-save')?.addEventListener('click', () => {
+      const d = ensureSettingsDraft();
+      if (!d) return;
+      void saveCloudIdentityOnly(d.gcpAccount, d.gcpProjectId, d.gcpRegion);
+    });
+  }
+
   pop.querySelector('#pub-setup-firebase')?.addEventListener('click', () => {
     setPublishPopoverOpen(false);
-    const prompt = `Please help me set up Firebase Hosting (or Firebase App Hosting if SSR) with preview channels and live deployment for \`${snapshot?.workspace || ''}\`, and wire it into PipeGravity via \`configure_pipegravity\`.`;
-    void sendPromptToAgent(prompt, 'Asked agent to set up Firebase Hosting.');
+    void sendPromptToAgent(
+      buildCloudSetupPrompt('firebase'),
+      'Asked agent to set up Firebase Hosting.',
+    );
   });
   pop.querySelector('#pub-setup-cloudrun')?.addEventListener('click', () => {
     setPublishPopoverOpen(false);
-    const prompt = `Please help me configure Google Cloud Run deployment (staging preview + production) for \`${snapshot?.workspace || ''}\`, and wire the commands & URLs into PipeGravity via \`configure_pipegravity\`.`;
-    void sendPromptToAgent(prompt, 'Asked agent to set up Google Cloud Run.');
+    void sendPromptToAgent(
+      buildCloudSetupPrompt('cloudrun'),
+      'Asked agent to set up Google Cloud Run.',
+    );
   });
 
   pop.querySelectorAll('[data-copy-url]').forEach((btn) => {
@@ -2121,6 +2198,254 @@ function renderHistoryDrawer() {
   });
 }
 
+function refreshActiveCloudViews() {
+  if (activeDrawer === 'settings' && settingsScope === 'cloud') {
+    renderSettingsDrawer();
+  }
+  if (publishPopoverOpen) {
+    renderPublishPopover();
+  }
+}
+
+async function loadCloudAccounts(force = false) {
+  if (cloudAccountsLoading) return;
+  if (cloudAccountsLoaded && !force) return;
+  cloudAccountsLoading = true;
+  try {
+    const res = await callAppTool('app_cloud_auth', { action: 'list_accounts' });
+    const data = (res.structuredContent as { cloudAuthResult?: CloudAuthResult } | undefined)
+      ?.cloudAuthResult;
+    cloudAccountsLoaded = true;
+    if (data) {
+      cloudGcloudInstalled = data.gcloudInstalled !== false;
+      cloudAccounts = Array.isArray(data.accounts) ? data.accounts : [];
+      if (!data.ok && data.error) {
+        cloudAuthError = data.error;
+        cloudReauthRequired = Boolean(data.reauthRequired);
+      } else {
+        cloudAuthError = '';
+      }
+      const d = ensureSettingsDraft();
+      const selectedAcct = d?.gcpAccount || snapshot?.stack.cloud?.gcpAccount || '';
+      if (selectedAcct && !cloudProjectsByAccount[selectedAcct]) {
+        void loadCloudProjects(selectedAcct, false);
+      }
+    }
+  } catch {
+    cloudAccountsLoaded = true;
+  } finally {
+    cloudAccountsLoading = false;
+    refreshActiveCloudViews();
+  }
+}
+
+async function loadCloudProjects(account: string, force = false) {
+  const clean = String(account || '').trim();
+  if (!clean) return;
+  if (cloudProjectsLoading) return;
+  if (cloudProjectsByAccount[clean] && !force) return;
+  cloudProjectsLoading = true;
+  cloudAuthError = '';
+  cloudReauthRequired = false;
+  refreshActiveCloudViews();
+  try {
+    const res = await callAppTool('app_cloud_auth', { action: 'list_projects', account: clean });
+    const data = (res.structuredContent as { cloudAuthResult?: CloudAuthResult } | undefined)
+      ?.cloudAuthResult;
+    if (data) {
+      cloudGcloudInstalled = data.gcloudInstalled !== false;
+      if (data.ok) {
+        cloudProjectsByAccount[clean] = Array.isArray(data.projects) ? data.projects : [];
+        cloudReauthRequired = false;
+        cloudAuthError = '';
+      } else {
+        cloudReauthRequired = Boolean(data.reauthRequired);
+        cloudAuthError = data.error || `Could not list GCP projects for ${clean}.`;
+      }
+    }
+  } catch {
+    cloudAuthError = `Could not list GCP projects for ${clean}.`;
+  } finally {
+    cloudProjectsLoading = false;
+    refreshActiveCloudViews();
+  }
+}
+
+async function triggerCloudLogin(account = '') {
+  if (cloudLoginInFlight) return;
+  cloudLoginInFlight = true;
+  cloudAuthError = '';
+  refreshActiveCloudViews();
+  showToast('Opening Google sign-in in your browser…');
+  try {
+    const res = await callAppTool('app_cloud_auth', {
+      action: 'login',
+      ...(account ? { account } : {}),
+    });
+    const data = (res.structuredContent as { cloudAuthResult?: CloudAuthResult } | undefined)
+      ?.cloudAuthResult;
+    if (data) {
+      cloudGcloudInstalled = data.gcloudInstalled !== false;
+      if (Array.isArray(data.accounts)) {
+        cloudAccounts = data.accounts;
+        cloudAccountsLoaded = true;
+      }
+      if (data.ok) {
+        const signedIn = data.signedInAccount || data.account || account;
+        const d = ensureSettingsDraft();
+        if (d && signedIn) {
+          d.gcpAccount = signedIn;
+        }
+        if (signedIn && Array.isArray(data.projects)) {
+          cloudProjectsByAccount[signedIn] = data.projects;
+        }
+        cloudReauthRequired = Boolean(data.reauthRequired);
+        cloudAuthError = data.projectsError || '';
+        showToast(data.message || 'Signed in Google account.');
+      } else {
+        cloudReauthRequired = Boolean(data.reauthRequired);
+        cloudAuthError = data.error || 'Google Cloud sign-in did not complete.';
+        showToast(cloudAuthError);
+      }
+    }
+  } finally {
+    cloudLoginInFlight = false;
+    refreshActiveCloudViews();
+  }
+}
+
+async function saveCloudIdentityOnly(gcpAccount: string, gcpProjectId: string, gcpRegion: string) {
+  const res = await callAppTool('app_save_settings', {
+    cloud: {
+      gcpAccount: gcpAccount.trim(),
+      gcpProjectId: gcpProjectId.trim(),
+      gcpRegion: gcpRegion.trim(),
+    },
+  });
+  if (res.isError) {
+    const errMsg =
+      (res.content?.[0] as { text?: string } | undefined)?.text || 'Could not save Cloud identity.';
+    showToast(errMsg);
+    return;
+  }
+  if (res.structuredContent) {
+    applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot, {
+      allowWorkspaceSwitch: true,
+    });
+    ensureSettingsDraft(true);
+  }
+  showToast('Saved workspace Google Cloud account & project.');
+  refreshActiveCloudViews();
+}
+
+function buildCloudSetupPrompt(provider: 'firebase' | 'cloudrun'): string {
+  const ws = snapshot?.workspace || '';
+  const d = ensureSettingsDraft();
+  const acct = (d?.gcpAccount ?? snapshot?.stack.cloud?.gcpAccount ?? '').trim();
+  const proj = (d?.gcpProjectId ?? snapshot?.stack.cloud?.gcpProjectId ?? '').trim();
+  const reg = (d?.gcpRegion ?? snapshot?.stack.cloud?.gcpRegion ?? '').trim();
+  const providerDesc =
+    provider === 'firebase'
+      ? 'Firebase Hosting (or Firebase App Hosting if SSR) with preview channels and live deployment'
+      : 'Google Cloud Run deployment (staging preview + production)';
+
+  if (acct || proj || reg) {
+    const parts: string[] = [];
+    if (acct) parts.push(`--account=${acct}`);
+    if (proj) parts.push(`--project=${proj}`);
+    if (reg) parts.push(`--region=${reg}`);
+    return (
+      `Please help me set up ${providerDesc} for \`${ws}\` using ONLY these workspace-scoped Google Cloud targets: ${parts.join(', ')}. ` +
+      `IMPORTANT: NEVER run \`gcloud config set account\` or \`gcloud config set project\` globally—always pass explicit \`--account\` / \`--project\` / \`--region\` flags (or per-command \`CLOUDSDK_*\` env vars) so other open workspaces stay isolated. ` +
+      `Then wire the deploy commands, URLs, and \`cloud\` settings (\`gcpAccount\`, \`gcpProjectId\`, \`gcpRegion\`) into PipeGravity via \`configure_pipegravity\`.`
+    );
+  }
+
+  return (
+    `Please help me set up ${providerDesc} for \`${ws}\`. ` +
+    `IMPORTANT: NEVER assume or reuse a Google account or GCP project from other workspaces, global \`gcloud config\`, or prior chat context. ` +
+    `First ask me which Google account to use (offering to sign in a new account via \`gcloud auth login --no-activate\`), which GCP project ID, and which region to use for THIS workspace—without mutating global \`gcloud config\`. ` +
+    `Once confirmed, persist \`cloud: { gcpAccount, gcpProjectId, gcpRegion }\`, deploy commands, and URLs into PipeGravity via \`configure_pipegravity\`.`
+  );
+}
+
+function renderCompactCloudIdentityPicker(
+  savedCloud?: { gcpAccount?: string; gcpProjectId?: string; gcpRegion?: string },
+): string {
+  const d = ensureSettingsDraft();
+  const acct = (d?.gcpAccount ?? savedCloud?.gcpAccount ?? '').trim();
+  const proj = (d?.gcpProjectId ?? savedCloud?.gcpProjectId ?? '').trim();
+  const reg = (d?.gcpRegion ?? savedCloud?.gcpRegion ?? '').trim();
+  const accountOptions = Array.from(
+    new Set([...cloudAccounts.map((a) => a.account), ...(acct ? [acct] : [])]),
+  );
+  const projects = acct ? cloudProjectsByAccount[acct] || [] : [];
+
+  return `
+    <div class="pg-subcard" style="margin-top:8px;padding:8px 10px;">
+      <div class="pg-card-head" style="margin-bottom:4px;">
+        <strong style="font-size:11.5px;">Workspace Google Cloud Identity</strong>
+        ${
+          cloudReauthRequired
+            ? `<span class="pg-badge warn">Re-auth needed</span>`
+            : acct && proj
+              ? `<span class="pg-badge success">Scoped</span>`
+              : `<span class="pg-badge">Isolated</span>`
+        }
+      </div>
+      <div class="pg-field-grid" style="gap:6px;">
+        <label class="pg-field-label" style="font-size:11px;">Google Account
+          <select id="pub-gcp-account" class="pg-input mono" style="height:28px;font-size:11.5px;">
+            <option value="">${cloudAccountsLoading ? 'Loading accounts…' : 'Select Google account…'}</option>
+            ${accountOptions
+              .map(
+                (email) =>
+                  `<option value="${escapeHtml(email)}" ${email === acct ? 'selected' : ''}>${escapeHtml(email)}</option>`,
+              )
+              .join('')}
+          </select>
+        </label>
+        <div class="pg-actions-row" style="gap:6px;">
+          <button id="pub-cloud-login" class="pg-btn" style="font-size:11px;height:26px;" ${cloudLoginInFlight ? 'disabled' : ''} type="button">
+            ${cloudLoginInFlight ? 'Signing in…' : '+ Add / Re-auth Account'}
+          </button>
+          <button id="pub-cloud-save" class="pg-btn primary" style="font-size:11px;height:26px;" type="button">Save</button>
+        </div>
+        ${
+          projects.length > 0
+            ? `<label class="pg-field-label" style="font-size:11px;">GCP Project
+                <select id="pub-gcp-project-select" class="pg-input mono" style="height:28px;font-size:11.5px;">
+                  <option value="">Select GCP project…</option>
+                  ${projects
+                    .map(
+                      (p) =>
+                        `<option value="${escapeHtml(p.projectId)}" ${p.projectId === proj ? 'selected' : ''}>${escapeHtml(p.projectId)}${p.name && p.name !== p.projectId ? ` (${escapeHtml(p.name)})` : ''}</option>`,
+                    )
+                    .join('')}
+                </select>
+              </label>`
+            : ''
+        }
+        <div style="display:grid;grid-template-columns:1fr 110px;gap:6px;">
+          <input id="pub-gcp-project" class="pg-input mono" style="height:28px;font-size:11.5px;" type="text" placeholder="${cloudProjectsLoading ? 'Loading projects…' : 'GCP Project ID'}" value="${escapeHtml(proj)}" />
+          <select id="pub-gcp-region" class="pg-input mono" style="height:28px;font-size:11.5px;">
+            <option value="">Region…</option>
+            ${COMMON_GCP_REGIONS.map(
+              (r) => `<option value="${r}" ${r === reg ? 'selected' : ''}>${r}</option>`,
+            ).join('')}
+            ${reg && !COMMON_GCP_REGIONS.includes(reg) ? `<option value="${escapeHtml(reg)}" selected>${escapeHtml(reg)}</option>` : ''}
+          </select>
+        </div>
+        ${
+          cloudAuthError
+            ? `<div class="pg-subtitle" style="color:var(--pg-danger);font-size:11px;">${escapeHtml(cloudAuthError)}</div>`
+            : ''
+        }
+      </div>
+    </div>
+  `;
+}
+
 function ensureSettingsDraft(forceSync = false): SettingsFormDraft | null {
   if (!snapshot) return null;
   if (forceSync || !settingsDraft || settingsDraft.workspace !== snapshot.workspace) {
@@ -2131,8 +2456,12 @@ function ensureSettingsDraft(forceSync = false): SettingsFormDraft | null {
       devCommand: s.devCommand,
       devPort: s.devPort,
       baseBranch: s.baseBranch || 'main',
+      githubAccount: s.githubAccount || '',
       stageUrl: s.stageUrl,
       prodUrl: s.prodUrl,
+      gcpAccount: s.cloud?.gcpAccount || '',
+      gcpProjectId: s.cloud?.gcpProjectId || '',
+      gcpRegion: s.cloud?.gcpRegion || '',
       fastCheck: s.gates.fastCheck,
       fullVerify: s.gates.fullVerify,
       e2eTest: s.gates.e2eTest,
@@ -2163,6 +2492,8 @@ function captureCurrentSettingsInputs() {
   if (port !== null) settingsDraft.devPort = Number(port) || 5173;
   const branch = readInput('set-base-branch');
   if (branch !== null) settingsDraft.baseBranch = branch || 'main';
+  const ghAcct = readInput('set-gh-account');
+  if (ghAcct !== null) settingsDraft.githubAccount = ghAcct;
 
   const fast = readInput('set-g-fast');
   if (fast !== null) settingsDraft.fastCheck = fast;
@@ -2177,6 +2508,12 @@ function captureCurrentSettingsInputs() {
   if (stgUrl !== null) settingsDraft.stageUrl = stgUrl;
   const prdUrl = readInput('set-prod-url');
   if (prdUrl !== null) settingsDraft.prodUrl = prdUrl;
+  const gcpAcct = readInput('set-gcp-account');
+  if (gcpAcct !== null) settingsDraft.gcpAccount = gcpAcct;
+  const gcpProj = readInput('set-gcp-project');
+  if (gcpProj !== null) settingsDraft.gcpProjectId = gcpProj;
+  const gcpReg = readInput('set-gcp-region');
+  if (gcpReg !== null) settingsDraft.gcpRegion = gcpReg;
   const stgCmd = readInput('set-g-stage');
   if (stgCmd !== null) settingsDraft.deployStage = stgCmd;
   const prdCmd = readInput('set-g-prod');
@@ -2224,8 +2561,16 @@ function renderSettingsDrawer() {
       devCommand: workspaceChanged ? undefined : d.devCommand,
       devPort: workspaceChanged ? undefined : Number(d.devPort) || 5173,
       baseBranch: workspaceChanged ? undefined : d.baseBranch || 'main',
+      githubAccount: workspaceChanged ? undefined : d.githubAccount,
       stageUrl: workspaceChanged ? undefined : d.stageUrl,
       prodUrl: workspaceChanged ? undefined : d.prodUrl,
+      cloud: workspaceChanged
+        ? undefined
+        : {
+            gcpAccount: d.gcpAccount,
+            gcpProjectId: d.gcpProjectId,
+            gcpRegion: d.gcpRegion,
+          },
       gates: workspaceChanged
         ? undefined
         : {
@@ -2551,10 +2896,31 @@ function renderSettingsDrawer() {
             <strong style="font-size:12.5px;">Git Remote &amp; GitHub</strong>
             ${
               g.ghAuthenticated
-                ? `<span class="pg-badge success">@${escapeHtml(g.ghLogin || 'connected')}</span>`
+                ? `<span class="pg-badge success">@${escapeHtml(s.githubAccount || g.ghLogin || 'connected')}</span>`
                 : `<span class="pg-badge">${g.remoteUrl ? 'Remote linked' : 'Local only'}</span>`
             }
           </div>
+          ${
+            g.ghAuthenticated && ((g.ghAccounts && g.ghAccounts.length > 0) || draft.githubAccount)
+              ? `<div style="display:flex;gap:6px;align-items:center;margin-bottom:6px;">
+                  <select id="set-gh-account" class="pg-input mono" style="flex:1;height:28px;font-size:11.5px;" title="Workspace-scoped GitHub CLI account (never changes global gh auth)">
+                    <option value="">Default active gh (@${escapeHtml(g.ghLogin || 'auto')})</option>
+                    ${Array.from(
+                      new Set([
+                        ...(g.ghAccounts || []).map((a) => a.login),
+                        ...(draft.githubAccount ? [draft.githubAccount] : []),
+                      ]),
+                    )
+                      .map(
+                        (login) =>
+                          `<option value="${escapeHtml(login)}" ${login === draft.githubAccount ? 'selected' : ''}>@${escapeHtml(login)}</option>`,
+                      )
+                      .join('')}
+                  </select>
+                  <button id="btn-save-gh-account" class="pg-btn" style="height:28px;font-size:11.5px;" type="button">Pin</button>
+                </div>`
+              : ''
+          }
           ${
             g.remoteUrl
               ? `<div class="pg-kv-row">
@@ -2713,6 +3079,25 @@ function renderSettingsDrawer() {
     });
     document.getElementById('btn-git-sync')?.addEventListener('click', () => {
       void triggerStep('git_sync', false, commitMessageDraft);
+    });
+    const ghAcctSel = document.getElementById('set-gh-account') as HTMLSelectElement | null;
+    ghAcctSel?.addEventListener('change', () => {
+      draft.githubAccount = ghAcctSel.value.trim();
+    });
+    document.getElementById('btn-save-gh-account')?.addEventListener('click', async () => {
+      const targetAcct = (ghAcctSel?.value ?? draft.githubAccount ?? '').trim();
+      draft.githubAccount = targetAcct;
+      const res = await callAppTool('app_save_settings', { githubAccount: targetAcct });
+      if (res.structuredContent) {
+        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+        ensureSettingsDraft(true);
+        renderSettingsDrawer();
+      }
+      showToast(
+        targetAcct
+          ? `Pinned @${targetAcct} for this workspace (global gh unchanged).`
+          : 'Using default active gh account for this workspace.',
+      );
     });
 
     document.getElementById('btn-toggle-remote-url')?.addEventListener('click', () => {
@@ -3035,9 +3420,110 @@ function renderSettingsDrawer() {
     return;
   }
 
-  /* ---------------- SCOPE 4: CLOUD (Website URLs, Hosting & Deploy Commands) ---------------- */
+  /* ---------------- SCOPE 4: CLOUD (Account & Project Picker, Website URLs, Hosting & Deploy Commands) ---------------- */
   if (settingsScope === 'cloud') {
+    if (!cloudAccountsLoaded && !cloudAccountsLoading) {
+      void loadCloudAccounts(false);
+    } else if (draft.gcpAccount && !cloudProjectsByAccount[draft.gcpAccount] && !cloudProjectsLoading && !cloudReauthRequired) {
+      void loadCloudProjects(draft.gcpAccount, false);
+    }
+
+    const accountOptions = Array.from(
+      new Set([...cloudAccounts.map((a) => a.account), ...(draft.gcpAccount ? [draft.gcpAccount] : [])]),
+    );
+    const projectsForAccount = draft.gcpAccount
+      ? cloudProjectsByAccount[draft.gcpAccount] || []
+      : [];
+    const isCustomRegion = Boolean(draft.gcpRegion && !COMMON_GCP_REGIONS.includes(draft.gcpRegion));
+
     body.innerHTML = `
+      <div class="pg-subcard">
+        <div class="pg-card-head">
+          <strong style="font-size:12.5px;">Google Cloud Account &amp; Project</strong>
+          ${
+            cloudReauthRequired
+              ? `<span class="pg-badge warn">Re-auth needed</span>`
+              : draft.gcpAccount && draft.gcpProjectId
+                ? `<span class="pg-badge success">Workspace-Isolated</span>`
+                : `<span class="pg-badge">Per-Workspace</span>`
+          }
+        </div>
+        <div class="pg-subtitle" style="margin-bottom:8px;">
+          Scoped to <strong>${escapeHtml(formatDisplayProjectName(s.projectName))}</strong> only — never mutates global <code>gcloud config</code>.
+        </div>
+        ${
+          !cloudGcloudInstalled
+            ? `<div class="pg-subtitle" style="color:var(--pg-warn);margin-bottom:8px;">Google Cloud CLI (<code>gcloud</code>) was not detected on PATH. You can still type a Project ID &amp; Region manually below.</div>`
+            : ''
+        }
+        <div class="pg-field-grid">
+          <label class="pg-field-label">Google Account
+            <select id="set-gcp-account" class="pg-input mono">
+              <option value="">${cloudAccountsLoading ? 'Loading signed-in accounts…' : 'Select Google account…'}</option>
+              ${accountOptions
+                .map(
+                  (email) =>
+                    `<option value="${escapeHtml(email)}" ${email === draft.gcpAccount ? 'selected' : ''}>${escapeHtml(email)}</option>`,
+                )
+                .join('')}
+            </select>
+          </label>
+          <div class="pg-actions-row">
+            <button id="btn-cloud-login" class="pg-btn" ${cloudLoginInFlight ? 'disabled' : ''} type="button">
+              ${cloudLoginInFlight ? 'Waiting for browser sign-in…' : '+ Add / Re-auth Google Account'}
+            </button>
+            <button id="btn-cloud-refresh-accounts" class="pg-btn" ${cloudAccountsLoading ? 'disabled' : ''} type="button" title="Refresh signed-in accounts">↻</button>
+          </div>
+
+          <label class="pg-field-label">GCP / Firebase Project
+            <div style="display:flex;gap:6px;align-items:center;">
+              <select id="set-gcp-project-select" class="pg-input mono" style="flex:1;min-width:0;">
+                <option value="">${
+                  cloudProjectsLoading
+                    ? 'Loading projects…'
+                    : draft.gcpAccount
+                      ? projectsForAccount.length
+                        ? 'Select GCP project…'
+                        : 'No projects loaded (type ID below)'
+                      : 'Select a Google account first…'
+                }</option>
+                ${projectsForAccount
+                  .map(
+                    (p) =>
+                      `<option value="${escapeHtml(p.projectId)}" ${p.projectId === draft.gcpProjectId ? 'selected' : ''}>${escapeHtml(p.projectId)}${p.name && p.name !== p.projectId ? ` — ${escapeHtml(p.name)}` : ''}</option>`,
+                  )
+                  .join('')}
+              </select>
+              <button id="btn-cloud-refresh-projects" class="pg-btn" ${!draft.gcpAccount || cloudProjectsLoading ? 'disabled' : ''} type="button" title="Refresh GCP projects for selected account">↻</button>
+            </div>
+          </label>
+          <label class="pg-field-label">Project ID (Manual Fallback)
+            <input id="set-gcp-project" class="pg-input mono" type="text" placeholder="my-gcp-project-id" value="${escapeHtml(draft.gcpProjectId)}" />
+          </label>
+
+          <label class="pg-field-label">Cloud Region
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+              <select id="set-gcp-region-select" class="pg-input mono">
+                <option value="">Select region…</option>
+                ${COMMON_GCP_REGIONS.map(
+                  (r) => `<option value="${r}" ${r === draft.gcpRegion ? 'selected' : ''}>${r}</option>`,
+                ).join('')}
+                <option value="__custom__" ${isCustomRegion ? 'selected' : ''}>Custom…</option>
+              </select>
+              <input id="set-gcp-region" class="pg-input mono" type="text" placeholder="us-west1" value="${escapeHtml(draft.gcpRegion)}" />
+            </div>
+          </label>
+        </div>
+        ${
+          cloudAuthError
+            ? `<div class="pg-subtitle" style="color:var(--pg-danger);margin-top:6px;">${escapeHtml(cloudAuthError)}</div>`
+            : ''
+        }
+        <div class="pg-actions-row" style="margin-top:8px;">
+          <button id="btn-save-cloud-identity" class="pg-btn primary" type="button">Save Account &amp; Project</button>
+        </div>
+      </div>
+
       <div class="pg-subcard">
         <div class="pg-card-head">
           <strong style="font-size:12.5px;">Quick Cloud Connect</strong>
@@ -3074,15 +3560,68 @@ function renderSettingsDrawer() {
       </div>
     `;
 
+    const acctSel = document.getElementById('set-gcp-account') as HTMLSelectElement | null;
+    acctSel?.addEventListener('change', () => {
+      draft.gcpAccount = acctSel.value.trim();
+      cloudReauthRequired = false;
+      cloudAuthError = '';
+      if (draft.gcpAccount) {
+        void loadCloudProjects(draft.gcpAccount, false);
+      }
+      renderSettingsDrawer();
+    });
+    const projSel = document.getElementById('set-gcp-project-select') as HTMLSelectElement | null;
+    const projInp = document.getElementById('set-gcp-project') as HTMLInputElement | null;
+    projSel?.addEventListener('change', () => {
+      draft.gcpProjectId = projSel.value.trim();
+      if (projInp) projInp.value = draft.gcpProjectId;
+    });
+    projInp?.addEventListener('input', () => {
+      draft.gcpProjectId = projInp.value.trim();
+    });
+    const regSel = document.getElementById('set-gcp-region-select') as HTMLSelectElement | null;
+    const regInp = document.getElementById('set-gcp-region') as HTMLInputElement | null;
+    regSel?.addEventListener('change', () => {
+      if (regSel.value && regSel.value !== '__custom__') {
+        draft.gcpRegion = regSel.value;
+        if (regInp) regInp.value = draft.gcpRegion;
+      } else if (regSel.value === '__custom__' && regInp) {
+        regInp.focus();
+      } else {
+        draft.gcpRegion = '';
+        if (regInp) regInp.value = '';
+      }
+    });
+    regInp?.addEventListener('input', () => {
+      draft.gcpRegion = regInp.value.trim();
+    });
+
+    document.getElementById('btn-cloud-login')?.addEventListener('click', () => {
+      const targetReauth = cloudReauthRequired ? draft.gcpAccount : '';
+      void triggerCloudLogin(targetReauth);
+    });
+    document.getElementById('btn-cloud-refresh-accounts')?.addEventListener('click', () => {
+      void loadCloudAccounts(true);
+    });
+    document.getElementById('btn-cloud-refresh-projects')?.addEventListener('click', () => {
+      if (draft.gcpAccount) void loadCloudProjects(draft.gcpAccount, true);
+    });
+    document.getElementById('btn-save-cloud-identity')?.addEventListener('click', () => {
+      captureCurrentSettingsInputs();
+      void saveCloudIdentityOnly(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion);
+    });
+
     document.getElementById('btn-setup-firebase')?.addEventListener('click', () => {
+      captureCurrentSettingsInputs();
       void sendPromptToAgent(
-        `Please help me set up Firebase Hosting with preview channels and live deployment for \`${snapshot?.workspace || ''}\`, and wire it into PipeGravity via \`configure_pipegravity\`.`,
+        buildCloudSetupPrompt('firebase'),
         'Asked agent to set up Firebase Hosting.',
       );
     });
     document.getElementById('btn-setup-cloudrun')?.addEventListener('click', () => {
+      captureCurrentSettingsInputs();
       void sendPromptToAgent(
-        `Please help me configure Google Cloud Run deployment for \`${snapshot?.workspace || ''}\`, and wire commands & URLs via \`configure_pipegravity\`.`,
+        buildCloudSetupPrompt('cloudrun'),
         'Asked agent to set up Google Cloud Run.',
       );
     });
@@ -3119,7 +3658,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:13px;height:13px;"></span>
           <strong style="font-size:13.5px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.6</span>
+          <span class="pg-badge">v0.3.7</span>
         </div>
         <span class="pg-badge success">AGPL-3.0-only</span>
       </div>

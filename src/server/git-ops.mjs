@@ -5,7 +5,82 @@ import { spawn, spawnSync } from 'node:child_process';
 import { buildChildEnv, killProcessTree } from './platform.mjs';
 import { scanWorkspaceSecrets } from './secret-scanner.mjs';
 
-let ghStateCache = { checkedAt: 0, installed: false, authenticated: false, login: '' };
+let ghStateCache = { checkedAt: 0, installed: false, authenticated: false, login: '', accounts: [] };
+
+const VALID_GH_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+
+/**
+ * Parses `gh auth status` output into all locally signed-in GitHub accounts without
+ * mutating global `gh` active account state.
+ * @param {string} combinedOutput
+ * @returns {Array<{ login: string, active: boolean }>}
+ */
+export function parseGhAuthStatusAccounts(combinedOutput) {
+  const text = String(combinedOutput || '');
+  if (!text) return [];
+  const lines = text.split(/\r?\n/);
+  const accounts = [];
+  const seen = new Set();
+  let current = null;
+
+  for (const line of lines) {
+    const acctMatch = line.match(/Logged in to\s+\S+\s+account\s+([A-Za-z0-9_-]+)/i);
+    if (acctMatch) {
+      const login = acctMatch[1].trim();
+      if (login && !seen.has(login)) {
+        seen.add(login);
+        current = { login, active: false };
+        accounts.push(current);
+      } else {
+        current = accounts.find((a) => a.login === login) || null;
+      }
+      continue;
+    }
+    if (current) {
+      const activeMatch = line.match(/Active account:\s*(true|false)/i);
+      if (activeMatch) {
+        current.active = activeMatch[1].toLowerCase() === 'true';
+      }
+    }
+  }
+
+  // Fallback for older `gh` CLI versions that only print "Logged in to github.com as <user>"
+  if (accounts.length === 0) {
+    const legacy = text.match(/(?:account|as)\s+([A-Za-z0-9_-]+)/i);
+    if (legacy && legacy[1]) {
+      accounts.push({ login: legacy[1].trim(), active: true });
+    }
+  } else if (!accounts.some((a) => a.active)) {
+    accounts[0].active = true;
+  }
+
+  return accounts;
+}
+
+/**
+ * Resolves a workspace-scoped `GH_TOKEN` child-process env override for a specific
+ * GitHub CLI account without calling `gh auth switch` globally. Token is never logged.
+ * @param {string} githubAccount
+ * @returns {Record<string, string>}
+ */
+export function resolveGhAccountEnv(githubAccount) {
+  const clean = String(githubAccount || '').trim();
+  if (!clean || !VALID_GH_LOGIN_RE.test(clean)) return {};
+  try {
+    const res = spawnSync('gh', ['auth', 'token', '--user', clean], {
+      env: buildChildEnv(),
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    if (res.status === 0 && res.stdout) {
+      const token = res.stdout.trim();
+      if (token) return { GH_TOKEN: token };
+    }
+  } catch {
+    // ignore and fall back to default active gh auth
+  }
+  return {};
+}
 
 const STARTER_GITIGNORE = [
   '# Dependencies & build outputs',
@@ -187,6 +262,7 @@ export function checkGhStatus(force = false) {
   let installed = false;
   let authenticated = false;
   let login = '';
+  let accounts = [];
 
   try {
     const ver = spawnSync('gh', ['--version'], {
@@ -203,15 +279,17 @@ export function checkGhStatus(force = false) {
       });
       authenticated = auth.status === 0;
       const combined = `${auth.stdout || ''}\n${auth.stderr || ''}`;
-      const m = combined.match(/account\s+([A-Za-z0-9_-]+)/i);
-      if (m) login = m[1];
+      accounts = parseGhAuthStatusAccounts(combined);
+      const activeAcct = accounts.find((a) => a.active) || accounts[0];
+      if (activeAcct) login = activeAcct.login;
     }
   } catch {
     installed = false;
     authenticated = false;
+    accounts = [];
   }
 
-  ghStateCache = { checkedAt: now, installed, authenticated, login };
+  ghStateCache = { checkedAt: now, installed, authenticated, login, accounts };
   return ghStateCache;
 }
 
@@ -276,6 +354,7 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
         ghInstalled: gh.installed,
         ghAuthenticated: gh.authenticated,
         ghLogin: gh.login,
+        ghAccounts: gh.accounts || [],
         changedFiles: [],
       };
     }
@@ -376,6 +455,7 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
     ghInstalled: gh.installed,
     ghAuthenticated: gh.authenticated,
     ghLogin: gh.login,
+    ghAccounts: gh.accounts || [],
     changedFiles,
   };
 }
@@ -828,12 +908,14 @@ export async function githubCollabAction(
     repoName = '',
     visibility = 'private',
     baseBranch = 'main',
+    githubAccount = '',
     log = null,
     signal = null,
     onChild = null,
   } = {},
 ) {
   const gh = checkGhStatus(true);
+  const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
 
   if (action === 'publish_repo') {
     const scan = scanWorkspaceSecrets(workspaceDir);
@@ -892,7 +974,7 @@ export async function githubCollabAction(
       ['repo', 'create', safeRepoName, visFlag, '--source=.', '--remote=origin', '--push'],
       {
         cwd: workspaceDir,
-        env: buildChildEnv(),
+        env: ghEnv,
         timeoutMs: 45000,
         log,
         signal,
@@ -934,7 +1016,7 @@ export async function githubCollabAction(
 
     const forkRes = await runProcessAsync('gh', ['repo', 'fork', '--remote=true'], {
       cwd: workspaceDir,
-      env: buildChildEnv(),
+      env: ghEnv,
       timeoutMs: 45000,
       log,
       signal,
@@ -1051,6 +1133,7 @@ export async function createPullRequest(
     commitMessage = '',
     prTitle = '',
     prBody = '',
+    githubAccount = '',
     log = null,
     signal = null,
     onChild = null,
@@ -1068,6 +1151,7 @@ export async function createPullRequest(
   }
 
   const gh = checkGhStatus(true);
+  const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
   if (!gh.installed || !gh.authenticated) {
     return {
       ok: false,
@@ -1174,7 +1258,7 @@ export async function createPullRequest(
   if (targetSlug) viewArgs.push('--repo', targetSlug);
   const existingView = await runProcessAsync('gh', viewArgs, {
     cwd: workspaceDir,
-    env: buildChildEnv(),
+    env: ghEnv,
     timeoutMs: 15000,
     signal,
     onChild,
@@ -1217,7 +1301,7 @@ export async function createPullRequest(
 
   const prRes = await runProcessAsync('gh', ghArgs, {
     cwd: workspaceDir,
-    env: buildChildEnv(),
+    env: ghEnv,
     timeoutMs: 30000,
     log,
     signal,

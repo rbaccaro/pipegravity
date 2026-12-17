@@ -4,6 +4,17 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.7] - 2026-12-17
+
+### Added & Hardened
+
+- **100% Multi-Account, Per-Workspace Isolated Google Cloud, Firebase & GitHub CLI Support:**
+  - **Per-Workspace Cloud Identity (`src/server/detector.mjs`, `src/server/server.mjs`):** Added `cloud: { gcpAccount, gcpProjectId, gcpRegion }` to workspace settings, `configure_pipegravity`, `app_save_settings`, and `.pipegravity.json`. Deploy/stage/prod/rollback steps inject `CLOUDSDK_CORE_ACCOUNT`, `CLOUDSDK_CORE_PROJECT`, and `CLOUDSDK_RUN_REGION` strictly into that child process (never mutating global `gcloud config`).
+  - **Multi-Account Cloud Discovery Tool (`app_cloud_auth` in `src/server/cloud-integrations.mjs` & `src/server/server.mjs`):** Lists locally credentialed `gcloud` accounts, launches side-by-side browser sign-in (`gcloud auth login --no-activate --update-adc`), and lists accessible GCP projects per account with explicit `reauthRequired` detection for expired tokens.
+  - **Firebase CLI Per-Workspace Scoping (`src/server/detector.mjs`):** Auto-detected `firebase-tools` preview and production deploy commands automatically append workspace-scoped `--project` and `--account` flags when configured.
+  - **Multi-Account GitHub CLI Scoping (`src/server/git-ops.mjs`, `src/ui/app.ts`):** Added optional per-workspace `githubAccount` setting (`Settings → GitHub` account pin) that resolves `gh auth token --user <login>` into child-process `GH_TOKEN` only (never calling `gh auth switch` globally).
+  - **Cloud Account & Project Picker UI + Isolation-Safe Prompts (`src/ui/app.ts`, `skills/pipegravity/SKILL.md`):** Added Google Account, GCP Project (dropdown + refresh + manual fallback), and Region selectors in `Settings → Cloud` and `Publish` popover, and updated Cloud Run / Firebase setup prompts & `SKILL.md` guardrails so agents never assume or reuse accounts/projects across workspaces.
+
 ## [0.3.6] - 2026-12-17
 
 ### Fixed

@@ -30,6 +30,12 @@ import {
   writeProjectConfigFile,
 } from './detector.mjs';
 import {
+  buildCloudStepEnv,
+  listGcloudAccounts,
+  listGcloudProjects,
+  loginGcloudAccount,
+} from './cloud-integrations.mjs';
+import {
   clearDiagnostics,
   readDiagnostics,
   recordDiagnostic,
@@ -81,7 +87,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.6';
+const SERVER_VERSION = '0.3.7';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -567,6 +573,27 @@ const GATES_SCHEMA = {
   additionalProperties: false,
 };
 
+const CLOUD_CONFIG_SCHEMA = {
+  type: 'object',
+  description:
+    'Per-workspace Google Cloud / Firebase identity and target (injected via child-process CLOUDSDK_* env vars only; never mutates global gcloud config).',
+  properties: {
+    gcpAccount: {
+      type: 'string',
+      description: 'Workspace Google Cloud account email (e.g. "you@example.edu").',
+    },
+    gcpProjectId: {
+      type: 'string',
+      description: 'Workspace GCP / Firebase project ID.',
+    },
+    gcpRegion: {
+      type: 'string',
+      description: 'Workspace Cloud Run region (e.g. "us-west1").',
+    },
+  },
+  additionalProperties: false,
+};
+
 const TOOLS = [
   {
     name: 'open_pipegravity',
@@ -630,8 +657,14 @@ const TOOLS = [
         },
         devPort: { type: 'number' },
         baseBranch: { type: 'string', description: 'Default base branch (e.g. "main").' },
+        githubAccount: {
+          type: 'string',
+          description:
+            'Optional workspace-scoped GitHub CLI username (injected per child process via GH_TOKEN; never mutates global gh auth).',
+        },
         stageUrl: { type: 'string' },
         prodUrl: { type: 'string' },
+        cloud: CLOUD_CONFIG_SCHEMA,
         autoHeal: {
           type: 'boolean',
           description: 'Opt-in toggle to auto-heal new unique errors quietly in a background thread.',
@@ -963,14 +996,39 @@ const TOOLS = [
         devCommand: { type: 'string' },
         devPort: { type: 'number' },
         baseBranch: { type: 'string' },
+        githubAccount: { type: 'string' },
         stageUrl: { type: 'string' },
         prodUrl: { type: 'string' },
+        cloud: CLOUD_CONFIG_SCHEMA,
         autoHeal: { type: 'boolean' },
         gates: GATES_SCHEMA,
         exportToRepo: { type: 'boolean' },
         resetOverrides: { type: 'boolean' },
         restartPreview: { type: 'boolean' },
       },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_cloud_auth',
+    title: 'Google Cloud Multi-Account Auth & Project Discovery',
+    description:
+      'List locally credentialed gcloud accounts, launch non-activating browser sign-in for a Google account, or list accessible GCP projects for a chosen account without mutating global gcloud config.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        action: {
+          type: 'string',
+          enum: ['list_accounts', 'list_projects', 'login'],
+        },
+        account: {
+          type: 'string',
+          description: 'Optional Google account email for list_projects or re-authenticating in login.',
+        },
+      },
+      required: ['action'],
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -1536,8 +1594,27 @@ async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {
     ...(args.devCommand !== undefined ? { devCommand: args.devCommand } : {}),
     ...(args.devPort !== undefined ? { devPort: args.devPort } : {}),
     ...(args.baseBranch !== undefined ? { baseBranch: args.baseBranch } : {}),
+    ...(args.githubAccount !== undefined
+      ? { githubAccount: String(args.githubAccount).trim() }
+      : {}),
     ...(args.stageUrl !== undefined ? { stageUrl: args.stageUrl } : {}),
     ...(args.prodUrl !== undefined ? { prodUrl: args.prodUrl } : {}),
+    ...(args.cloud !== undefined && typeof args.cloud === 'object' && args.cloud !== null
+      ? {
+          cloud: {
+            ...(prev.cloud || {}),
+            ...(args.cloud.gcpAccount !== undefined
+              ? { gcpAccount: String(args.cloud.gcpAccount).trim() }
+              : {}),
+            ...(args.cloud.gcpProjectId !== undefined
+              ? { gcpProjectId: String(args.cloud.gcpProjectId).trim() }
+              : {}),
+            ...(args.cloud.gcpRegion !== undefined
+              ? { gcpRegion: String(args.cloud.gcpRegion).trim() }
+              : {}),
+          },
+        }
+      : {}),
     gates: {
       ...(prev.gates || {}),
       ...(args.gates || {}),
@@ -1779,6 +1856,15 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
   setWorkspaceStepRecord(ws, def.recordKey, { status: 'running' });
 
   const extraEnv = {};
+  if (
+    stepName === 'deploy_stage' ||
+    stepName === 'deploy_stage_fast' ||
+    stepName === 'stage_e2e' ||
+    stepName === 'deploy_prod' ||
+    stepName === 'rollback_prod'
+  ) {
+    Object.assign(extraEnv, buildCloudStepEnv(stack.cloud));
+  }
   if (stepName === 'git_sync' && commitMessage) {
     extraEnv.GIT_SYNC_MESSAGE = String(commitMessage).trim().slice(0, 200);
   }
@@ -2205,6 +2291,80 @@ async function handleToolCall(name, args = {}) {
     };
   }
 
+  if (name === 'app_cloud_auth') {
+    const action = String(args.action || '');
+    const account = String(args.account || '').trim();
+    if (action === 'list_accounts') {
+      const cloudAuthResult = await listGcloudAccounts();
+      return {
+        isError: false,
+        content: [
+          {
+            type: 'text',
+            text: cloudAuthResult.ok
+              ? `Found ${cloudAuthResult.accounts.length} Google Cloud account(s).`
+              : cloudAuthResult.error || 'Could not list Google Cloud accounts.',
+          },
+        ],
+        structuredContent: { cloudAuthResult },
+      };
+    }
+    if (action === 'list_projects') {
+      const cloudAuthResult = await listGcloudProjects(account);
+      return {
+        isError: false,
+        content: [
+          {
+            type: 'text',
+            text: cloudAuthResult.ok
+              ? `Found ${cloudAuthResult.projects.length} GCP project(s) for ${account}.`
+              : cloudAuthResult.error || `Could not list GCP projects for ${account}.`,
+          },
+        ],
+        structuredContent: { cloudAuthResult },
+      };
+    }
+    if (action === 'login') {
+      const loginRes = await loginGcloudAccount(account);
+      const targetAccount = loginRes.signedInAccount || account;
+      let projects = [];
+      let projectsError = '';
+      let reauthRequired = Boolean(loginRes.reauthRequired);
+      if (loginRes.ok && targetAccount) {
+        const projRes = await listGcloudProjects(targetAccount);
+        if (projRes.ok) {
+          projects = projRes.projects || [];
+        } else {
+          projectsError = projRes.error || '';
+          reauthRequired = Boolean(projRes.reauthRequired);
+        }
+      }
+      const cloudAuthResult = {
+        ...loginRes,
+        account: targetAccount,
+        projects,
+        projectsError,
+        reauthRequired,
+      };
+      return {
+        isError: false,
+        content: [
+          {
+            type: 'text',
+            text: loginRes.ok
+              ? loginRes.message || 'Signed in Google account.'
+              : loginRes.error || 'Google Cloud sign-in failed.',
+          },
+        ],
+        structuredContent: { cloudAuthResult },
+      };
+    }
+    return {
+      isError: true,
+      content: [{ type: 'text', text: `Unknown app_cloud_auth action: ${action}` }],
+    };
+  }
+
   if (name === 'app_toggle_preview') {
     const ws = resolveRequestWorkspace(args);
     return handleTogglePreview(ws, String(args.action || 'start'));
@@ -2270,6 +2430,7 @@ async function handleToolCall(name, args = {}) {
         : await githubCollabAction(ws, {
             ...args,
             baseBranch: args.baseBranch || stack.baseBranch,
+            githubAccount: args.githubAccount || stack.githubAccount,
           });
     const snap = await buildSnapshot(ws, { collabResult });
     return {
@@ -2290,6 +2451,7 @@ async function handleToolCall(name, args = {}) {
     const pr = await createPullRequest(ws, {
       ...args,
       baseBranch: args.baseBranch || stack.baseBranch,
+      githubAccount: args.githubAccount || stack.githubAccount,
     });
     const snap = await buildSnapshot(ws, { draftPrResult: pr });
     return {
@@ -2310,7 +2472,11 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'app_create_draft_pr') {
     const ws = resolveRequestWorkspace(args);
-    const pr = await createBranchAndDraftPr(ws, args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const pr = await createBranchAndDraftPr(ws, {
+      ...args,
+      githubAccount: args.githubAccount || stack.githubAccount,
+    });
     const snap = await buildSnapshot(ws, { draftPrResult: pr });
     return {
       isError: !pr.ok,
