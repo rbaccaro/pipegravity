@@ -4,6 +4,13 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-17
+
+### Fixed & Tested
+
+- **Publish Popover Click-Outside Fix (`src/ui/app.ts`):** Stopped click propagation inside `#publish-popover` and ignored detached click targets (`!target.isConnected`) so inner actions that re-render the popover (`Clear & Recheck`, `PR to GitHub`, `Promote to Production`) never falsely close it.
+- **Full Real-Browser Playwright E2E Suite (`tests/e2e/host-harness.mjs`, `tests/e2e/pipegravity-full.spec.ts`, `playwright.config.ts`):** Added `npm run test:e2e` (`@playwright/test` devDependency only; `0` runtime dependencies in `dist/pipegravity.zip`) verifying all 11 suites in Chromium: onboarding, responsive 0px-overlap checks, visual `Select`, runtime errors, stage-gated Publish/Republish, History exact restore, 5 Settings scopes + 6.6s poll focus stability, multi-window isolation, Light/Dark themes + zero console/page errors + ARIA/Escape, live `Stop` cancellation + Global Sidebar fallback + XSS neutralization, and clean-room `dist/pipegravity.zip` boot.
+
 ## [0.3.4] - 2026-12-17
 
 ### Added
