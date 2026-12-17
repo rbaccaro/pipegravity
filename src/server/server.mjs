@@ -69,7 +69,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.2.5';
+const SERVER_VERSION = '0.2.6';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -189,8 +189,9 @@ function recordWorkspaceVisit(ws, explicitArg = null) {
   persistedState.recentWorkspaces = nextRecent;
 }
 
-function collectValidAppRoots() {
+function collectCategorizedRoots() {
   const seen = new Set();
+  const allValidRoots = [];
   const appRoots = [];
   for (const root of mcpRoots) {
     let targetRoot = root;
@@ -201,27 +202,31 @@ function collectValidAppRoots() {
       continue;
     }
     const resolved = canonicalWorkspacePath(targetRoot);
-    if (isInstalledPluginCachePath(resolved) || isAntigravityPluginRepo(resolved)) {
+    if (isInstalledPluginCachePath(resolved)) {
       continue;
     }
     if (!seen.has(resolved)) {
       seen.add(resolved);
-      appRoots.push(resolved);
+      allValidRoots.push(resolved);
+      if (!isAntigravityPluginRepo(resolved)) {
+        appRoots.push(resolved);
+      }
     }
   }
-  return appRoots;
+  return { appRoots, allValidRoots };
 }
 
 /**
  * Resolves the target workspace for a single RPC request strictly within the current window/session:
  * - Explicit `args.workspacePath` always wins (with `~` expansion + sibling folder-rename healing).
  * - When `args.workspacePath` is omitted (e.g. clicking `+ PipeGravity` in the Side Pane, which sends `{}`):
- *   - Filters `mcpRoots` to non-plugin app workspaces (`validAppRoots`).
- *   - If exactly 1 app workspace is open (`validAppRoots.length === 1`), binds to it automatically
- *     (skipping any open Antigravity plugin source repos such as `PipeGravity` itself!).
- *   - If `0` app workspaces are open (brand-new folderless chat) OR `2+` app workspaces are open
- *     simultaneously across windows (`!allowSessionFallback`), returns `{ unbound: true, openIdeRoots }`
- *     so the user creates/browses/confirms this window's folder in 1 click without cross-window leakage.
+ *   - Prefers non-plugin app workspaces (`appRoots`): if exactly 1 app workspace is open, binds to it
+ *     immediately (skipping sibling plugin repos when both are open).
+ *   - If 0 non-plugin app roots exist AND exactly 1 valid IDE workspace root is open (e.g. working
+ *     directly inside a plugin/CLI repo like `PipeGravity` itself), binds to it automatically so
+ *     its `openspec/`, Git branches, and Checks are immediately detected!
+ *   - If 0 valid roots exist (brand-new folderless chat) or 2+ app workspaces are open simultaneously
+ *     (`!allowSessionFallback`), returns `{ unbound: true, openIdeRoots }`.
  */
 function resolveRequestWorkspaceInfo(
   args = {},
@@ -256,9 +261,9 @@ function resolveRequestWorkspaceInfo(
     }
   }
 
-  const validAppRoots = collectValidAppRoots();
-  if (validAppRoots.length === 1) {
-    const singleRoot = validAppRoots[0];
+  const { appRoots, allValidRoots } = collectCategorizedRoots();
+  if (appRoots.length === 1) {
+    const singleRoot = appRoots[0];
     if (!passive) {
       recordWorkspaceVisit(singleRoot, singleRoot);
     }
@@ -266,25 +271,35 @@ function resolveRequestWorkspaceInfo(
       ws: singleRoot,
       healedFrom: null,
       unbound: false,
-      openIdeRoots: validAppRoots,
+      openIdeRoots: appRoots,
     };
   }
 
-  if (validAppRoots.length > 1) {
+  if (appRoots.length > 1) {
     if (!allowSessionFallback) {
       return {
         ws: canonicalWorkspacePath(os.homedir()),
         healedFrom: null,
         unbound: true,
-        openIdeRoots: validAppRoots,
+        openIdeRoots: appRoots,
       };
     }
     const preferred =
-      lastFallbackWorkspace && validAppRoots.includes(lastFallbackWorkspace)
+      lastFallbackWorkspace && appRoots.includes(lastFallbackWorkspace)
         ? lastFallbackWorkspace
-        : validAppRoots[0];
+        : appRoots[0];
     if (!passive) recordWorkspaceVisit(preferred, preferred);
-    return { ws: preferred, healedFrom: null, unbound: false, openIdeRoots: validAppRoots };
+    return { ws: preferred, healedFrom: null, unbound: false, openIdeRoots: appRoots };
+  }
+
+  if (allValidRoots.length === 1) {
+    const onlyRoot = allValidRoots[0];
+    return {
+      ws: onlyRoot,
+      healedFrom: null,
+      unbound: false,
+      openIdeRoots: allValidRoots,
+    };
   }
 
   if (
@@ -313,7 +328,7 @@ function resolveRequestWorkspaceInfo(
     ws: canonicalWorkspacePath(os.homedir()),
     healedFrom: null,
     unbound: true,
-    openIdeRoots: validAppRoots,
+    openIdeRoots: appRoots,
   };
 }
 

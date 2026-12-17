@@ -15,7 +15,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.2.5' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.2.6' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -50,6 +50,7 @@ let newProjectNameDraft = '';
 let newProjectParentDraft = '';
 let existingFolderDraft = '';
 let manualFolderOverlayMode: 'choose' | 'create' | null = null;
+let welcomeTab: 'create' | 'open' = 'create';
 let awaitingChatWorkspaceBind = false;
 let folderBrowserTarget: 'open_existing' | 'new_parent' | null = null;
 let folderBrowserData: BrowseFoldersResult | null = null;
@@ -655,122 +656,152 @@ function renderUnboundProjectOverlay() {
   }
   const allowMsg = canSendMessage();
   const openIdeProjects = snapshot.openIdeProjects || [];
-  const createFirst =
-    manualFolderOverlayMode === 'create' ||
-    (isUnbound && openIdeProjects.length === 0 && manualFolderOverlayMode !== 'choose');
+  const activeTab: 'create' | 'open' =
+    manualFolderOverlayMode === 'choose'
+      ? 'open'
+      : manualFolderOverlayMode === 'create'
+        ? 'create'
+        : openIdeProjects.length > 0
+          ? 'open'
+          : welcomeTab;
 
-  const openExistingCard = `
-    <div class="pg-card">
-      <div class="pg-card-head">
-        <strong style="font-size:13.5px;">Open an Existing Project Folder</strong>
-        <button id="btn-browse-existing" class="pg-btn ${folderBrowserTarget === 'open_existing' ? '' : 'primary'}" type="button">
-          ${ICONS.folder} ${folderBrowserTarget === 'open_existing' ? 'Hide Folders' : 'Browse Folders…'}
-        </button>
-      </div>
-      <div class="pg-subtitle">Pick your project folder visually below, or paste its folder path:</div>
-      ${renderFolderBrowserWidget('open_existing')}
-      <div class="pg-actions-row">
-        <input id="unbound-existing-dir" class="pg-input mono" style="flex:1;" type="text" placeholder="e.g. ~/Documents/Apps/my-existing-app" value="${escapeHtml(existingFolderDraft)}" />
-        <button id="btn-open-existing-dir" class="pg-btn" type="button">Open Path</button>
-      </div>
-    </div>
-  `;
-
-  const createNewCard = `
-    <div class="pg-card">
-      <div class="pg-card-head">
-        <strong style="font-size:13.5px;">Start a Brand-New Project</strong>
-        <span class="pg-badge">${isUnbound ? 'No Folder Open Yet' : 'New Folder'}</span>
-      </div>
-      <div class="pg-subtitle">
-        Create a clean folder with live preview &amp; version history ready${
-          suggestedParent ? '' : ' — pick or enter where you want your new project saved'
-        }.
-      </div>
-      <div class="pg-field-grid">
-        <label class="pg-field-label">New Project Name
-          <input id="unbound-proj-name" class="pg-input" type="text" placeholder="e.g. cozy-bakery" value="${escapeHtml(newProjectNameDraft)}" />
-        </label>
-        <label class="pg-field-label">${suggestedParent ? 'Save Inside Folder' : 'Save Inside Folder (Required)'}
-          <div class="pg-actions-row" style="width:100%;">
-            <input id="unbound-parent-dir" class="pg-input mono" style="flex:1;" type="text" placeholder="Click Browse… or type e.g. ~/Documents/Apps" value="${escapeHtml(newProjectParentDraft)}" />
-            <button id="btn-browse-parent" class="pg-btn" type="button">${ICONS.folder} Browse…</button>
-          </div>
-        </label>
-      </div>
-      ${renderFolderBrowserWidget('new_parent')}
-      <div class="pg-actions-row">
-        <button id="btn-create-unbound-proj" class="pg-btn primary" type="button">${ICONS.sparkles} Create Folder &amp; Launch Preview</button>
-      </div>
-    </div>
-  `;
+  // Auto-load the visual folder browser when viewing "Open Existing"
+  if (activeTab === 'open' && !folderBrowserData && !folderBrowserLoading) {
+    const startDir =
+      existingFolderDraft.trim() ||
+      (snapshot.workspace ? snapshot.workspace.replace(/[\\/][^\\/]+$/, '') : '') ||
+      suggestedParent ||
+      undefined;
+    void loadFolderBrowser(startDir, 'open_existing');
+  }
 
   overlay.innerHTML = `
-    <div class="pg-unbound-box">
-      ${
-        !isUnbound && snapshot.workspace
-          ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-               <strong style="font-size:13px;">Choose or Create Project Folder</strong>
-               <button id="btn-cancel-folder-overlay" class="pg-btn" type="button">← Back to ${escapeHtml(formatDisplayProjectName(snapshot.stack.projectName))}</button>
-             </div>`
-          : ''
-      }
+    <div class="pg-unbound-box" style="max-width:440px;">
+      <div class="pg-card" style="padding:16px;gap:12px;">
+        <div class="pg-card-head">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="pg-logo-dot" style="width:12px;height:12px;"></span>
+            <strong style="font-size:14.5px;">${isUnbound ? 'Welcome to PipeGravity' : 'Project Folder'}</strong>
+          </div>
+          ${
+            !isUnbound && snapshot.workspace
+              ? `<button id="btn-cancel-folder-overlay" class="pg-pub-link-btn" type="button">← Back</button>`
+              : ''
+          }
+        </div>
+        <div class="pg-subtitle" style="margin-top:-6px;">
+          ${activeTab === 'create' ? 'Start a new app folder with live preview ready.' : 'Select an existing folder to open in this window.'}
+        </div>
 
-      ${
-        allowMsg
-          ? `<div class="pg-card" style="border-color:rgba(37,99,235,0.35);background:var(--pg-accent-soft);">
-               <div class="pg-card-head">
-                 <div style="min-width:0;flex:1;">
-                   <strong style="font-size:13px;">Working in an Antigravity Chat?</strong>
-                   <div class="pg-subtitle">Connect this window's exact project folder automatically in 1 click.</div>
-                 </div>
-                 <button id="btn-ask-chat-folder" class="pg-btn primary" type="button">${ICONS.sparkles} Detect Folder</button>
-               </div>
-             </div>`
-          : ''
-      }
+        <div class="pg-choice-pills" style="grid-template-columns:1fr 1fr;" role="tablist" aria-label="Project setup mode">
+          <button class="pg-choice-pill ${activeTab === 'create' ? 'active' : ''}" data-welcome-tab="create" type="button">${ICONS.plus} New Project</button>
+          <button class="pg-choice-pill ${activeTab === 'open' ? 'active' : ''}" data-welcome-tab="open" type="button">${ICONS.folder} Open Existing</button>
+        </div>
 
-      ${
-        openIdeProjects.length > 0
-          ? `<div class="pg-card">
-               <div class="pg-card-head">
-                 <strong style="font-size:13.5px;">Confirm Folder for This Window</strong>
-                 <span class="pg-badge">${openIdeProjects.length} open</span>
-               </div>
-               <div class="pg-subtitle">Multiple workspaces are open across Antigravity. Click the project for this window:</div>
-               <div style="display:flex;flex-direction:column;gap:6px;">
-                 ${openIdeProjects
-                   .map(
-                     (item) => `
-                     <div class="pg-folder-row" style="border:1px solid var(--pg-border);border-radius:8px;">
-                       <div style="min-width:0;flex:1;">
-                         <div style="font-weight:600;font-size:12.5px;">${escapeHtml(formatDisplayProjectName(item.projectName))}</div>
-                         <div class="pg-subtitle" style="font-family:var(--pg-mono);font-size:10.5px;">${escapeHtml(formatShortFolderPath(item.workspace))}</div>
-                       </div>
-                       <span class="pg-badge">${escapeHtml(item.framework)}</span>
-                       <button class="pg-btn primary" data-open-folder="${escapeHtml(item.workspace)}" type="button">Use Folder</button>
-                     </div>
-                   `,
-                   )
-                   .join('')}
-               </div>
-             </div>`
-          : ''
-      }
+        ${
+          activeTab === 'create'
+            ? `
+          <div class="pg-field-grid">
+            <label class="pg-field-label">Project Name
+              <input id="unbound-proj-name" class="pg-input" type="text" placeholder="e.g. cozy-bakery" value="${escapeHtml(newProjectNameDraft)}" />
+            </label>
+          </div>
 
-      ${createFirst ? `${createNewCard}${openExistingCard}` : `${openExistingCard}${createNewCard}`}
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;">
+            <span class="pg-subtitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              ${
+                newProjectParentDraft
+                  ? `Location: <code title="${escapeHtml(newProjectParentDraft)}">${escapeHtml(formatShortFolderPath(newProjectParentDraft))}</code>`
+                  : '<strong>Choose where to save your project</strong>'
+              }
+            </span>
+            <button id="btn-browse-parent" class="pg-pub-link-btn" type="button">
+              ${folderBrowserTarget === 'new_parent' ? 'Hide' : newProjectParentDraft ? 'Change' : 'Choose Folder…'}
+            </button>
+          </div>
+
+          ${renderFolderBrowserWidget('new_parent')}
+
+          <button id="btn-create-unbound-proj" class="pg-pub-cta-pill" style="width:100%;" type="button">
+            ${ICONS.sparkles} Create &amp; Launch Preview
+          </button>
+        `
+            : `
+          ${
+            openIdeProjects.length > 0
+              ? `<div style="display:flex;flex-direction:column;gap:6px;">
+                   <div class="pg-subtitle" style="font-weight:600;color:var(--pg-text);">Open in Antigravity</div>
+                   ${openIdeProjects
+                     .map(
+                       (item) => `
+                       <div class="pg-folder-row" style="border:1px solid var(--pg-border);border-radius:8px;">
+                         <div style="min-width:0;flex:1;">
+                           <div style="font-weight:600;font-size:12.5px;">${escapeHtml(formatDisplayProjectName(item.projectName))}</div>
+                           <div class="pg-subtitle" style="font-family:var(--pg-mono);font-size:10.5px;">${escapeHtml(formatShortFolderPath(item.workspace))}</div>
+                         </div>
+                         <span class="pg-badge">${escapeHtml(item.framework)}</span>
+                         <button class="pg-btn primary" data-open-folder="${escapeHtml(item.workspace)}" type="button">Open</button>
+                       </div>`,
+                     )
+                     .join('')}
+                 </div>`
+              : ''
+          }
+
+          ${
+            folderBrowserTarget === 'open_existing'
+              ? renderFolderBrowserWidget('open_existing')
+              : `<button id="btn-browse-existing" class="pg-btn" type="button">${ICONS.folder} Browse Folders…</button>`
+          }
+
+          <details class="pg-details" style="padding:7px 10px;">
+            <summary style="font-weight:500;font-size:11.5px;color:var(--pg-text-secondary);">Or paste a folder path</summary>
+            <div class="pg-actions-row">
+              <input id="unbound-existing-dir" class="pg-input mono" style="flex:1;" type="text" placeholder="e.g. ~/Documents/Apps/my-app" value="${escapeHtml(existingFolderDraft)}" />
+              <button id="btn-open-existing-dir" class="pg-btn primary" type="button">Open</button>
+            </div>
+          </details>
+        `
+        }
+
+        ${
+          allowMsg
+            ? `<div style="border-top:1px solid var(--pg-border);padding-top:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;">
+                 <span class="pg-subtitle">Already in a project chat?</span>
+                 <button id="btn-ask-chat-folder" class="pg-pub-link-btn" type="button">${ICONS.sparkles} Auto-detect from chat</button>
+               </div>`
+            : ''
+        }
+      </div>
     </div>
   `;
 
+  overlay.querySelectorAll('[data-welcome-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextTab = (btn as HTMLElement).dataset.welcomeTab as 'create' | 'open';
+      welcomeTab = nextTab;
+      if (manualFolderOverlayMode !== null) {
+        manualFolderOverlayMode = nextTab === 'open' ? 'choose' : 'create';
+      }
+      if (nextTab === 'open') {
+        const startDir =
+          existingFolderDraft.trim() ||
+          (snapshot?.workspace ? snapshot.workspace.replace(/[\\/][^\\/]+$/, '') : '') ||
+          suggestedParent ||
+          undefined;
+        void loadFolderBrowser(startDir, 'open_existing');
+      } else {
+        folderBrowserTarget = null;
+        renderUnboundProjectOverlay();
+      }
+    });
+  });
+
   const nameInp = document.getElementById('unbound-proj-name') as HTMLInputElement | null;
-  const parentInp = document.getElementById('unbound-parent-dir') as HTMLInputElement | null;
   const existInp = document.getElementById('unbound-existing-dir') as HTMLInputElement | null;
 
   nameInp?.addEventListener('input', () => {
     newProjectNameDraft = nameInp.value;
-  });
-  parentInp?.addEventListener('input', () => {
-    newProjectParentDraft = parentInp.value;
   });
   existInp?.addEventListener('input', () => {
     existingFolderDraft = existInp.value;
@@ -783,14 +814,9 @@ function renderUnboundProjectOverlay() {
   });
 
   document.getElementById('btn-browse-existing')?.addEventListener('click', () => {
-    if (folderBrowserTarget === 'open_existing') {
-      folderBrowserTarget = null;
-      renderUnboundProjectOverlay();
-      return;
-    }
     const startDir =
       existingFolderDraft.trim() ||
-      (snapshot?.workspace ? snapshot.workspace : '') ||
+      (snapshot?.workspace ? snapshot.workspace.replace(/[\\/][^\\/]+$/, '') : '') ||
       suggestedParent ||
       undefined;
     void loadFolderBrowser(startDir, 'open_existing');
@@ -819,9 +845,7 @@ function renderUnboundProjectOverlay() {
       const mode = ((btn as HTMLElement).dataset.browseMode || 'open_existing') as
         | 'open_existing'
         | 'new_parent';
-      if (targetDir) {
-        void loadFolderBrowser(targetDir, mode);
-      }
+      if (targetDir) void loadFolderBrowser(targetDir, mode);
     });
   });
 
@@ -840,21 +864,20 @@ function renderUnboundProjectOverlay() {
   overlay.querySelectorAll('[data-open-folder]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const chosen = (btn as HTMLElement).dataset.openFolder || '';
-      if (chosen) {
-        await switchWorkspaceFromUi(chosen);
-      }
+      if (chosen) await switchWorkspaceFromUi(chosen);
     });
   });
 
   document.getElementById('btn-create-unbound-proj')?.addEventListener('click', async () => {
     const projName = (nameInp?.value || newProjectNameDraft).trim();
-    const parentDir = (parentInp?.value || newProjectParentDraft).trim();
+    const parentDir = newProjectParentDraft.trim();
     if (!projName) {
-      showToast('Enter a project name first (e.g. my-new-app).');
+      showToast('Enter a project name first (e.g. cozy-bakery).');
+      nameInp?.focus();
       return;
     }
     if (!parentDir) {
-      showToast('Click Browse… to pick the parent folder where your project should be saved.');
+      showToast('Choose where to save your project first.');
       void loadFolderBrowser(undefined, 'new_parent');
       return;
     }
@@ -894,7 +917,7 @@ function renderUnboundProjectOverlay() {
   document.getElementById('btn-open-existing-dir')?.addEventListener('click', async () => {
     const target = (existInp?.value || existingFolderDraft).trim();
     if (!target) {
-      void loadFolderBrowser(undefined, 'open_existing');
+      showToast('Paste a folder path first.');
       return;
     }
     await switchWorkspaceFromUi(target);
@@ -903,7 +926,7 @@ function renderUnboundProjectOverlay() {
   document.getElementById('btn-ask-chat-folder')?.addEventListener('click', () => {
     awaitingChatWorkspaceBind = true;
     void sendPromptToAgent(
-      'Please connect PipeGravity to this conversation\'s active workspace folder by calling `open_pipegravity` with `workspacePath` (or if this chat has no project folder yet, ask me where I want to create it).',
+      'Please connect PipeGravity to this conversation\'s active workspace folder by calling `open_pipegravity` with `workspacePath`.',
       'Asked chat to connect this window\'s project folder.',
     );
   });
@@ -2442,7 +2465,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:13px;height:13px;"></span>
           <strong style="font-size:13.5px;">PipeGravity</strong>
-          <span class="pg-badge">v0.2.5</span>
+          <span class="pg-badge">v0.2.6</span>
         </div>
         <span class="pg-badge success">AGPL-3.0-only</span>
       </div>

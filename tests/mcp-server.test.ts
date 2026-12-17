@@ -810,8 +810,8 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(snap1.workspace).toBe(fs.realpathSync(civicAppDir));
     expect(snap1.preview.running).toBe(true);
 
-    // 2. When ONLY `PipeGravity` plugin repo is in mcpRoots (e.g. brand-new chat with no app folder yet),
-    // `open_pipegravity({})` enters `needs_project_folder` instead of hijacking `PipeGravity` or `lastFallbackWorkspace`!
+    // 2. When ONLY `PipeGravity` plugin repo is open in mcpRoots (e.g. working directly inside PipeGravity itself),
+    // `open_pipegravity({})` auto-detects that single valid root (including its openspec/ & checks) instead of dropping to unbound!
     currentRoots = [{ uri: pathToFileURL(pluginRepoDir).href, name: 'PipeGravity' }];
     const openPromise2 = client.request('tools/call', {
       name: 'open_pipegravity',
@@ -825,13 +825,13 @@ describe('MCP Stdio Server End-to-End Integration', () => {
         structuredContent: {
           workspace: string;
           workspaceState: string;
-          openIdeProjects: Array<{ workspace: string }>;
+          isPluginRepo: boolean;
         };
       }
     ).structuredContent;
-    expect(snap2.workspaceState).toBe('needs_project_folder');
-    expect(snap2.workspace).toBe('');
-    expect(snap2.openIdeProjects).toEqual([]);
+    expect(snap2.workspaceState).toBe('bound');
+    expect(snap2.workspace).toBe(fs.realpathSync(pluginRepoDir));
+    expect(snap2.isPluginRepo).toBe(true);
 
     // 3. When 2+ real web apps are open simultaneously across windows, `open_pipegravity({})` asks user to confirm in 1 click!
     currentRoots = [

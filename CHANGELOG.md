@@ -4,6 +4,13 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.6] - 2026-12-17
+
+### Fixed & Streamlined
+
+- **Single-Root Workspace Auto-Detection (`src/server/server.mjs`):** When only one valid IDE workspace root is open (including plugin/CLI repositories such as `PipeGravity` itself), `open_pipegravity({})` now auto-detects that workspace along with its `openspec/`, Git branches, and Checks—while still preferring real web apps over plugin repos when both are open simultaneously.
+- **Beginner-Friendly 1-Card Welcome Screen (`src/ui/app.ts`):** Consolidated the 3 stacked welcome/folder cards and duplicate inputs into one clean 2-tab card (`New Project` | `Open Existing`) with a single project name input, inline location switcher, and auto-opened visual folder browser.
+
 ## [0.2.5] - 2026-12-17
 
 ### Added & Fixed
