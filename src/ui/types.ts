@@ -60,6 +60,36 @@ export interface OpenSpecSnapshot {
   activeChanges: OpenSpecChangeItem[];
 }
 
+export interface WorkspaceCloudConfig {
+  gcpAccount: string;
+  gcpProjectId: string;
+  gcpRegion: string;
+}
+
+export interface CloudAccountItem {
+  account: string;
+  status: string;
+  active: boolean;
+}
+
+export interface CloudProjectItem {
+  projectId: string;
+  name: string;
+}
+
+export interface CloudAuthResult {
+  ok: boolean;
+  gcloudInstalled: boolean;
+  accounts?: CloudAccountItem[];
+  projects?: CloudProjectItem[];
+  account?: string;
+  signedInAccount?: string;
+  reauthRequired?: boolean;
+  projectsError?: string;
+  message?: string;
+  error?: string;
+}
+
 export interface DetectedStack {
   projectName: string;
   framework: string;
@@ -70,8 +100,10 @@ export interface DetectedStack {
   devCommand: string;
   devPort: number;
   baseBranch: string;
+  githubAccount?: string;
   stageUrl: string;
   prodUrl: string;
+  cloud?: WorkspaceCloudConfig;
   ecosystem: EcosystemSnapshot;
   gates: GateCommands;
 }
@@ -100,6 +132,7 @@ export interface GitSnapshot {
   ghInstalled: boolean;
   ghAuthenticated: boolean;
   ghLogin: string;
+  ghAccounts?: Array<{ login: string; active: boolean }>;
   changedFiles: ChangedFileItem[];
 }
 

@@ -1026,4 +1026,122 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     ].join('\n');
     expect(extractDeployedUrlFromLog(unlabeledLog)).toBe('https://rev-2.run.app');
   });
+
+  it('persists per-workspace cloud config via configure_pipegravity and injects CLOUDSDK_* env vars strictly per workspace', async () => {
+    const wsA = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-cloud-ws-a-'));
+    const wsB = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-cloud-ws-b-'));
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-cloud-state-'));
+    tempDirs.push(wsA, wsB, stateDir);
+
+    fs.writeFileSync(path.join(wsA, 'index.html'), '<h1>Workspace A</h1>\n');
+    fs.writeFileSync(path.join(wsB, 'index.html'), '<h1>Workspace B</h1>\n');
+
+    const client = new StdioMcpClient({ PLUGIN_DATA: stateDir });
+    clients.push(client);
+
+    await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'antigravity-cloud-iso-test', version: '1.0.0' },
+    });
+
+    const envEchoCmd =
+      'node -e "console.log(JSON.stringify({acct:process.env.CLOUDSDK_CORE_ACCOUNT||\'\',proj:process.env.CLOUDSDK_CORE_PROJECT||\'\',reg:process.env.CLOUDSDK_RUN_REGION||\'\'}))"';
+
+    // Configure Workspace A with university Google account + project + region and export .pipegravity.json
+    const cfgA = await client.request('tools/call', {
+      name: 'configure_pipegravity',
+      arguments: {
+        workspacePath: wsA,
+        cloud: {
+          gcpAccount: 'researcher@ucr.edu',
+          gcpProjectId: 'ucr-lab-prod',
+          gcpRegion: 'us-west1',
+        },
+        gates: {
+          deployStage: envEchoCmd,
+        },
+        exportToRepo: true,
+        restartPreview: false,
+      },
+    });
+    expect((cfgA.result as { isError: boolean }).isError).toBe(false);
+    const snapA = (
+      cfgA.result as {
+        structuredContent: {
+          stack: { cloud: { gcpAccount: string; gcpProjectId: string; gcpRegion: string } };
+        };
+      }
+    ).structuredContent;
+    expect(snapA.stack.cloud).toEqual({
+      gcpAccount: 'researcher@ucr.edu',
+      gcpProjectId: 'ucr-lab-prod',
+      gcpRegion: 'us-west1',
+    });
+
+    // Verify .pipegravity.json exported the cloud block
+    const exportedJson = JSON.parse(fs.readFileSync(path.join(wsA, '.pipegravity.json'), 'utf8'));
+    expect(exportedJson.cloud).toEqual({
+      gcpAccount: 'researcher@ucr.edu',
+      gcpProjectId: 'ucr-lab-prod',
+      gcpRegion: 'us-west1',
+    });
+
+    // Configure Workspace B with NO cloud identity, same deployStage echo command
+    await client.request('tools/call', {
+      name: 'configure_pipegravity',
+      arguments: {
+        workspacePath: wsB,
+        gates: {
+          deployStage: envEchoCmd,
+        },
+        restartPreview: false,
+      },
+    });
+
+    // Run deploy_stage in Workspace A and Workspace B
+    await client.request('tools/call', {
+      name: 'app_run_step',
+      arguments: { workspacePath: wsA, step: 'deploy_stage' },
+    });
+    await client.request('tools/call', {
+      name: 'app_run_step',
+      arguments: { workspacePath: wsB, step: 'deploy_stage' },
+    });
+
+    // Poll until both complete
+    const waitRunLog = async (ws: string) => {
+      for (let i = 0; i < 30; i += 1) {
+        const st = await client.request('tools/call', {
+          name: 'app_get_status',
+          arguments: { workspacePath: ws, passive: true },
+        });
+        const run = (
+          st.result as {
+            structuredContent: { currentRun: { status: string; logTail: string } | null };
+          }
+        ).structuredContent.currentRun;
+        if (run && run.status !== 'running') return run.logTail;
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      return '';
+    };
+
+    const logA = await waitRunLog(wsA);
+    const logB = await waitRunLog(wsB);
+
+    expect(logA).toContain('"acct":"researcher@ucr.edu"');
+    expect(logA).toContain('"proj":"ucr-lab-prod"');
+    expect(logA).toContain('"reg":"us-west1"');
+
+    // Workspace B must NOT receive Workspace A's CLOUDSDK_* values
+    expect(logB).not.toContain('researcher@ucr.edu');
+    expect(logB).not.toContain('ucr-lab-prod');
+
+    // Verify bundled UI contains multi-account cloud picker hooks
+    const uiHtml = fs.readFileSync(path.join(REPO_ROOT, 'ui', 'app.html'), 'utf8');
+    expect(uiHtml).toContain('app_cloud_auth');
+    expect(uiHtml).toContain('Google Cloud Account');
+    expect(uiHtml).toContain('+ Add / Re-auth Google Account');
+  });
 });

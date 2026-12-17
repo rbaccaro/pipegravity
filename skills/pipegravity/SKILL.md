@@ -39,8 +39,14 @@ PipeGravity (`pipegravity_pipegravity`) embeds a streamlined visual **`Preview`*
   When the user clicks **Plan Feature with OpenSpec** or **Build Remaining Tasks**, create or update clean `openspec/changes/<change-id>/proposal.md`, `design.md`, and `- [ ]` / `- [x]` task checklists in `tasks.md` (following `Fission-AI/OpenSpec` conventions) so PipeGravity's live progress bar tracks completion automatically.
 - **Lint & Playwright Smoke Tests:**
   When asked to set up or fix **Playwright**, configure `@playwright/test` + `playwright.config.ts` honoring `process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:<devPort>'` so the same suite works both locally (`e2e_test`) and against deployed Preview URLs (`stage_e2e`).
-- **Google Cloud Run & Firebase Hosting Setup:**
-  When the user clicks **Set Up Cloud Run** or **Set Up Firebase**, leverage Antigravity's official Google Cloud / Firebase skills (when installed) to provision preview & production deploy scripts, then register the commands and live URLs in PipeGravity via `configure_pipegravity`.
+- **Google Cloud Run & Firebase Hosting Setup (Strict Multi-Account & Per-Workspace Isolation):**
+  - **NEVER assume or reuse a Google account, GCP project, or region from another workspace, global `gcloud config`, or prior chat context.**
+  - **NEVER run `gcloud config set account` or `gcloud config set project` globally**—doing so mutates shared machine state and bleeds across other open projects. Always pass explicit `--account=<email>`, `--project=<project-id>`, `--region=<region>` flags (or per-command `CLOUDSDK_CORE_ACCOUNT` / `CLOUDSDK_CORE_PROJECT` / `CLOUDSDK_RUN_REGION` env vars).
+  - When the user clicks **Set Up Cloud Run** or **Set Up Firebase**:
+    1. If `gcpAccount`, `gcpProjectId`, and `gcpRegion` are already passed in the prompt for this workspace, use them exclusively.
+    2. If not selected yet, **first ask the user** which Google account to use (offering to sign in a new account side-by-side via `gcloud auth login --no-activate --update-adc`, and for Firebase multi-account setups `firebase login:add`), which GCP/Firebase project ID, and which region to use for this workspace.
+    3. Leverage Antigravity's official Google Cloud / Firebase skills (when installed) to provision preview & production deploy scripts (always passing explicit `--project` and `--account` flags on `firebase` / `gcloud` commands), then persist `cloud: { gcpAccount, gcpProjectId, gcpRegion }`, deploy commands, and live URLs into this workspace via `configure_pipegravity`.
+    4. For multi-account GitHub workflows, never run `gh auth switch` globally; pin a per-workspace `githubAccount` via `configure_pipegravity` (or `Settings → GitHub`) so PipeGravity injects `GH_TOKEN` per child process only.
 - **Zero-Secret Env Doctor Policy:**
   Env Doctor inspects variable **names** only. Never ask the user to paste secret values into chat; instruct them to populate `.env` / `.env.local` directly on disk.
 

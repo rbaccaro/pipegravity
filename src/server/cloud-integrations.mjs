@@ -1,25 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { buildChildEnv, pathToFileUri } from './platform.mjs';
 
-let gcloudCache = { checkedAt: 0, installed: false, projectId: '' };
+const VALID_GCP_EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+
+let gcloudCache = { checkedAt: 0, installed: false };
 
 function probeGcloudCli() {
-  const envProject = String(
-    process.env.CLOUDSDK_CORE_PROJECT || process.env.GOOGLE_CLOUD_PROJECT || '',
-  ).trim();
   const now = Date.now();
   if (now - gcloudCache.checkedAt < 30000) {
     return {
       installed: gcloudCache.installed,
-      projectId: envProject || gcloudCache.projectId,
     };
   }
 
   let installed = false;
-  let projectId = envProject;
   try {
     const ver = spawnSync('gcloud', ['--version'], {
       env: buildChildEnv(),
@@ -27,25 +24,325 @@ function probeGcloudCli() {
       timeout: 2000,
     });
     installed = ver.status === 0;
-    if (installed && !projectId) {
-      const cfg = spawnSync('gcloud', ['config', 'get-value', 'project', '--quiet'], {
-        env: buildChildEnv(),
-        encoding: 'utf8',
-        timeout: 2000,
-      });
-      if (cfg.status === 0 && cfg.stdout) {
-        const cleaned = cfg.stdout.trim();
-        if (cleaned && cleaned !== '(unset)' && cleaned !== 'unset') {
-          projectId = cleaned;
-        }
-      }
-    }
   } catch {
     installed = false;
   }
 
-  gcloudCache = { checkedAt: now, installed, projectId };
-  return { installed, projectId };
+  gcloudCache = { checkedAt: now, installed };
+  return { installed };
+}
+
+/**
+ * Builds per-workspace CLOUDSDK_* child-process environment overrides without ever
+ * mutating global `gcloud config` state.
+ *
+ * @param {{ gcpAccount?: string, gcpProjectId?: string, gcpRegion?: string } | null | undefined} cloudConfig
+ * @returns {Record<string, string>}
+ */
+export function buildCloudStepEnv(cloudConfig) {
+  const env = {};
+  const account = String(cloudConfig?.gcpAccount || '').trim();
+  const projectId = String(cloudConfig?.gcpProjectId || '').trim();
+  const region = String(cloudConfig?.gcpRegion || '').trim();
+  if (account) env.CLOUDSDK_CORE_ACCOUNT = account;
+  if (projectId) env.CLOUDSDK_CORE_PROJECT = projectId;
+  if (region) env.CLOUDSDK_RUN_REGION = region;
+  return env;
+}
+
+/**
+ * Parses `gcloud auth list --format=json --quiet` output into normalized account items.
+ * @param {string} rawStdout
+ * @returns {Array<{ account: string, status: string, active: boolean }>}
+ */
+export function parseGcloudAuthListJson(rawStdout) {
+  const text = String(rawStdout || '').trim();
+  if (!text) return [];
+  try {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of parsed) {
+      const account = String(item?.account || '').trim();
+      if (!account || seen.has(account)) continue;
+      seen.add(account);
+      const status = String(item?.status || '').trim().toUpperCase();
+      out.push({
+        account,
+        status: status || 'INACTIVE',
+        active: status === 'ACTIVE',
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Parses `gcloud projects list --format="json(projectId,name)" --quiet` output.
+ * @param {string} rawStdout
+ * @returns {Array<{ projectId: string, name: string }>}
+ */
+export function parseGcloudProjectsListJson(rawStdout) {
+  const text = String(rawStdout || '').trim();
+  if (!text) return [];
+  try {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of parsed) {
+      const projectId = String(item?.projectId || '').trim();
+      if (!projectId || seen.has(projectId)) continue;
+      seen.add(projectId);
+      const name = String(item?.name || projectId).trim();
+      out.push({ projectId, name });
+    }
+    out.sort((a, b) => a.projectId.localeCompare(b.projectId));
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Detects expired, revoked, or reauth-required Google Cloud OAuth tokens from gcloud output.
+ * @param {string} stderr
+ * @param {string} [stdout]
+ * @returns {boolean}
+ */
+export function detectGcloudReauthRequired(stderr, stdout = '') {
+  const combined = `${String(stderr || '')}\n${String(stdout || '')}`;
+  return /(?:reauthentication failed|reauth(?:enticate)?|invalid_grant|invalid_rapt|RefreshError|refreshing your current auth tokens|run:\s*\$?\s*gcloud auth login|not logged in|no credentialed accounts|UNAUTHENTICATED)/i.test(
+    combined,
+  );
+}
+
+function runGcloudAsync(args, { extraEnv = {}, timeoutMs = 15000 } = {}) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let finished = false;
+    let timer = null;
+
+    let child;
+    try {
+      child = spawn('gcloud', args, {
+        env: buildChildEnv(extraEnv),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      resolve({ ok: false, exitCode: 1, stdout: '', stderr: err.message, notInstalled: err.code === 'ENOENT' });
+      return;
+    }
+
+    const done = (result) => {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+
+    timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      done({
+        ok: false,
+        exitCode: 124,
+        stdout,
+        stderr: `${stderr}\nTimed out waiting for gcloud command after ${Math.round(timeoutMs / 1000)}s.`.trim(),
+        timedOut: true,
+      });
+    }, timeoutMs);
+
+    child.stdout?.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on('error', (err) => {
+      done({
+        ok: false,
+        exitCode: 1,
+        stdout,
+        stderr: err.message,
+        notInstalled: err.code === 'ENOENT',
+      });
+    });
+    child.on('close', (code) => {
+      done({
+        ok: code === 0,
+        exitCode: code ?? 1,
+        stdout,
+        stderr,
+      });
+    });
+  });
+}
+
+/**
+ * Lists all locally credentialed `gcloud` accounts without mutating global active account.
+ */
+export async function listGcloudAccounts() {
+  const res = await runGcloudAsync(['auth', 'list', '--format=json', '--quiet'], { timeoutMs: 12000 });
+  if (res.notInstalled) {
+    return {
+      ok: false,
+      gcloudInstalled: false,
+      accounts: [],
+      reauthRequired: false,
+      error: 'Google Cloud CLI (gcloud) is not installed on this machine.',
+    };
+  }
+  if (!res.ok) {
+    const reauthRequired = detectGcloudReauthRequired(res.stderr, res.stdout);
+    return {
+      ok: false,
+      gcloudInstalled: true,
+      accounts: [],
+      reauthRequired,
+      error: (res.stderr || 'Failed to list Google Cloud accounts.').trim().slice(0, 400),
+    };
+  }
+  return {
+    ok: true,
+    gcloudInstalled: true,
+    accounts: parseGcloudAuthListJson(res.stdout),
+    reauthRequired: false,
+  };
+}
+
+/**
+ * Lists accessible GCP projects for a specific Google account without mutating global gcloud state.
+ * @param {string} account
+ */
+export async function listGcloudProjects(account) {
+  const cleanAccount = String(account || '').trim();
+  if (!cleanAccount || !VALID_GCP_EMAIL_RE.test(cleanAccount)) {
+    return {
+      ok: false,
+      gcloudInstalled: true,
+      account: cleanAccount,
+      projects: [],
+      reauthRequired: false,
+      error: 'Select a valid Google account email first.',
+    };
+  }
+
+  const res = await runGcloudAsync(
+    [
+      'projects',
+      'list',
+      `--account=${cleanAccount}`,
+      '--limit=100',
+      '--format=json(projectId,name)',
+      '--quiet',
+    ],
+    {
+      extraEnv: { CLOUDSDK_CORE_ACCOUNT: cleanAccount },
+      timeoutMs: 20000,
+    },
+  );
+
+  if (res.notInstalled) {
+    return {
+      ok: false,
+      gcloudInstalled: false,
+      account: cleanAccount,
+      projects: [],
+      reauthRequired: false,
+      error: 'Google Cloud CLI (gcloud) is not installed on this machine.',
+    };
+  }
+
+  if (!res.ok) {
+    const reauthRequired = detectGcloudReauthRequired(res.stderr, res.stdout);
+    return {
+      ok: false,
+      gcloudInstalled: true,
+      account: cleanAccount,
+      projects: [],
+      reauthRequired,
+      error: reauthRequired
+        ? `Session expired for ${cleanAccount}. Click "+ Add / Re-auth Google Account" to sign in again.`
+        : (res.stderr || `Could not list GCP projects for ${cleanAccount}.`).trim().slice(0, 400),
+    };
+  }
+
+  return {
+    ok: true,
+    gcloudInstalled: true,
+    account: cleanAccount,
+    projects: parseGcloudProjectsListJson(res.stdout),
+    reauthRequired: false,
+  };
+}
+
+/**
+ * Launches browser sign-in to add or re-authenticate a Google account side by side
+ * (`--no-activate`) so global `gcloud` active account is never changed.
+ * @param {string} [account]
+ */
+export async function loginGcloudAccount(account = '') {
+  const cleanAccount = String(account || '').trim();
+  if (cleanAccount && !VALID_GCP_EMAIL_RE.test(cleanAccount)) {
+    return {
+      ok: false,
+      gcloudInstalled: true,
+      accounts: [],
+      reauthRequired: false,
+      error: 'Invalid Google account email format.',
+    };
+  }
+
+  const args = ['auth', 'login'];
+  if (cleanAccount) args.push(cleanAccount);
+  args.push('--no-activate', '--update-adc', '--quiet');
+
+  const res = await runGcloudAsync(args, { timeoutMs: 180000 });
+  if (res.notInstalled) {
+    return {
+      ok: false,
+      gcloudInstalled: false,
+      accounts: [],
+      reauthRequired: false,
+      error: 'Google Cloud CLI (gcloud) is not installed on this machine.',
+    };
+  }
+
+  const accountsRes = await listGcloudAccounts();
+  if (!res.ok) {
+    return {
+      ok: false,
+      gcloudInstalled: true,
+      accounts: accountsRes.accounts || [],
+      reauthRequired: detectGcloudReauthRequired(res.stderr, res.stdout),
+      error: (res.stderr || 'Google Cloud sign-in did not complete.').trim().slice(0, 400),
+    };
+  }
+
+  // Extract newly authenticated email from gcloud output if account wasn't pre-specified
+  const loggedInMatch = `${res.stderr}\n${res.stdout}`.match(
+    /logged in as \[([^\]]+@[^\]]+)\]/i,
+  );
+  const signedInAccount = cleanAccount || (loggedInMatch ? loggedInMatch[1].trim() : '');
+
+  return {
+    ok: true,
+    gcloudInstalled: true,
+    signedInAccount,
+    accounts: accountsRes.accounts || [],
+    reauthRequired: false,
+    message: signedInAccount
+      ? `Signed in ${signedInAccount} (without changing global gcloud active account).`
+      : 'Signed in Google account (without changing global gcloud active account).',
+  };
 }
 
 function hasAnyFile(workspaceDir, relCandidates) {
@@ -184,7 +481,7 @@ export function inspectCloudAndQuality(workspaceDir, pkgJson = null) {
   } else if (hasFirebaseHosting) {
     activeProvider = 'firebase-hosting';
     providerLabel = 'Firebase Hosting';
-  } else if (mentionsCloudRun || (cloudRunMarker && gcloud.projectId)) {
+  } else if (mentionsCloudRun || cloudRunMarker) {
     activeProvider = 'google-cloud-run';
     providerLabel = 'Google Cloud Run';
   } else if (hasVercel) {
@@ -237,7 +534,7 @@ export function inspectCloudAndQuality(workspaceDir, pkgJson = null) {
       providerLabel,
       gcloud: {
         installed: gcloud.installed,
-        projectId: gcloud.projectId,
+        projectId: '',
         hasCloudRunConfig: Boolean(cloudRunMarker || mentionsCloudRun),
       },
       firebase: {
