@@ -10,6 +10,7 @@ import {
 } from '../proxy/bridge-proxy.mjs';
 import {
   detectWorkspaceStack,
+  isSameDirectory,
   isValidDirectory,
   loadPersistedState,
   resolveActiveWorkspace,
@@ -42,6 +43,7 @@ import {
   pathToFileUri,
   spawnShellCommand,
   stripAnsi,
+  terminateLocalPortListeners,
   waitForPort,
 } from './platform.mjs';
 import { scanWorkspaceSecrets } from './secret-scanner.mjs';
@@ -100,13 +102,26 @@ function getActiveWorkspace() {
   return ws;
 }
 
+function isExplicitPluginWorkspace(targetPath) {
+  if (!isSameDirectory(targetPath, PLUGIN_ROOT)) return false;
+  if (explicitWorkspace && isSameDirectory(explicitWorkspace, PLUGIN_ROOT)) return true;
+  return mcpRoots.some((r) => isSameDirectory(r, PLUGIN_ROOT));
+}
+
 function recordWorkspaceVisit(ws) {
   if (!ws || !isValidDirectory(ws)) return;
   const resolved = path.resolve(ws);
+  if (isSameDirectory(resolved, PLUGIN_ROOT) && !isExplicitPluginWorkspace(resolved)) {
+    return;
+  }
   persistedState.lastWorkspace = resolved;
   const nextRecent = [
     resolved,
-    ...persistedState.recentWorkspaces.filter((item) => item !== resolved),
+    ...persistedState.recentWorkspaces.filter(
+      (item) =>
+        item !== resolved &&
+        (!isSameDirectory(item, PLUGIN_ROOT) || isExplicitPluginWorkspace(item)),
+    ),
   ].slice(0, 10);
   persistedState.recentWorkspaces = nextRecent;
 }
@@ -362,6 +377,11 @@ const TOOLS = [
           type: 'boolean',
           description: 'Set true to clear local overrides and return to auto-detected defaults.',
         },
+        restartPreview: {
+          type: 'boolean',
+          description:
+            'Set true to restart the active local preview server on devPort with the updated command.',
+        },
       },
       additionalProperties: false,
     },
@@ -589,6 +609,7 @@ const TOOLS = [
         gates: GATES_SCHEMA,
         exportToRepo: { type: 'boolean' },
         resetOverrides: { type: 'boolean' },
+        restartPreview: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -667,7 +688,13 @@ async function buildSnapshot(extra = {}) {
   const envSummary = runEnvDoctor(ws);
 
   const candidateWorkspaces = Array.from(
-    new Set([ws, ...mcpRoots, ...persistedState.recentWorkspaces].filter(isValidDirectory)),
+    new Set(
+      [ws, ...mcpRoots, ...persistedState.recentWorkspaces].filter(
+        (dir) =>
+          isValidDirectory(dir) &&
+          (!isSameDirectory(dir, PLUGIN_ROOT) || isExplicitPluginWorkspace(dir)),
+      ),
+    ),
   );
 
   const managed = Boolean((previewChild || staticPreviewServer) && previewWorkspace === ws);
@@ -718,12 +745,15 @@ async function handleTogglePreview(action) {
 
   if (action === 'stop' || action === 'restart') {
     await stopManagedPreview();
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 250));
+    if (await isPortListening(stack.devPort, 250)) {
+      await terminateLocalPortListeners(stack.devPort);
+    }
     if (action === 'stop') {
       const snap = await buildSnapshot();
       return {
         isError: false,
-        content: [{ type: 'text', text: 'Stopped managed preview server.' }],
+        content: [{ type: 'text', text: 'Stopped preview server.' }],
         structuredContent: snap,
       };
     }
@@ -857,6 +887,10 @@ async function handleSaveOrConfigureSettings(args = {}) {
   }
 
   const prev = getWorkspaceOverrides(ws);
+  const prevStack = detectWorkspaceStack(ws, prev);
+  const wasManagedForWs = Boolean(
+    (previewChild || staticPreviewServer) && previewWorkspace === ws,
+  );
   const nextOverrides = {
     ...prev,
     ...(args.projectName !== undefined ? { projectName: args.projectName } : {}),
@@ -874,10 +908,31 @@ async function handleSaveOrConfigureSettings(args = {}) {
   persistedState.workspaceOverrides[ws] = nextOverrides;
   savePersistedState(persistedState);
 
+  const mergedStack = detectWorkspaceStack(ws, nextOverrides);
   let exportedPath = null;
   if (args.exportToRepo === true) {
-    const mergedStack = detectWorkspaceStack(ws, nextOverrides);
     exportedPath = writeProjectConfigFile(ws, mergedStack);
+  }
+
+  const devServerConfigChanged =
+    prevStack.devCommand !== mergedStack.devCommand ||
+    prevStack.devPort !== mergedStack.devPort;
+  const wasPrevPortListening =
+    devServerConfigChanged && (await isPortListening(prevStack.devPort, 250));
+
+  if (
+    args.restartPreview === true ||
+    (args.restartPreview !== false &&
+      devServerConfigChanged &&
+      (wasManagedForWs || wasPrevPortListening))
+  ) {
+    if (prevStack.devPort !== mergedStack.devPort) {
+      await stopManagedPreview();
+      if (wasPrevPortListening) {
+        await terminateLocalPortListeners(prevStack.devPort);
+      }
+    }
+    await handleTogglePreview('restart');
   }
 
   const snap = await buildSnapshot({ exportedConfigPath: exportedPath });
