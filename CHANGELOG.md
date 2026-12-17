@@ -4,6 +4,14 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-17
+
+### Added
+
+- **1-Click Plugin Error-to-PR Banner & Ready-to-Go Bug PR Prompts (`src/ui/app.ts`, `src/ui/index.html`, `src/ui/styles.css`):**
+  - When PipeGravity itself encounters an unhandled runtime error, surfaces a calm, dismissible bottom banner with a 1-click **`Report Fix as PR`** button (dispatches a ready-to-go, sanitized, project-agnostic Draft PR prompt to Antigravity for `rbaccaro/pipegravity`) plus **`Review in About`**.
+  - Upgraded `Settings → About → Feedback & Pull Requests`: surfaces captured plugin errors with 1-click **`Fix as PR`**, adds primary **`Fix & Open PR`** alongside **`Open Issue`** on the `Bug` tab, and provides **`Copy PR Prompt`** fallback outside chat conversations.
+
 ## [0.3.3] - 2026-12-17
 
 ### Hardened
