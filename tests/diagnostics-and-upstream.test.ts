@@ -105,4 +105,40 @@ describe('Silent Secret-Safe Diagnostic Ring Buffer & Agnostic Upstream Proposal
     expect(preview.body).toContain('Additive & Non-Restrictive');
     expect(preview.body).toContain('Turborepo workspace filter missing dev target');
   });
+
+  it('compares semver accurately and detects available plugin updates via GitHub Releases API', async () => {
+    const { compareSemver, checkForPluginUpdate } = await import('../src/server/updater.mjs');
+    expect(compareSemver('0.3.4', '0.3.3')).toBe(1);
+    expect(compareSemver('v0.3.3', '0.3.3')).toBe(0);
+    expect(compareSemver('0.3.2', '0.3.3')).toBe(-1);
+
+    const mockFetchNew = async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          tag_name: 'v0.4.0',
+          html_url: 'https://github.com/rbaccaro/pipegravity/releases/tag/v0.4.0',
+        }),
+      }) as Response;
+
+    const avail = await checkForPluginUpdate('0.3.3', { force: true, fetchImpl: mockFetchNew });
+    expect(avail.ok).toBe(true);
+    expect(avail.updateAvailable).toBe(true);
+    expect(avail.latestVersion).toBe('0.4.0');
+
+    const mockFetchSame = async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          tag_name: 'v0.3.3',
+          html_url: 'https://github.com/rbaccaro/pipegravity/releases/tag/v0.3.3',
+        }),
+      }) as Response;
+
+    const upToDate = await checkForPluginUpdate('0.3.3', { force: true, fetchImpl: mockFetchSame });
+    expect(upToDate.ok).toBe(true);
+    expect(upToDate.updateAvailable).toBe(false);
+  });
 });

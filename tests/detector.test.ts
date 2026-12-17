@@ -344,4 +344,44 @@ describe('Framework & Stack Auto-Detection (100% Agnostic)', () => {
       fs.realpathSync(parentAppsDir),
     );
   });
+
+  it('allows disabling auto-detected gates with empty string, omits invalid $schema in .pipegravity.json, and adds --non-interactive + build to Firebase Hosting deploy', () => {
+    const ws = makeTempDir('fb-gates');
+    fs.writeFileSync(
+      path.join(ws, 'package.json'),
+      JSON.stringify({
+        name: 'fb-app',
+        scripts: { dev: 'vite', build: 'vite build', lint: 'eslint .', test: 'vitest run' },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(ws, 'firebase.json'),
+      JSON.stringify({ hosting: { public: 'dist' } }),
+    );
+
+    const autoStack = detectWorkspaceStack(ws);
+    expect(autoStack.gates.deployStage).toBe(
+      'npm run build && npx -y firebase-tools hosting:channel:deploy preview --non-interactive',
+    );
+    expect(autoStack.gates.deployProd).toBe(
+      'npm run build && npx -y firebase-tools deploy --only hosting --non-interactive',
+    );
+    expect(autoStack.gates.fastCheck).toBe('npm run lint');
+
+    // Explicitly clearing a gate to "" disables it instead of reverting to auto-detected default
+    const disabledStack = detectWorkspaceStack(ws, {
+      gates: { fastCheck: '', deployStage: '' },
+    });
+    expect(disabledStack.gates.fastCheck).toBe('');
+    expect(disabledStack.gates.deployStage).toBe('');
+    expect(disabledStack.gates.deployProd).toContain('--non-interactive');
+
+    // Exported `.pipegravity.json` must not contain invalid plugin.json `$schema`
+    const cfgPath = writeProjectConfigFile(ws, {
+      projectName: 'fb-app',
+      gates: disabledStack.gates,
+    });
+    const rawCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    expect(rawCfg.$schema).toBeUndefined();
+  });
 });

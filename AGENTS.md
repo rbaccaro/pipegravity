@@ -13,6 +13,10 @@
   - `src/server/env-doctor.mjs` compares variable **names** only between `.env.example` and `.env` / `.env.local` — never read, log, store, or return secret values.
   - `src/server/secret-scanner.mjs` runs automatically before `git add -A` in checkpoints, GitHub publish, GitHub Sync, and Pull Requests, blocking `.env*` (except `.env.example`/`.env.sample`/`.env.template`/`.env.defaults`), `*.pem`/`*.key`/`*.p12`/`*.tok`/`*.tfstate`, `service-account*.json`, and live token prefixes (`sk-ant-`, `sk-proj-`, `sk-live-`, `AIzaSy`, `ghp_`, `github_pat_`, `ya29.`, `PRIVATE KEY`).
   - Step 5 Production actions (`deploy_prod`, `rollback_prod`) always enforce `confirmProd: true` in both UI and MCP server layers.
+- **Preview-First PR Workflow (Mandatory):**
+  - **Never commit, push, or open a GitHub PR before the user previews and explicitly approves the change locally.**
+  - For UI/plugin changes: build & install locally (`bash scripts/install.sh --archive dist/pipegravity.zip`) so the user can inspect it in the Side Pane first.
+  - For copy/docs/config changes: show the exact rendered text/diff in chat and wait for explicit approval before creating a PR or tagging a release.
 - **Verification & Local Plugin Sync:**
   - Run `npm run verify` (`lint`, `typecheck`, `build`, `validate:plugin`, `check:license`, `vitest run`, `package`) before every commit or release.
   - Reinstall locally after UI/server changes via `bash scripts/install.sh --archive dist/pipegravity.zip` (`~/.gemini/config/plugins/pipegravity/`) and refresh the running MCP server (`pipegravity_pipegravity`).

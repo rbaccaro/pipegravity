@@ -15,7 +15,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.2' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.3' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -83,6 +83,7 @@ let remoteUrlDraft = '';
 let confirmDisconnectRemote = false;
 let showPrForm = false;
 let showPublishPrForm = false;
+let prSubmitInFlight = false;
 let prBranchDraft = '';
 let prTitleDraft = '';
 let prDraftMode = true;
@@ -94,6 +95,9 @@ let settingsScope: SettingsScope = 'project';
 let feedbackKindDraft: FeedbackKind = 'feature';
 let evolvePromptDraft = '';
 let proposalPreviewCache: { title: string; body: string } | null = null;
+let updateCheckInFlight = false;
+let pluginUpdateInFlight = false;
+let pluginUpdateInfo: PipeGravitySnapshot['updateInfo'] | null = null;
 let widthTipDismissed = false;
 
 interface SettingsFormDraft {
@@ -494,7 +498,7 @@ async function startOrTogglePreview(explicitAction?: 'start' | 'stop' | 'restart
   const res = await callAppTool('app_toggle_preview', { action });
   if (res.structuredContent) {
     const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot;
-    if (action === 'restart') {
+    if (action === 'restart' || action === 'start') {
       capturedErrors = [];
       renderErrorsUI();
     }
@@ -1034,17 +1038,20 @@ function updatePublishButtonState() {
   const pubLabel = document.getElementById('publish-cta-label');
   const isRunActive = snapshot.currentRun?.status === 'running';
   const hasPreviewErr = capturedErrors.length > 0;
+  const needsPreviewFirst =
+    !snapshot.isPluginRepo && Boolean(snapshot.preview.devCommand) && !snapshot.preview.running;
   const lastRunFailed = snapshot.currentRun?.status === 'failed';
   const dirtyOrUnpushed =
     snapshot.git.isRepo && (snapshot.git.dirtyCount > 0 || snapshot.git.aheadCount > 0);
   const hasProdUrl = Boolean(snapshot.stack.prodUrl);
 
   pubDot.classList.toggle('error', !isRunActive && (hasPreviewErr || lastRunFailed));
-  pubDot.classList.toggle('warn', isRunActive);
+  pubDot.classList.toggle('warn', isRunActive || (!hasPreviewErr && needsPreviewFirst));
   pubDot.classList.toggle(
     'live',
     !isRunActive &&
       !hasPreviewErr &&
+      !needsPreviewFirst &&
       !lastRunFailed &&
       Boolean(snapshot.stack.prodUrl || snapshot.stack.stageUrl || snapshot.git.remoteUrl),
   );
@@ -1215,6 +1222,9 @@ function renderPublishPopover() {
   const isRunning = run?.status === 'running';
   const allowMsg = canSendMessage();
   const hasPreviewErrors = capturedErrors.length > 0;
+  const needsPreviewFirst =
+    !snapshot.isPluginRepo && Boolean(snapshot.preview.devCommand) && !snapshot.preview.running;
+  const releaseBlocked = hasPreviewErrors || needsPreviewFirst;
   const hasChecks = Boolean(gates.fullVerify || gates.fastCheck || gates.e2eTest);
   const primaryCheckStep = gates.fullVerify ? 'full_verify' : gates.fastCheck ? 'fast_check' : '';
   const hasStage = Boolean(gates.deployStage || stageUrl);
@@ -1249,17 +1259,19 @@ function renderPublishPopover() {
 
   const statusLine = hasPreviewErrors
     ? `Fix ${capturedErrors.length} preview error${capturedErrors.length === 1 ? '' : 's'} before releasing`
-    : dirtyOrUnpushed
-      ? `${g.dirtyCount > 0 ? `${g.dirtyCount} edited` : ''}${g.dirtyCount > 0 && g.aheadCount > 0 ? ' · ' : ''}${g.aheadCount > 0 ? `${g.aheadCount} unpushed` : ''} on ${g.branch}`
-      : g.isRepo
-        ? `Ready on branch ${g.branch}`
-        : 'Ready in local workspace';
+    : needsPreviewFirst
+      ? 'Start Live Preview & inspect changes before PR or deploy'
+      : dirtyOrUnpushed
+        ? `${g.dirtyCount > 0 ? `${g.dirtyCount} edited` : ''}${g.dirtyCount > 0 && g.aheadCount > 0 ? ' · ' : ''}${g.aheadCount > 0 ? `${g.aheadCount} unpushed` : ''} on ${g.branch}`
+        : g.isRepo
+          ? `Ready on branch ${g.branch}`
+          : 'Ready in local workspace';
 
   pop.innerHTML = `
     <div style="display:flex;flex-direction:column;gap:3px;">
       <div class="pg-card-head">
         <div style="display:flex;align-items:center;gap:7px;">
-          <span class="pg-dot ${hasPreviewErrors ? 'error' : isRunning ? 'warn' : prodUrl || stageUrl || g.remoteUrl ? 'live' : ''}"></span>
+          <span class="pg-dot ${hasPreviewErrors ? 'error' : isRunning || needsPreviewFirst ? 'warn' : prodUrl || stageUrl || g.remoteUrl ? 'live' : ''}"></span>
           <strong style="font-size:15px;">${isRepublish ? 'Republish' : 'Publish'}</strong>
         </div>
         <button id="pub-open-cloud-settings" class="pg-pub-link-btn" type="button">${ICONS.settings} Manage</button>
@@ -1277,6 +1289,7 @@ function renderPublishPopover() {
         <div class="pg-subtitle">Resolve runtime issues in Live Preview before opening a PR or deploying.</div>
         <div class="pg-actions-row">
           <button id="pub-view-errors" class="pg-btn" type="button">View Issues</button>
+          <button id="pub-clear-recheck" class="pg-btn" type="button">${ICONS.reload} Clear &amp; Recheck</button>
           ${
             allowMsg
               ? `<button id="pub-fix-errors-chat" class="pg-btn primary" type="button">${ICONS.sparkles} Fix in Chat</button>`
@@ -1284,9 +1297,20 @@ function renderPublishPopover() {
           }
         </div>
       </div>`
-        : `
+        : needsPreviewFirst
+          ? `
+      <div class="pg-pub-preview-gate">
+        <div class="pg-pub-stage-head">
+          <span class="pg-pub-stage-title" style="color:var(--pg-warning);">${ICONS.play}<span>Preview your changes first</span></span>
+        </div>
+        <div class="pg-subtitle">Start Live Preview to verify your app has zero runtime errors before opening a PR or publishing.</div>
+        <div class="pg-actions-row">
+          <button id="pub-start-preview" class="pg-btn primary" type="button">${ICONS.play} Start Live Preview</button>
+        </div>
+      </div>`
+          : `
       <div class="pg-pub-health-strip">
-        <span style="display:inline-flex;align-items:center;gap:6px;font-weight:500;">${ICONS.shield}<span>Preview clean · Secret-safe</span></span>
+        <span style="display:inline-flex;align-items:center;gap:6px;font-weight:500;">${ICONS.shield}<span>${snapshot.preview.running ? 'Preview live & clean' : 'Ready'} · Secret-safe</span></span>
         ${ecosystem.cloud.providerLabel && hasAnyCloud ? `<span class="pg-badge success">${escapeHtml(ecosystem.cloud.providerLabel)}</span>` : ''}
       </div>`
     }
@@ -1322,7 +1346,7 @@ function renderPublishPopover() {
     }
 
     ${
-      g.isRepo && !hasPreviewErrors
+      g.isRepo && !releaseBlocked
         ? `
       <div class="pg-pub-stage">
         <div class="pg-pub-stage-head">
@@ -1335,7 +1359,7 @@ function renderPublishPopover() {
           <div class="pg-actions-row">
             <button id="pub-toggle-pr" class="pg-btn ${!hasStage && !hasProd ? 'primary' : ''}" ${isRunning ? 'disabled' : ''} type="button">${ICONS.branch} PR to GitHub</button>
             ${
-              dirtyOrUnpushed && !onDefaultBranch
+              dirtyOrUnpushed
                 ? `<button id="pub-git-sync" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button">Commit &amp; Push</button>`
                 : ''
             }
@@ -1355,6 +1379,11 @@ function renderPublishPopover() {
                     ? `Creates a safe feature branch off <code>${escapeHtml(g.branch)}</code> &amp; opens PR.`
                     : `Opens PR from <code>${escapeHtml(g.branch)}</code> → <code>${escapeHtml(baseBranch || g.defaultBranch)}</code>.`
                 }
+                ${
+                  dirtyOrUnpushed
+                    ? ` (${g.dirtyCount > 0 ? `${g.dirtyCount} edited` : ''}${g.dirtyCount > 0 && g.aheadCount > 0 ? ' · ' : ''}${g.aheadCount > 0 ? `${g.aheadCount} ahead` : ''})`
+                    : ''
+                }
               </div>
               <input id="pub-pr-title" class="pg-input" type="text" placeholder="Pull Request title" value="${escapeHtml(prTitleDraft)}" />
               <div class="pg-actions-row">
@@ -1372,10 +1401,10 @@ function renderPublishPopover() {
                 }
               </div>
               <div class="pg-actions-row">
-                <button id="pub-submit-pr" class="pg-btn primary" ${!g.ghAuthenticated || isRunning ? 'disabled' : ''} type="button">
-                  ${prDraftMode ? 'Open Draft PR' : 'Open Pull Request'}
+                <button id="pub-submit-pr" class="pg-btn primary" ${!g.ghAuthenticated || isRunning || prSubmitInFlight ? 'disabled' : ''} type="button">
+                  ${prSubmitInFlight ? 'Opening PR…' : prDraftMode ? 'Open Draft PR' : 'Open Pull Request'}
                 </button>
-                <button id="pub-cancel-pr" class="pg-btn" type="button">Cancel</button>
+                <button id="pub-cancel-pr" class="pg-btn" ${prSubmitInFlight ? 'disabled' : ''} type="button">Cancel</button>
               </div>
               ${!g.ghAuthenticated ? `<div class="pg-subtitle">Sign in via GitHub CLI (<code>gh auth login</code>) in Settings → GitHub first.</div>` : ''}
             </div>`
@@ -1391,7 +1420,7 @@ function renderPublishPopover() {
     }
 
     ${
-      hasStage && !hasPreviewErrors
+      hasStage && !releaseBlocked
         ? `
       <div class="pg-pub-stage">
         <div class="pg-pub-stage-head">
@@ -1432,7 +1461,7 @@ function renderPublishPopover() {
     }
 
     ${
-      hasProd && !hasPreviewErrors
+      hasProd && !releaseBlocked
         ? `
       <div class="pg-pub-stage">
         <div class="pg-pub-stage-head">
@@ -1460,12 +1489,16 @@ function renderPublishPopover() {
           pendingProdAction
             ? `
           <div class="pg-confirm-box">
-            <span>Confirm <strong>${pendingProdAction === 'deploy_prod' ? 'Promote to Production' : 'Rollback Production'}</strong>?${
-              pendingProdAction === 'deploy_prod' &&
-              ((hasChecks && !checksPassed) || (hasStage && !stagePassed))
-                ? ' (Tip: running Checks / Stage first is recommended.)'
+            <span>Confirm <strong>${pendingProdAction === 'deploy_prod' ? 'Promote to Production' : 'Rollback Production'}</strong>?</span>
+            ${
+              pendingProdAction === 'deploy_prod'
+                ? `<div class="pg-subtitle">
+                     Preview ${snapshot.preview.running ? '✓' : '○'}
+                     ${hasChecks ? ` · Checks ${checksPassed ? '✓' : '○'}` : ''}
+                     ${hasStage ? ` · Stage ${stagePassed ? '✓' : '○'}` : ''}
+                   </div>`
                 : ''
-            }</span>
+            }
             <div class="pg-actions-row">
               <button id="btn-confirm-prod" class="pg-btn danger" type="button">Confirm</button>
               <button id="btn-cancel-prod" class="pg-btn" type="button">Cancel</button>
@@ -1524,10 +1557,20 @@ function renderPublishPopover() {
     bindRunConsoleListeners(pop);
   }
 
+  pop.querySelector('#pub-start-preview')?.addEventListener('click', () => {
+    void startOrTogglePreview('start');
+  });
+
   pop.querySelector('#pub-view-errors')?.addEventListener('click', () => {
     setPublishPopoverOpen(false);
     errorDrawerOpen = true;
     renderErrorsUI();
+  });
+  pop.querySelector('#pub-clear-recheck')?.addEventListener('click', () => {
+    capturedErrors = [];
+    renderErrorsUI();
+    postToPreviewBridge({ cmd: 'navigate', action: 'reload' });
+    showToast('Cleared preview errors & reloaded preview.');
   });
   pop.querySelector('#pub-fix-errors-chat')?.addEventListener('click', () => {
     setPublishPopoverOpen(false);
@@ -1580,23 +1623,32 @@ function renderPublishPopover() {
     prTargetRepoDraft = pubPrTargetSel.value === 'origin' ? 'origin' : 'upstream';
   });
   pop.querySelector('#pub-submit-pr')?.addEventListener('click', async () => {
-    const res = await callAppTool('app_create_pr', {
-      draft: prDraftMode,
-      targetRepo: g.isFork ? prTargetRepoDraft : 'origin',
-      prTitle: (pubPrTitleInp?.value || prTitleDraft || '').trim() || undefined,
-    });
-    const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
-    if (nextSnap) {
-      showPublishPrForm = false;
-      prTitleDraft = '';
-      applySnapshot(nextSnap);
-    }
-    const prRes = nextSnap?.draftPrResult;
-    if (prRes?.ok && prRes.prUrl) {
-      showToast(`PR opened: ${prRes.prUrl}`);
-      void openUrlOrPane(prRes.prUrl);
-    } else {
-      showToast(prRes?.error || 'Could not create Pull Request.');
+    if (prSubmitInFlight) return;
+    prSubmitInFlight = true;
+    const capturedTitle = (pubPrTitleInp?.value || prTitleDraft || '').trim();
+    prTitleDraft = capturedTitle;
+    renderPublishPopover();
+    try {
+      const res = await callAppTool('app_create_pr', {
+        draft: prDraftMode,
+        targetRepo: g.isFork ? prTargetRepoDraft : 'origin',
+        prTitle: capturedTitle || undefined,
+      });
+      const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
+      const prRes = nextSnap?.draftPrResult;
+      if (prRes?.ok && prRes.prUrl) {
+        showPublishPrForm = false;
+        prTitleDraft = '';
+        if (nextSnap) applySnapshot(nextSnap);
+        showToast(prRes.existing ? `Updated existing PR: ${prRes.prUrl}` : `PR opened: ${prRes.prUrl}`);
+        void openUrlOrPane(prRes.prUrl);
+      } else {
+        if (nextSnap) applySnapshot(nextSnap);
+        showToast(prRes?.error || 'Could not create Pull Request.');
+      }
+    } finally {
+      prSubmitInFlight = false;
+      if (publishPopoverOpen) renderPublishPopover();
     }
   });
   pop.querySelector('#pub-git-sync')?.addEventListener('click', () => {
@@ -2509,8 +2561,8 @@ function renderSettingsDrawer() {
                     : ''
                 }
               </div>
-              <button id="btn-create-pr" class="pg-btn primary" ${!g.ghAuthenticated || isRunning ? 'disabled' : ''} type="button">
-                ${prDraftMode ? 'Create Draft PR' : 'Create Pull Request'}
+              <button id="btn-create-pr" class="pg-btn primary" ${!g.ghAuthenticated || isRunning || prSubmitInFlight ? 'disabled' : ''} type="button">
+                ${prSubmitInFlight ? 'Opening PR…' : prDraftMode ? 'Create Draft PR' : 'Create Pull Request'}
               </button>
             </div>`
               : ''
@@ -2670,22 +2722,33 @@ function renderSettingsDrawer() {
       prTargetRepoDraft = prTargetSel.value === 'origin' ? 'origin' : 'upstream';
     });
     document.getElementById('btn-create-pr')?.addEventListener('click', async () => {
-      const res = await callAppTool('app_create_pr', {
-        branchName: prBranchDraft,
-        draft: prDraftMode,
-        targetRepo: g.isFork ? prTargetRepoDraft : 'origin',
-        commitMessage: commitMessageDraft || prTitleDraft,
-        prTitle: prTitleDraft || commitMessageDraft,
-      });
-      if (res.structuredContent) applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
-      const prRes = (res.structuredContent as unknown as PipeGravitySnapshot | undefined)?.draftPrResult;
-      if (prRes?.ok && prRes.prUrl) {
-        showPrForm = false;
-        renderSettingsDrawer();
-        showToast(`Opened PR: ${prRes.prUrl}`);
-        void openUrlOrPane(prRes.prUrl);
-      } else if (prRes?.error) {
-        showToast(prRes.error);
+      if (prSubmitInFlight) return;
+      prSubmitInFlight = true;
+      renderSettingsDrawer();
+      try {
+        const res = await callAppTool('app_create_pr', {
+          branchName: prBranchDraft,
+          draft: prDraftMode,
+          targetRepo: g.isFork ? prTargetRepoDraft : 'origin',
+          commitMessage: commitMessageDraft || prTitleDraft,
+          prTitle: prTitleDraft || commitMessageDraft,
+        });
+        const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
+        const prRes = nextSnap?.draftPrResult;
+        if (prRes?.ok && prRes.prUrl) {
+          showPrForm = false;
+          prTitleDraft = '';
+          prBranchDraft = '';
+          if (nextSnap) applySnapshot(nextSnap);
+          showToast(prRes.existing ? `Updated existing PR: ${prRes.prUrl}` : `Opened PR: ${prRes.prUrl}`);
+          void openUrlOrPane(prRes.prUrl);
+        } else {
+          if (nextSnap) applySnapshot(nextSnap);
+          showToast(prRes?.error || 'Could not create Pull Request.');
+        }
+      } finally {
+        prSubmitInFlight = false;
+        if (activeDrawer === 'settings') renderSettingsDrawer();
       }
     });
 
@@ -2924,15 +2987,35 @@ function renderSettingsDrawer() {
     return;
   }
 
-  /* ---------------- SCOPE 5: ABOUT (Merged About + GitHub Support / Feedback / PRs) ---------------- */
+  /* ---------------- SCOPE 5: ABOUT (Merged About + Updates + GitHub Support / Feedback / PRs) ---------------- */
   const diagCount = snapshot.diagnostics?.totalCount || 0;
+  const upd = pluginUpdateInfo || snapshot.updateInfo || null;
+  if ((!upd || !upd.checked) && !updateCheckInFlight) {
+    updateCheckInFlight = true;
+    void callAppTool('app_check_update', { force: false })
+      .then((res) => {
+        const data = res.structuredContent as { updateInfo?: PipeGravitySnapshot['updateInfo'] } | undefined;
+        if (data?.updateInfo) {
+          pluginUpdateInfo = data.updateInfo;
+          if (snapshot) snapshot.updateInfo = data.updateInfo;
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        updateCheckInFlight = false;
+        if (activeDrawer === 'settings' && settingsScope === 'about') {
+          renderSettingsDrawer();
+        }
+      });
+  }
+  const hasUpdate = Boolean(upd?.updateAvailable);
   body.innerHTML = `
     <div class="pg-subcard">
       <div class="pg-card-head">
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:13px;height:13px;"></span>
           <strong style="font-size:13.5px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.2</span>
+          <span class="pg-badge">v0.3.3</span>
         </div>
         <span class="pg-badge success">AGPL-3.0-only</span>
       </div>
@@ -2951,6 +3034,45 @@ function renderSettingsDrawer() {
         <button class="pg-file-chip" data-ext-url="${escapeHtml(`${repoUrl}/releases`)}" type="button"><span>Releases ↗</span></button>
         <button class="pg-file-chip" data-ext-url="${escapeHtml(`${repoUrl}/blob/main/LICENSE`)}" type="button"><span>LICENSE ↗</span></button>
         <button class="pg-file-chip" data-ext-url="https://github.com/rbaccaro" type="button"><span>@rbaccaro ↗</span></button>
+      </div>
+    </div>
+
+    <div class="pg-subcard">
+      <div class="pg-card-head">
+        <strong style="font-size:12.5px;">Update Plugin</strong>
+        <span class="pg-badge ${hasUpdate ? 'warning' : upd?.checked && upd.ok ? 'success' : ''}">
+          ${
+            updateCheckInFlight
+              ? 'Checking…'
+              : hasUpdate
+                ? `v${escapeHtml(upd?.latestVersion || '')} available`
+                : upd?.checked && upd.ok
+                  ? 'Up to date'
+                  : 'Check GitHub'
+          }
+        </span>
+      </div>
+      <div class="pg-subtitle">
+        ${
+          hasUpdate
+            ? `New SHA-256-verified release <strong>v${escapeHtml(upd?.latestVersion || '')}</strong> is ready. Project settings stay untouched.`
+            : upd?.error
+              ? escapeHtml(upd.error)
+              : 'Checks GitHub Releases (zero telemetry) and verifies SHA-256 before installing.'
+        }
+      </div>
+      <div class="pg-actions-row">
+        <button id="btn-update-plugin" class="pg-btn ${hasUpdate ? 'primary' : ''}" ${!hasUpdate || pluginUpdateInFlight ? 'disabled' : ''} type="button">
+          ${pluginUpdateInFlight ? 'Updating…' : hasUpdate ? `Update to v${escapeHtml(upd?.latestVersion || '')}` : 'Update Plugin'}
+        </button>
+        <button id="btn-check-update" class="pg-btn" ${updateCheckInFlight || pluginUpdateInFlight ? 'disabled' : ''} type="button">
+          ${ICONS.reload} ${updateCheckInFlight ? 'Checking…' : 'Check'}
+        </button>
+        ${
+          hasUpdate && upd?.releaseUrl
+            ? `<button class="pg-file-chip" data-ext-url="${escapeHtml(upd.releaseUrl)}" type="button"><span>Notes ↗</span></button>`
+            : ''
+        }
       </div>
     </div>
 
@@ -3016,6 +3138,57 @@ function renderSettingsDrawer() {
       }
     </div>
   `;
+
+  document.getElementById('btn-check-update')?.addEventListener('click', async () => {
+    if (updateCheckInFlight) return;
+    updateCheckInFlight = true;
+    renderSettingsDrawer();
+    try {
+      const res = await callAppTool('app_check_update', { force: true });
+      const data = res.structuredContent as { updateInfo?: PipeGravitySnapshot['updateInfo'] } | undefined;
+      if (data?.updateInfo) {
+        pluginUpdateInfo = data.updateInfo;
+        if (snapshot) snapshot.updateInfo = data.updateInfo;
+        showToast(
+          data.updateInfo.ok
+            ? data.updateInfo.updateAvailable
+              ? `Update v${data.updateInfo.latestVersion} available!`
+              : `PipeGravity v${data.updateInfo.currentVersion} is up to date.`
+            : data.updateInfo.error || 'Could not check for updates.',
+        );
+      }
+    } finally {
+      updateCheckInFlight = false;
+      if (activeDrawer === 'settings' && settingsScope === 'about') renderSettingsDrawer();
+    }
+  });
+
+  document.getElementById('btn-update-plugin')?.addEventListener('click', async () => {
+    if (pluginUpdateInFlight) return;
+    pluginUpdateInFlight = true;
+    renderSettingsDrawer();
+    try {
+      const res = await callAppTool('app_update_plugin');
+      const data = res.structuredContent as
+        | {
+            updateResult?: { ok: boolean; updated?: boolean; message?: string; error?: string };
+            updateInfo?: PipeGravitySnapshot['updateInfo'];
+          }
+        | undefined;
+      if (data?.updateInfo) {
+        pluginUpdateInfo = data.updateInfo;
+        if (snapshot) snapshot.updateInfo = data.updateInfo;
+      }
+      showToast(
+        data?.updateResult?.ok
+          ? data.updateResult.message || 'Updated PipeGravity!'
+          : data?.updateResult?.error || 'Plugin update failed.',
+      );
+    } finally {
+      pluginUpdateInFlight = false;
+      if (activeDrawer === 'settings' && settingsScope === 'about') renderSettingsDrawer();
+    }
+  });
 
   body.querySelectorAll('[data-ext-url]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -3137,9 +3310,38 @@ function resetPreviewStateForWorkspaceSwitch(nextWs: string) {
   renderErrorsUI();
 }
 
+function hasFocusedFormControl(container: HTMLElement | null): boolean {
+  if (!container) return false;
+  const active = document.activeElement;
+  if (!active || !container.contains(active)) return false;
+  const tag = active.tagName.toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+function captureOpenDetailsSummaries(container: HTMLElement | null): Set<string> {
+  const openSet = new Set<string>();
+  if (!container) return openSet;
+  container.querySelectorAll('details[open] > summary').forEach((s) => {
+    const key = (s.textContent || '').trim();
+    if (key) openSet.add(key);
+  });
+  return openSet;
+}
+
+function restoreOpenDetailsSummaries(container: HTMLElement | null, openSet: Set<string>) {
+  if (!container || openSet.size === 0) return;
+  container.querySelectorAll('details > summary').forEach((s) => {
+    const key = (s.textContent || '').trim();
+    if (key && openSet.has(key)) {
+      const parent = s.parentElement as HTMLDetailsElement | null;
+      if (parent) parent.open = true;
+    }
+  });
+}
+
 function applySnapshot(
   next: PipeGravitySnapshot,
-  opts: { allowWorkspaceSwitch?: boolean } = {},
+  opts: { allowWorkspaceSwitch?: boolean; fromPoll?: boolean } = {},
 ) {
   // Strict per-window isolation: a Side Pane ONLY switches workspaces on explicit local actions
   // (`ontoolresult` for this conversation, `app_set_workspace`, `app_create_project`, or rename healing).
@@ -3199,9 +3401,31 @@ function applySnapshot(
   }
 
   renderTopBarAndPreviewState();
-  if (publishPopoverOpen) renderPublishPopover();
-  if (activeDrawer === 'history') renderHistoryDrawer();
-  if (activeDrawer === 'settings') renderSettingsDrawer();
+  if (publishPopoverOpen) {
+    const popEl = document.getElementById('publish-popover');
+    if (!(opts.fromPoll && hasFocusedFormControl(popEl))) {
+      const openPopDetails = captureOpenDetailsSummaries(popEl);
+      renderPublishPopover();
+      restoreOpenDetailsSummaries(popEl, openPopDetails);
+    }
+  }
+  if (activeDrawer === 'history') {
+    const histEl = document.getElementById('drawer-history');
+    if (!(opts.fromPoll && hasFocusedFormControl(histEl))) {
+      const openHistDetails = captureOpenDetailsSummaries(histEl);
+      renderHistoryDrawer();
+      restoreOpenDetailsSummaries(histEl, openHistDetails);
+    }
+  }
+  if (activeDrawer === 'settings') {
+    const setEl = document.getElementById('drawer-settings');
+    if (!(opts.fromPoll && hasFocusedFormControl(setEl))) {
+      captureCurrentSettingsInputs();
+      const openSetDetails = captureOpenDetailsSummaries(setEl);
+      renderSettingsDrawer();
+      restoreOpenDetailsSummaries(setEl, openSetDetails);
+    }
+  }
 
   if (
     (!wasRunning && next.preview.running) ||
@@ -3236,7 +3460,7 @@ function ensurePollingMode() {
     try {
       const res = await callAppTool('app_get_status', { passive: true });
       if (res.structuredContent) {
-        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot, { fromPoll: true });
       }
     } catch {
       // ignore
@@ -3332,8 +3556,12 @@ function setupDomListeners() {
       void startOrTogglePreview('start');
       return;
     }
-    if (snapshot?.preview.bridgeUrl) {
-      const iframe = $('preview-iframe') as HTMLIFrameElement;
+    capturedErrors = [];
+    renderErrorsUI();
+    const iframe = $('preview-iframe') as HTMLIFrameElement;
+    if (iframe.contentWindow && snapshot?.preview.bridgeUrl && loadedBridgeOrigin === snapshot.preview.bridgeUrl) {
+      postToPreviewBridge({ cmd: 'navigate', action: 'reload' });
+    } else if (snapshot?.preview.bridgeUrl) {
       iframe.src = `${snapshot.preview.bridgeUrl}${currentRoute}`;
     } else {
       postToPreviewBridge({ cmd: 'navigate', action: 'reload' });
@@ -3343,8 +3571,11 @@ function setupDomListeners() {
   $('route-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const raw = (($('route-input') as HTMLInputElement).value || '/').trim();
-    currentRoute = raw.startsWith('/') ? raw : `/${raw}`;
+    const nextRoute = raw.startsWith('/') ? raw : `/${raw}`;
+    currentRoute = nextRoute;
     ($('route-input') as HTMLInputElement).value = currentRoute;
+    capturedErrors = [];
+    renderErrorsUI();
     if (snapshot?.preview.bridgeUrl) {
       const iframe = $('preview-iframe') as HTMLIFrameElement;
       iframe.src = `${snapshot.preview.bridgeUrl}${currentRoute}`;

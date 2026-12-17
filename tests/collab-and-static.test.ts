@@ -5,13 +5,18 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   cloneGitRepository,
+  createPullRequest,
+  executeGitSync,
   initGitRepository,
+  listCheckpoints,
   manageBranch,
   manageGitRemote,
   normalizeBranchName,
   normalizeCloneRepoUrl,
   parseGithubRepoSlug,
   readGitSnapshot,
+  restoreCheckpoint,
+  saveCheckpoint,
 } from '../src/server/git-ops.mjs';
 import { startBuiltinStaticServer } from '../src/server/static-server.mjs';
 import { validatePluginDirectory } from '../scripts/validate-plugin.mjs';
@@ -150,7 +155,7 @@ describe('Beginner Git Collaboration, Static Server & Marketplace Manifest Valid
     expect(normalizeCloneRepoUrl('not a url').ok).toBe(false);
   });
 
-  it('clones a local Git repository into a target parent directory cleanly', () => {
+  it('clones a local Git repository into a target parent directory cleanly', async () => {
     const sourceRepo = makeTempDir('clone-src');
     const destParent = makeTempDir('clone-dest');
     fs.writeFileSync(path.join(sourceRepo, 'index.html'), '<h1>Cloned App</h1>\n');
@@ -162,16 +167,55 @@ describe('Beginner Git Collaboration, Static Server & Marketplace Manifest Valid
     });
     expect(init.ok).toBe(true);
 
-    const cloned = cloneGitRepository(`file://${sourceRepo}`, destParent, 'my-cloned-app');
+    const cloned = await cloneGitRepository(`file://${sourceRepo}`, destParent, 'my-cloned-app');
     expect(cloned.ok).toBe(true);
     expect(cloned.targetDir).toBe(path.join(destParent, 'my-cloned-app'));
     expect(fs.existsSync(path.join(cloned.targetDir, 'index.html'))).toBe(true);
     expect(readGitSnapshot(cloned.targetDir).isRepo).toBe(true);
 
     // Re-running against the existing cloned git directory opens it cleanly instead of failing
-    const reopen = cloneGitRepository(`file://${sourceRepo}`, destParent, 'my-cloned-app');
+    const reopen = await cloneGitRepository(`file://${sourceRepo}`, destParent, 'my-cloned-app');
     expect(reopen.ok).toBe(true);
     expect(reopen.alreadyExisted).toBe(true);
+  });
+
+  it('restores exact snapshot tree (removing files added after target commit), supports async git sync cancellation, and blocks empty PR branches', async () => {
+    const ws = makeTempDir('exact-restore');
+    fs.writeFileSync(path.join(ws, 'a.txt'), 'v1\n');
+    initGitRepository(ws, {
+      userName: 'Restore Tester',
+      userEmail: 'restore@example.com',
+      createGitignore: false,
+      initialBranch: 'main',
+    });
+    const firstHash = listCheckpoints(ws, 5)[0].hash;
+
+    // Commit B adds a new tracked file `b.txt`
+    fs.writeFileSync(path.join(ws, 'b.txt'), 'added-later\n');
+    const cp2 = saveCheckpoint(ws, 'add b.txt');
+    expect(cp2.ok).toBe(true);
+    expect(fs.existsSync(path.join(ws, 'b.txt'))).toBe(true);
+
+    // Restoring Commit A must remove `b.txt` so working tree matches Commit A's exact tree
+    const restored = restoreCheckpoint(ws, firstHash, { mode: 'restore', confirmed: true });
+    expect(restored.ok).toBe(true);
+    expect(fs.existsSync(path.join(ws, 'a.txt'))).toBe(true);
+    expect(fs.existsSync(path.join(ws, 'b.txt'))).toBe(false);
+
+    // Async executeGitSync honors AbortSignal cancellation cleanly
+    const ac = new AbortController();
+    ac.abort();
+    fs.writeFileSync(path.join(ws, 'c.txt'), 'pending\n');
+    const cancelledSync = await executeGitSync(ws, 'wip', () => {}, { signal: ac.signal });
+    expect(cancelledSync.ok).toBe(false);
+    expect(cancelledSync.cancelled).toBe(true);
+
+    // Clean tree on main with remote -> createPullRequest refuses to create/push empty orphan branch
+    fs.unlinkSync(path.join(ws, 'c.txt'));
+    manageGitRemote(ws, { action: 'connect', remoteUrl: 'https://github.com/rbaccaro/pipegravity.git' });
+    const emptyPr = await createPullRequest(ws, { baseBranch: 'main', prTitle: 'Empty PR' });
+    expect(emptyPr.ok).toBe(false);
+    expect(readGitSnapshot(ws).branch).toBe('main');
   });
 
   it('connects, updates, and safely disconnects a Git origin remote without affecting commits', () => {

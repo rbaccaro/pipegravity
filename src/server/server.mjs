@@ -68,6 +68,11 @@ import {
   submitUpstreamProposal,
   UPSTREAM_REPO_URL,
 } from './upstream-contribute.mjs';
+import {
+  checkForPluginUpdate,
+  getCachedUpdateInfo,
+  installLatestPluginUpdate,
+} from './updater.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT =
@@ -76,7 +81,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.2';
+const SERVER_VERSION = '0.3.3';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -144,6 +149,7 @@ function getOrCreateWorkspaceSession(ws) {
       userStoppedPreview: false,
       previewStarting: false,
       activeChild: null,
+      activeAbortController: null,
       currentRun: null,
     };
     workspaceSessions.set(key, session);
@@ -454,18 +460,32 @@ function buildResourceMeta(activeDevPort = 0) {
   };
 }
 
-function extractDeployedUrlFromLog(logText) {
+const CLOUD_HOST_URL_RE =
+  /https:\/\/[A-Za-z0-9._-]+?\.(?:run\.app|web\.app|firebaseapp\.com|hosted\.app|vercel\.app|pages\.dev|netlify\.app|fly\.dev)(?:\/[^\s"')>]*)?/gi;
+
+export function isCloudGeneratedUrl(urlStr) {
+  if (!urlStr) return false;
+  CLOUD_HOST_URL_RE.lastIndex = 0;
+  return CLOUD_HOST_URL_RE.test(String(urlStr).trim());
+}
+
+export function extractDeployedUrlFromLog(logText) {
   const text = String(logText || '');
-  // Match Cloud Run (.run.app), Firebase Hosting (.web.app / .firebaseapp.com), Vercel, Pages, Netlify, Fly, or explicit URL lines
-  const specific = text.match(
-    /https:\/\/[A-Za-z0-9._-]+?\.(?:run\.app|web\.app|firebaseapp\.com|hosted\.app|vercel\.app|pages\.dev|netlify\.app|fly\.dev)(?:\/[^\s"')>]*)?/i,
-  );
-  if (specific) return specific[0];
-  const labeled = text.match(
-    /(?:Service URL|Channel URL|Hosting URL|Preview URL|Production URL|Deployed to)[^\n]*?(https:\/\/[^\s"')>]+)/i,
-  );
-  if (labeled && labeled[1]) return labeled[1];
-  return '';
+  // 1. Prefer explicitly labeled deployment URL lines (last match wins on republish/multi-step logs)
+  const labeledRe =
+    /(?:Service URL|Channel URL|Hosting URL|Preview URL|Production URL|Deployed to)[^\n]*?(https:\/\/[^\s"')>]+)/gi;
+  let lastLabeled = '';
+  for (const m of text.matchAll(labeledRe)) {
+    if (m[1]) lastLabeled = m[1].replace(/[.,;]+$/, '');
+  }
+  if (lastLabeled) return lastLabeled;
+
+  // 2. Otherwise take the LAST matching cloud URL in the log (not the first)
+  let lastCloud = '';
+  for (const m of text.matchAll(CLOUD_HOST_URL_RE)) {
+    if (m[0]) lastCloud = m[0].replace(/[.,;]+$/, '');
+  }
+  return lastCloud;
 }
 
 const STEP_DEFINITIONS = {
@@ -1020,6 +1040,30 @@ const TOOLS = [
     },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'app_check_update',
+    title: 'Check for PipeGravity Plugin Update',
+    description: 'Checks GitHub Releases (privacy-safe, zero telemetry) to see if a newer PipeGravity version is available.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        force: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_update_plugin',
+    title: 'Install Latest PipeGravity Update',
+    description: 'Downloads the latest SHA-256-verified PipeGravity release archive and installs it cleanly into ~/.gemini/config/plugins/pipegravity.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ];
 
 async function buildSnapshot(ws, extra = {}) {
@@ -1193,6 +1237,7 @@ async function buildSnapshot(ws, extra = {}) {
     pluginRoot: PLUGIN_ROOT,
     upstreamContribDir: resolveUpstreamContribDir(PLUGIN_ROOT),
     upstreamRepoUrl: UPSTREAM_REPO_URL,
+    updateInfo: getCachedUpdateInfo(SERVER_VERSION),
     diagnostics: readDiagnostics({ limit: 15 }),
     stack: {
       ...stack,
@@ -1603,14 +1648,36 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
     };
     setWorkspaceStepRecord(ws, def.recordKey, { status: 'running' });
 
-    const syncRes = executeGitSync(ws, commitMessage, (chunk) => {
-      if (session.currentRun && session.currentRun.runId === runId) {
-        session.currentRun.logTail = (session.currentRun.logTail + chunk).slice(-28000);
-      }
-    });
+    const abortController = new AbortController();
+    session.activeAbortController = abortController;
+
+    const syncRes = await executeGitSync(
+      ws,
+      commitMessage,
+      (chunk) => {
+        if (session.currentRun && session.currentRun.runId === runId) {
+          session.currentRun.logTail = (session.currentRun.logTail + chunk).slice(-28000);
+        }
+      },
+      {
+        signal: abortController.signal,
+        onChild: (child) => {
+          session.activeChild = child;
+        },
+      },
+    );
+
+    if (session.activeAbortController === abortController) {
+      session.activeAbortController = null;
+    }
+    session.activeChild = null;
 
     const finishedAt = Date.now();
-    const status = syncRes.ok ? 'passed' : 'failed';
+    const wasCancelled =
+      syncRes.cancelled ||
+      abortController.signal.aborted ||
+      session.currentRun?.status === 'cancelled';
+    const status = wasCancelled ? 'cancelled' : syncRes.ok ? 'passed' : 'failed';
     session.currentRun.status = status;
     session.currentRun.finishedAt = finishedAt;
     session.currentRun.exitCode = syncRes.exitCode;
@@ -1767,18 +1834,25 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
       code ?? signal ?? 0
     } · ${((finishedAt - startedAt) / 1000).toFixed(1)}s]\n`.slice(-28000);
 
-    // Auto-capture deployed Stage / Production URLs strictly into THIS project's isolated state
+    // Auto-capture deployed Stage / Production URLs strictly into THIS project's isolated state.
+    // Updates on republish unless the user explicitly pinned a custom (non-cloud-generated) domain.
     if (nextStatus === 'passed') {
       const detectedUrl = extractDeployedUrlFromLog(session.currentRun.logTail);
       if (detectedUrl) {
         const pState = getProjectState(ws);
         const ov = pState.overrides || {};
-        if ((stepName === 'deploy_stage' || stepName === 'deploy_stage_fast') && !stack.stageUrl) {
-          pState.overrides = { ...ov, stageUrl: detectedUrl };
-          persistProjectState(ws, pState);
-        } else if (stepName === 'deploy_prod' && !stack.prodUrl) {
-          pState.overrides = { ...ov, prodUrl: detectedUrl };
-          persistProjectState(ws, pState);
+        if (stepName === 'deploy_stage' || stepName === 'deploy_stage_fast') {
+          const existingStage = String(ov.stageUrl || stack.stageUrl || '').trim();
+          if (!existingStage || isCloudGeneratedUrl(existingStage)) {
+            pState.overrides = { ...ov, stageUrl: detectedUrl };
+            persistProjectState(ws, pState);
+          }
+        } else if (stepName === 'deploy_prod') {
+          const existingProd = String(ov.prodUrl || stack.prodUrl || '').trim();
+          if (!existingProd || isCloudGeneratedUrl(existingProd)) {
+            pState.overrides = { ...ov, prodUrl: detectedUrl };
+            persistProjectState(ws, pState);
+          }
         }
       }
     } else if (nextStatus === 'failed') {
@@ -1811,10 +1885,20 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
 
 async function handleCancelRun(ws) {
   const session = getOrCreateWorkspaceSession(ws);
-  if (session.activeChild && session.currentRun && session.currentRun.status === 'running') {
+  if (session.currentRun && session.currentRun.status === 'running') {
     session.currentRun.status = 'cancelled';
-    killProcessTree(session.activeChild);
-    session.activeChild = null;
+    if (session.activeAbortController) {
+      try {
+        session.activeAbortController.abort();
+      } catch {
+        // ignore
+      }
+      session.activeAbortController = null;
+    }
+    if (session.activeChild) {
+      killProcessTree(session.activeChild);
+      session.activeChild = null;
+    }
   }
   const snap = await buildSnapshot(ws);
   return {
@@ -2100,7 +2184,7 @@ async function handleToolCall(name, args = {}) {
       fs.mkdirSync(absParent, { recursive: true });
     }
 
-    const cloneRes = cloneGitRepository(repoUrl, absParent, String(args.folderName || ''));
+    const cloneRes = await cloneGitRepository(repoUrl, absParent, String(args.folderName || ''));
     if (!cloneRes.ok || !cloneRes.targetDir) {
       return {
         isError: true,
@@ -2183,7 +2267,7 @@ async function handleToolCall(name, args = {}) {
             remoteUrl: args.remoteUrl,
             remoteName: args.remoteName || 'origin',
           })
-        : githubCollabAction(ws, {
+        : await githubCollabAction(ws, {
             ...args,
             baseBranch: args.baseBranch || stack.baseBranch,
           });
@@ -2203,7 +2287,7 @@ async function handleToolCall(name, args = {}) {
   if (name === 'app_create_pr') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-    const pr = createPullRequest(ws, {
+    const pr = await createPullRequest(ws, {
       ...args,
       baseBranch: args.baseBranch || stack.baseBranch,
     });
@@ -2214,7 +2298,9 @@ async function handleToolCall(name, args = {}) {
         {
           type: 'text',
           text: pr.ok
-            ? `${pr.draft ? 'Draft PR' : 'Pull Request'} created: ${pr.prUrl}`
+            ? pr.existing
+              ? `Updated existing Pull Request: ${pr.prUrl}`
+              : `${pr.draft ? 'Draft PR' : 'Pull Request'} created: ${pr.prUrl}`
             : `Pull Request failed: ${pr.error}`,
         },
       ],
@@ -2224,7 +2310,7 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'app_create_draft_pr') {
     const ws = resolveRequestWorkspace(args);
-    const pr = createBranchAndDraftPr(ws, args);
+    const pr = await createBranchAndDraftPr(ws, args);
     const snap = await buildSnapshot(ws, { draftPrResult: pr });
     return {
       isError: !pr.ok,
@@ -2361,6 +2447,45 @@ async function handleToolCall(name, args = {}) {
     };
   }
 
+  if (name === 'app_check_update') {
+    const updateInfo = await checkForPluginUpdate(SERVER_VERSION, {
+      force: Boolean(args.force),
+    });
+    return {
+      isError: !updateInfo.ok,
+      content: [
+        {
+          type: 'text',
+          text: updateInfo.ok
+            ? updateInfo.updateAvailable
+              ? `Update available: v${updateInfo.latestVersion}`
+              : `Up to date (v${updateInfo.currentVersion}).`
+            : updateInfo.error || 'Could not check for updates.',
+        },
+      ],
+      structuredContent: { updateInfo },
+    };
+  }
+
+  if (name === 'app_update_plugin') {
+    const updateResult = await installLatestPluginUpdate(SERVER_VERSION);
+    return {
+      isError: !updateResult.ok,
+      content: [
+        {
+          type: 'text',
+          text: updateResult.ok
+            ? updateResult.message || 'Updated PipeGravity.'
+            : updateResult.error || 'Plugin update failed.',
+        },
+      ],
+      structuredContent: {
+        updateResult,
+        updateInfo: updateResult.updateInfo,
+      },
+    };
+  }
+
   if (name === 'app_propose_upstream') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
@@ -2429,14 +2554,21 @@ function handleClientResponse(msg) {
     for (const r of msg.result.roots) {
       if (r && typeof r.uri === 'string') {
         const fsPath = fileUriToPath(r.uri);
-        if (fsPath && isValidDirectory(fsPath)) {
-          resolvedRoots.push(path.resolve(fsPath));
+        if (fsPath) {
+          // Keep raw or healed paths so `collectCategorizedRoots()` can self-heal renamed folders!
+          const absPath = path.resolve(fsPath);
+          if (isValidDirectory(absPath)) {
+            resolvedRoots.push(absPath);
+          } else {
+            const healed = healRenamedWorkspacePath(absPath, persistedState);
+            resolvedRoots.push(healed || absPath);
+          }
         }
       }
     }
     if (resolvedRoots.length > 0) {
       mcpRoots = resolvedRoots;
-      if (!envDefaultWorkspace) {
+      if (!envDefaultWorkspace && isValidDirectory(resolvedRoots[0])) {
         recordWorkspaceVisit(resolvedRoots[0]);
         savePersistedState(persistedState);
       }

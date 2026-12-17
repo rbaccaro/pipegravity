@@ -223,4 +223,107 @@ describe('Local HMR Bridge Reverse Proxy', () => {
     const liveStatus = (await liveStatusRes.json()) as { ready: boolean };
     expect(liveStatus.ready).toBe(true);
   });
+
+  it('rewrites Origin/Referer on HTTP & WS upgrades, rewrites 3xx Location headers, and strips strict CSP on HTML responses', async () => {
+    let seenHttpOrigin = '';
+    let seenHttpReferer = '';
+    let seenWsOrigin = '';
+    let targetPort = 0;
+
+    const upstream = http.createServer((req, res) => {
+      if (req.url === '/action') {
+        seenHttpOrigin = String(req.headers.origin || '');
+        seenHttpReferer = String(req.headers.referer || '');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === '/login-redirect') {
+        res.writeHead(302, {
+          location: `http://localhost:${targetPort}/dashboard?welcome=1`,
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-security-policy': "default-src 'self'; script-src 'nonce-abc123'",
+      });
+      res.end('<!doctype html><html><head></head><body><h1>Strict CSP</h1></body></html>');
+    });
+
+    upstream.on('upgrade', (req, socket) => {
+      seenWsOrigin = String(req.headers.origin || '');
+      socket.write(
+        ['HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade', '', ''].join(
+          '\r\n',
+        ),
+      );
+      socket.end();
+    });
+
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', () => resolve()));
+    targetPort = (upstream.address() as net.AddressInfo).port;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          upstream.closeAllConnections?.();
+          upstream.close(() => resolve());
+        }),
+    );
+
+    const proxy = await createBridgeProxy({
+      getTargetPort: () => targetPort,
+      preferredPorts: [0],
+    });
+    cleanups.push(() => proxy.close());
+
+    // 1. HTTP Origin & Referer rewritten from bridgePort -> targetPort
+    const actRes = await fetch(`${proxy.url}/action`, {
+      method: 'POST',
+      headers: {
+        Origin: `http://localhost:${proxy.port}`,
+        Referer: `http://127.0.0.1:${proxy.port}/settings?tab=1`,
+      },
+    });
+    expect(actRes.status).toBe(200);
+    expect(seenHttpOrigin).toBe(`http://localhost:${targetPort}`);
+    expect(seenHttpReferer).toBe(`http://localhost:${targetPort}/settings?tab=1`);
+
+    // 2. 3xx Location rewritten from targetPort -> bridgePort
+    const redirRes = await fetch(`${proxy.url}/login-redirect`, { redirect: 'manual' });
+    expect(redirRes.status).toBe(302);
+    expect(redirRes.headers.get('location')).toBe(
+      `http://localhost:${proxy.port}/dashboard?welcome=1`,
+    );
+
+    // 3. Strict script-src CSP stripped on HTML response so bridge script executes
+    const htmlRes = await fetch(`${proxy.url}/`);
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get('content-security-policy')).toBeNull();
+    expect(await htmlRes.text()).toContain('data-pipegravity-bridge="1"');
+
+    // 4. WebSocket upgrade Origin rewritten from bridgePort -> targetPort
+    await new Promise<void>((resolve, reject) => {
+      const sock = net.connect(proxy.port, '127.0.0.1', () => {
+        sock.write(
+          [
+            'GET /__hmr HTTP/1.1',
+            `Host: localhost:${proxy.port}`,
+            `Origin: http://localhost:${proxy.port}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            '',
+            '',
+          ].join('\r\n'),
+        );
+      });
+      sock.on('data', () => {
+        sock.destroy();
+        resolve();
+      });
+      sock.on('error', reject);
+    });
+    expect(seenWsOrigin).toBe(`http://localhost:${targetPort}`);
+  });
 });

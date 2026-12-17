@@ -44,7 +44,14 @@ PipeGravity (`pipegravity_pipegravity`) embeds a streamlined visual **`Preview`*
 - **Zero-Secret Env Doctor Policy:**
   Env Doctor inspects variable **names** only. Never ask the user to paste secret values into chat; instruct them to populate `.env` / `.env.local` directly on disk.
 
-## 3. Beginner Onboarding, Branches, Forks & Pull Requests
+## 3. Preview-First Release Pipeline (Mandatory)
+
+- **Always Preview Before PR, Stage, or Production:** Never commit, push, open a GitHub PR, deploy to Stage, or promote to Production until:
+  1. **Live Preview** is running with `0` runtime errors (for web apps) and the user has visually inspected and approved the change, OR for docs/copy/config/plugin changes, the exact diff/text or local build has been previewed and explicitly approved by the user.
+  2. Configured **Checks** (`fast_check` / `full_verify` / `e2e_test`) pass.
+  3. **Production** actions (`deploy_prod`, `rollback_prod`) always require explicit 2-step confirmation (`confirmProd: true`).
+
+## 4. Beginner Onboarding, Branches, Forks & Pull Requests
 
 Whenever helping a user install PipeGravity for a team project, initialize Git, sign into GitHub (`gh`), clone/fork an existing repository, manage branches, sync with upstream, or open a Pull Request, read [references/git-collaboration-guide.md](references/git-collaboration-guide.md).
 
