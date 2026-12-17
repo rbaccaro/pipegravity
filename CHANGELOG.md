@@ -4,6 +4,14 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-16
+
+### Added & Fixed
+
+- **Strict Multi-Project & Multi-Window Isolation (`src/server/server.mjs`, `src/proxy/bridge-proxy.mjs`, `src/ui/app.ts`):** Replaced singleton proxy/preview/step server state with an isolated per-workspace session map (`workspaceSessions` keyed by canonical `realpath`), expanded loopback HMR bridge candidate ports (`45678..45689`), and pinned each Side Pane window in memory (`pinnedWorkspace`) so multiple open Antigravity windows never interfere with each other.
+- **Zero-Confusion Branch-Only Project Popover (`src/ui/app.ts`):** Removed cross-project folder/path switching from the top-left `project · branch` menu so each window strictly manages only its own project and Git branches.
+- **1-Click `.env` Template Initialization (`src/server/env-doctor.mjs`, `src/ui/`):** Added `Create .env from .env.example` (`0600` file mode, zero secret reads) and `Open .env ↗` in `Settings → Env`, plus plain-English guidance when `.env` is optional for local/staging previews.
+
 ## [0.2.1] - 2026-12-16
 
 ### Added & Fixed
