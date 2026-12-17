@@ -196,6 +196,150 @@ export async function waitForPort(port, timeoutMs = 8000) {
   return isPortListening(port, 300);
 }
 
+function listListeningPidsForPort(port) {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) return [];
+  const env = buildChildEnv();
+  const pids = new Set();
+
+  if (IS_WINDOWS) {
+    try {
+      const ps = spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess`,
+        ],
+        { env, encoding: 'utf8', windowsHide: true, timeout: 4000 },
+      );
+      for (const tok of String(ps.stdout || '').split(/\s+/)) {
+        const pid = Number.parseInt(tok, 10);
+        if (Number.isInteger(pid) && pid > 4 && pid !== process.pid) pids.add(pid);
+      }
+    } catch {
+      // fall through
+    }
+    if (pids.size === 0) {
+      try {
+        const ns = spawnSync('netstat', ['-ano', '-p', 'tcp'], {
+          env,
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 4000,
+        });
+        for (const line of String(ns.stdout || '').split(/\r?\n/)) {
+          if (!/LISTENING/i.test(line)) continue;
+          const parts = line.trim().split(/\s+/);
+          const localAddr = parts[1] || '';
+          const pid = Number.parseInt(parts[parts.length - 1] || '', 10);
+          if (
+            localAddr.endsWith(`:${port}`) &&
+            Number.isInteger(pid) &&
+            pid > 4 &&
+            pid !== process.pid
+          ) {
+            pids.add(pid);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return Array.from(pids);
+  }
+
+  try {
+    const out = spawnSync('lsof', ['-nP', `-tiTCP:${port}`, '-sTCP:LISTEN'], {
+      env,
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    for (const tok of String(out.stdout || '').split(/\s+/)) {
+      const pid = Number.parseInt(tok, 10);
+      if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) pids.add(pid);
+    }
+  } catch {
+    // fallback below
+  }
+
+  if (pids.size === 0) {
+    try {
+      const fuser = spawnSync('fuser', [`${port}/tcp`], {
+        env,
+        encoding: 'utf8',
+        timeout: 3000,
+      });
+      const combined = `${fuser.stdout || ''} ${fuser.stderr || ''}`;
+      for (const tok of combined.split(/\s+/)) {
+        const pid = Number.parseInt(tok, 10);
+        if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) pids.add(pid);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return Array.from(pids);
+}
+
+/**
+ * Safely terminates local unprivileged processes listening on `port` (`>= 1024`)
+ * when the user explicitly stops or restarts the preview server.
+ */
+export async function terminateLocalPortListeners(port, timeoutMs = 2000) {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) return false;
+  const pids = listListeningPidsForPort(port);
+  if (pids.length === 0) {
+    return !(await isPortListening(port, 200));
+  }
+
+  if (IS_WINDOWS) {
+    for (const pid of pids) {
+      try {
+        spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+          stdio: 'ignore',
+          windowsHide: true,
+          timeout: 4000,
+        });
+      } catch {
+        // ignore
+      }
+    }
+  } else {
+    for (const pid of pids) {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const gracefulDeadline = Date.now() + Math.min(1200, timeoutMs);
+  while (Date.now() < gracefulDeadline) {
+    if (!(await isPortListening(port, 150))) return true;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+
+  if (!IS_WINDOWS) {
+    for (const pid of listListeningPidsForPort(port)) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    const hardDeadline = Date.now() + 700;
+    while (Date.now() < hardDeadline) {
+      if (!(await isPortListening(port, 150))) return true;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+
+  return !(await isPortListening(port, 200));
+}
+
 /**
  * Finds an available loopback port from a preferred candidate list, falling back to an OS port.
  */

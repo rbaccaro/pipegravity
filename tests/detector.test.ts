@@ -203,5 +203,27 @@ describe('Framework & Stack Auto-Detection (100% Agnostic)', () => {
       mcpRoots: [],
     });
     expect(resolved).toBe(path.resolve(ws));
+
+    // Global pluginRoot must never poison or override the user's real workspace on cold boot
+    const globalPluginDir = makeTempDir('global-plugin');
+    const userAppDir = makeTempDir('user-app');
+    expect(
+      resolveActiveWorkspace({
+        pluginRoot: globalPluginDir,
+        persistedState: {
+          lastWorkspace: globalPluginDir,
+          recentWorkspaces: [globalPluginDir, userAppDir],
+        },
+        cwd: globalPluginDir,
+      }),
+    ).toBe(path.resolve(userAppDir));
+
+    // Contributors explicitly opening pluginRoot via explicitWorkspace or mcpRoots still resolve cleanly
+    expect(
+      resolveActiveWorkspace({
+        explicitWorkspace: globalPluginDir,
+        pluginRoot: globalPluginDir,
+      }),
+    ).toBe(path.resolve(globalPluginDir));
   });
 });

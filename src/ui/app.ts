@@ -394,16 +394,35 @@ function renderStepPill(label: string, rec?: StepRecord): string {
 
 async function startOrTogglePreview(explicitAction?: 'start' | 'stop' | 'restart') {
   if (!snapshot) return;
-  const action =
-    explicitAction ||
-    (snapshot.preview.running && snapshot.preview.managedByPlugin ? 'stop' : 'start');
-  $('btn-toggle-server').textContent = action === 'start' ? 'Starting…' : 'Stopping…';
-  const res = await app.callServerTool({
-    name: 'app_toggle_preview',
-    arguments: { action },
-  });
-  if (res.structuredContent) {
-    applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+  const action = explicitAction || (snapshot.preview.running ? 'stop' : 'start');
+  const srvBtn = $('btn-toggle-server');
+  const restartBtn = $('btn-restart-server') as HTMLButtonElement;
+  if (action === 'restart') {
+    restartBtn.disabled = true;
+    srvBtn.textContent = 'Restarting…';
+  } else {
+    srvBtn.textContent = action === 'start' ? 'Starting…' : 'Stopping…';
+  }
+  try {
+    const res = await app.callServerTool({
+      name: 'app_toggle_preview',
+      arguments: { action },
+    });
+    if (res.structuredContent) {
+      const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot;
+      if (action === 'restart') {
+        capturedErrors = [];
+        renderErrorsUI();
+      }
+      applySnapshot(nextSnap);
+      if (action === 'restart' && nextSnap.preview.running && nextSnap.preview.bridgeUrl) {
+        const iframe = $('preview-iframe') as HTMLIFrameElement;
+        iframe.src = `${nextSnap.preview.bridgeUrl}${currentRoute}`;
+        showToast('Restarted preview server.');
+      }
+    }
+  } finally {
+    restartBtn.disabled = false;
   }
 }
 
@@ -457,14 +476,19 @@ function renderTopBarAndPreviewState() {
   $('preview-live-dot').classList.toggle('live', snapshot.preview.running);
 
   const srvBtn = $('btn-toggle-server');
+  const restartBtn = $('btn-restart-server');
   if (snapshot.preview.running) {
     srvBtn.textContent = snapshot.preview.managedByPlugin ? '● Live' : '● External';
+    srvBtn.title = 'Click to stop preview server';
     srvBtn.classList.remove('primary');
     srvBtn.classList.add('live-state');
+    restartBtn.style.display = 'inline-flex';
   } else {
     srvBtn.innerHTML = `${ICONS.play} <span>Start</span>`;
+    srvBtn.title = 'Start preview server';
     srvBtn.classList.add('primary');
     srvBtn.classList.remove('live-state');
+    restartBtn.style.display = 'none';
   }
 
   const iframe = $('preview-iframe') as HTMLIFrameElement;
@@ -2349,6 +2373,7 @@ function mountStaticIcons() {
   $('btn-open-history').innerHTML = ICONS.history;
   $('settings-icon-slot').innerHTML = ICONS.settings;
   $('btn-nav-reload').innerHTML = ICONS.reload;
+  $('icon-restart-slot').innerHTML = ICONS.reload;
 
   document.querySelector('[data-device="desktop"]')!.innerHTML = ICONS.desktop;
   document.querySelector('[data-device="tablet"]')!.innerHTML = ICONS.tablet;
@@ -2434,6 +2459,7 @@ function setupDomListeners() {
 
   // Preview Subbar Controls
   $('btn-toggle-server').addEventListener('click', () => void startOrTogglePreview());
+  $('btn-restart-server').addEventListener('click', () => void startOrTogglePreview('restart'));
 
   $('btn-nav-reload').addEventListener('click', () => {
     if (snapshot?.preview.bridgeUrl) {

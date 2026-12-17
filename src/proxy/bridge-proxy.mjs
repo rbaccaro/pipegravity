@@ -273,7 +273,11 @@ export function buildBridgeClientScript() {
       var method = (init && init.method) || 'GET';
       var reqUrl = typeof input === 'string' ? input : (input && input.url) || '';
       return origFetch.apply(this, arguments).then(function (res) {
-        if (res && res.status >= 500) {
+        if (
+          res &&
+          res.status >= 500 &&
+          (!res.headers || res.headers.get('x-pipegravity-standby') !== '1')
+        ) {
           reportError(
             'http-5xx',
             'HTTP ' + res.status + ' ' + (res.statusText || '') + ' on ' + method + ' ' + reqUrl,
@@ -506,6 +510,83 @@ function sanitizeUpstreamHeaders(rawHeaders) {
   return cleaned;
 }
 
+const NON_DOCUMENT_EXT_RE =
+  /\.(?:[cm]?[jt]sx?|json|css|map|wasm|svg|png|jpe?g|gif|webp|avif|ico|mp4|webm|m4a|mp3|wav|ogg|woff2?|ttf|otf|eot|pdf|xml|txt)(?:$|\?)/i;
+
+/**
+ * Determines whether an incoming proxy request is a top-level or iframe HTML navigation
+ * (eligible for the friendly Standby HTML screen) versus an ES module, HMR asset, media,
+ * or API subresource request (which must receive a clean 503 status when upstream is down
+ * rather than HTML that breaks browser module loaders).
+ */
+export function isDocumentNavigationRequest(req) {
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') return false;
+
+  const rawUrl = String(req.url || '/');
+  const pathname = rawUrl.split('?')[0] || '/';
+  if (
+    pathname === '/api' ||
+    pathname.startsWith('/api/') ||
+    pathname.startsWith('/@vite/') ||
+    pathname.startsWith('/@fs/') ||
+    pathname.startsWith('/@id/') ||
+    pathname.startsWith('/__vite') ||
+    pathname.startsWith('/_next/') ||
+    NON_DOCUMENT_EXT_RE.test(pathname)
+  ) {
+    return false;
+  }
+
+  const secDest = String(req.headers?.['sec-fetch-dest'] || '').toLowerCase();
+  if (secDest) {
+    return secDest === 'document' || secDest === 'iframe';
+  }
+
+  const accept = String(req.headers?.accept || '').toLowerCase();
+  if (accept.includes('text/html') || accept.includes('application/xhtml+xml')) {
+    return true;
+  }
+  if (!accept || accept === '*/*') {
+    return true;
+  }
+  return false;
+}
+
+function writeOfflineResponse(req, res, targetPort, context = {}, statusOnDocError = 200) {
+  if (isDocumentNavigationRequest(req)) {
+    const body = Buffer.from(buildStandbyHtml(targetPort, context), 'utf8');
+    if (!res.headersSent) {
+      res.writeHead(statusOnDocError, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': String(body.length),
+        'cache-control': 'no-store',
+        'x-pipegravity-standby': '1',
+      });
+    }
+    res.end(body);
+    return;
+  }
+
+  const payload = Buffer.from(
+    JSON.stringify({
+      error: 'Preview server is not running yet',
+      targetPort: Number(targetPort) || 0,
+    }),
+    'utf8',
+  );
+  if (!res.headersSent) {
+    res.writeHead(503, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': String(payload.length),
+      'cache-control': 'no-store',
+      'retry-after': '1',
+      'x-pipegravity-standby': '1',
+    });
+  }
+  res.end(payload);
+}
+
 /**
  * Starts the local PipeGravity reverse proxy (`127.0.0.1:<bridgePort>` -> `127.0.0.1`/`::1`:`<targetPort>`)
  * with HTML bridge injection and full raw TCP WebSocket upgrade passthrough for Vite/Next/Astro HMR.
@@ -529,13 +610,7 @@ export async function createBridgeProxy({
 
     if (!upstreamHost) {
       const ctx = getProjectContext?.() || {};
-      const body = Buffer.from(buildStandbyHtml(targetPort, ctx), 'utf8');
-      res.writeHead(200, {
-        'content-type': 'text/html; charset=utf-8',
-        'content-length': String(body.length),
-        'cache-control': 'no-store',
-      });
-      res.end(body);
+      writeOfflineResponse(req, res, targetPort, ctx, 200);
       return;
     }
 
@@ -583,14 +658,7 @@ export async function createBridgeProxy({
 
     upstreamReq.on('error', () => {
       const ctx = getProjectContext?.() || {};
-      const body = Buffer.from(buildStandbyHtml(targetPort, ctx), 'utf8');
-      if (!res.headersSent) {
-        res.writeHead(502, {
-          'content-type': 'text/html; charset=utf-8',
-          'content-length': String(body.length),
-        });
-      }
-      res.end(body);
+      writeOfflineResponse(req, res, targetPort, ctx, 502);
     });
 
     req.pipe(upstreamReq);

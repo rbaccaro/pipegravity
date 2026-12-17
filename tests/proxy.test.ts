@@ -132,4 +132,48 @@ describe('Local HMR Bridge Reverse Proxy', () => {
     expect(html).toContain('50%+');
     expect(html).toContain('window.__pipegravity_bridge__');
   });
+
+  it('serves Standby HTML only on document navigations and returns 503 JSON for HMR modules and /api/* when upstream is offline', async () => {
+    // Pick an guaranteed-unused port by binding and immediately closing an ephemeral socket
+    const closedPort = await new Promise<number>((resolve) => {
+      const s = net.createServer();
+      s.listen(0, '127.0.0.1', () => {
+        const p = (s.address() as net.AddressInfo).port;
+        s.close(() => resolve(p));
+      });
+    });
+
+    const proxy = await createBridgeProxy({
+      getTargetPort: () => closedPort,
+      getProjectContext: () => ({ projectName: 'offline-demo', framework: 'vite' }),
+      preferredPorts: [0],
+    });
+    cleanups.push(() => proxy.close());
+
+    // 1. Top-level / iframe document navigation -> 200 text/html Standby screen
+    const docRes = await fetch(`${proxy.url}/`, {
+      headers: { Accept: 'text/html,application/xhtml+xml' },
+    });
+    expect(docRes.status).toBe(200);
+    expect(docRes.headers.get('content-type')).toContain('text/html');
+    expect(docRes.headers.get('x-pipegravity-standby')).toBe('1');
+    expect(await docRes.text()).toContain('offline-demo is ready to preview');
+
+    // 2. Vite HMR ES module dynamic import -> 503 JSON (never HTML that breaks module MIME check!)
+    const modRes = await fetch(`${proxy.url}/src/components/HeroVideo.tsx?t=1700000000`, {
+      headers: { 'Sec-Fetch-Dest': 'script', Accept: '*/*' },
+    });
+    expect(modRes.status).toBe(503);
+    expect(modRes.headers.get('content-type')).toContain('application/json');
+    expect(modRes.headers.get('x-pipegravity-standby')).toBe('1');
+
+    // 3. API request while preview server is stopped -> 503 JSON with standby header
+    const apiRes = await fetch(`${proxy.url}/api/data/items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    expect(apiRes.status).toBe(503);
+    expect(apiRes.headers.get('x-pipegravity-standby')).toBe('1');
+  });
 });

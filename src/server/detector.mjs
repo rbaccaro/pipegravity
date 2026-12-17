@@ -107,14 +107,25 @@ export function isValidDirectory(dirPath) {
   }
 }
 
+export function isSameDirectory(dirA, dirB) {
+  if (!dirA || !dirB || typeof dirA !== 'string' || typeof dirB !== 'string') return false;
+  try {
+    return fs.realpathSync(path.resolve(dirA)) === fs.realpathSync(path.resolve(dirB));
+  } catch {
+    return path.resolve(dirA) === path.resolve(dirB);
+  }
+}
+
 /**
  * Resolves the active workspace directory dynamically with zero hardcoded paths.
+ * Never falls back to `pluginRoot` (PipeGravity's own installed plugin folder) unless
+ * explicitly requested via `explicitWorkspace` or IDE `mcpRoots`.
  *
  * @param {{
  *   explicitWorkspace?: string | null,
  *   mcpRoots?: string[],
  *   pluginRoot?: string | null,
- *   persistedState?: { lastWorkspace?: string | null } | null,
+ *   persistedState?: { lastWorkspace?: string | null, recentWorkspaces?: string[] } | null,
  *   cwd?: string
  * }} [options]
  */
@@ -138,11 +149,23 @@ export function resolveActiveWorkspace({
   const ancestor = detectAncestorWorkspace(pluginRoot);
   if (ancestor) return ancestor;
 
-  if (persistedState?.lastWorkspace && isValidDirectory(persistedState.lastWorkspace)) {
+  if (
+    persistedState?.lastWorkspace &&
+    isValidDirectory(persistedState.lastWorkspace) &&
+    !isSameDirectory(persistedState.lastWorkspace, pluginRoot)
+  ) {
     return path.resolve(persistedState.lastWorkspace);
   }
 
-  if (cwd && isValidDirectory(cwd)) {
+  if (Array.isArray(persistedState?.recentWorkspaces)) {
+    for (const candidate of persistedState.recentWorkspaces) {
+      if (isValidDirectory(candidate) && !isSameDirectory(candidate, pluginRoot)) {
+        return path.resolve(candidate);
+      }
+    }
+  }
+
+  if (cwd && isValidDirectory(cwd) && !isSameDirectory(cwd, pluginRoot)) {
     return path.resolve(cwd);
   }
 

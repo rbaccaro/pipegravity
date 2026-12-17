@@ -361,4 +361,114 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(gitSnap.git.hasGitIdentity).toBe(true);
     expect(gitSnap.git.branch).toBe('main');
   });
+
+  it('reclaims an external local dev port on restart and never persists PLUGIN_ROOT as lastWorkspace', async () => {
+    const appWs = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-reclaim-ws-'));
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-reclaim-state-'));
+    tempDirs.push(appWs, stateDir);
+
+    // Spawn an external background HTTP server on a random loopback port ("v1-external")
+    const externalProc = spawn(
+      process.execPath,
+      [
+        '-e',
+        `const http = require('node:http');
+         const srv = http.createServer((_req, res) => { res.writeHead(200, {'content-type':'text/html'}); res.end('<h1>v1-external</h1>'); });
+         srv.listen(0, '127.0.0.1', () => { console.log('PORT=' + srv.address().port); });`,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+
+    const testPort = await new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('External server timeout')), 4000);
+      externalProc.stdout.on('data', (chunk) => {
+        const m = String(chunk).match(/PORT=(\d+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(Number(m[1]));
+        }
+      });
+    });
+
+    try {
+      fs.writeFileSync(
+        path.join(appWs, 'package.json'),
+        JSON.stringify({
+          name: 'reclaim-app',
+          scripts: {
+            dev: `node -e "require('node:http').createServer((_q,r)=>{r.writeHead(200,{'content-type':'text/html'});r.end('<h1>v2-restarted</h1>');}).listen(${testPort},'127.0.0.1')"`,
+          },
+        }),
+      );
+
+      const client = new StdioMcpClient({ PLUGIN_DATA: stateDir });
+      clients.push(client);
+
+      await client.request('initialize', {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'antigravity-reclaim-test', version: '1.0.0' },
+      });
+
+      // Cold resources/read before workspace selection must NOT persist REPO_ROOT (PLUGIN_ROOT) into state
+      await client.request('resources/read', { uri: 'ui://pipegravity/app.html' });
+      const stateFile = path.join(stateDir, 'pipegravity-state.json');
+      if (fs.existsSync(stateFile)) {
+        const rawState = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+        expect(rawState.lastWorkspace).not.toBe(REPO_ROOT);
+      }
+
+      await client.request('tools/call', {
+        name: 'configure_pipegravity',
+        arguments: {
+          workspacePath: appWs,
+          devPort: testPort,
+          devCommand: 'npm run dev',
+          restartPreview: false,
+        },
+      });
+
+      // Verify initial external server is detected (`running: true`, `managedByPlugin: false`)
+      const beforeResp = await client.request('tools/call', {
+        name: 'app_get_status',
+        arguments: {},
+      });
+      const beforeSnap = (beforeResp.result as {
+        structuredContent: {
+          preview: { running: boolean; managedByPlugin: boolean; bridgeUrl: string };
+        };
+      }).structuredContent;
+      expect(beforeSnap.preview.running).toBe(true);
+      expect(beforeSnap.preview.managedByPlugin).toBe(false);
+      expect(await (await fetch(beforeSnap.preview.bridgeUrl)).text()).toContain('v1-external');
+
+      // Explicit restart reclaims `testPort` from external process and launches `v2-restarted`
+      const restartResp = await client.request('tools/call', {
+        name: 'app_toggle_preview',
+        arguments: { action: 'restart' },
+      });
+      const restartSnap = (restartResp.result as {
+        isError: boolean;
+        structuredContent: {
+          preview: { running: boolean; managedByPlugin: boolean; bridgeUrl: string };
+        };
+      }).structuredContent;
+      expect((restartResp.result as { isError: boolean }).isError).toBe(false);
+      expect(restartSnap.preview.running).toBe(true);
+      expect(restartSnap.preview.managedByPlugin).toBe(true);
+      expect(await (await fetch(restartSnap.preview.bridgeUrl)).text()).toContain('v2-restarted');
+
+      // Stop cleans up managed server
+      await client.request('tools/call', {
+        name: 'app_toggle_preview',
+        arguments: { action: 'stop' },
+      });
+    } finally {
+      try {
+        externalProc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  });
 });
