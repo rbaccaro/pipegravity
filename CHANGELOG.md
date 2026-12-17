@@ -4,6 +4,15 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-17
+
+### Fixed
+
+- **Antigravity Marketplace Strict-Mode README Images (`README.md`, `scripts/build.mjs`, `scripts/validate-plugin.mjs`):**
+  - Replaced external `img.shields.io` badge URLs in `README.md` (blocked by Antigravity Marketplace strict mode) with a clean inline Markdown metadata bar.
+  - Bundled `docs/images/` into `dist/pipegravity/` during `npm run build` so relative README screenshots exist in packaged zip installs.
+  - Added strict validation in `scripts/validate-plugin.mjs` rejecting external `http(s)://` image URLs in `README.md` and verifying all relative image paths exist inside the plugin bundle.
+
 ## [0.3.5] - 2026-12-17
 
 ### Fixed & Tested

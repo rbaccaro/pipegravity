@@ -91,6 +91,10 @@ async function build() {
   }
   copyDirRecursive(path.join(ROOT, 'assets'), path.join(DIST_PLUGIN, 'assets'));
   copyDirRecursive(path.join(ROOT, 'skills'), path.join(DIST_PLUGIN, 'skills'));
+  const docsImagesDir = path.join(ROOT, 'docs', 'images');
+  if (fs.existsSync(docsImagesDir)) {
+    copyDirRecursive(docsImagesDir, path.join(DIST_PLUGIN, 'docs', 'images'));
+  }
 
   console.log(
     `[PipeGravity] Built ui/app.html + dist/pipegravity/ (ui/app.html: ${(htmlBytes / 1024).toFixed(1)} KiB)`,
