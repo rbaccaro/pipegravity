@@ -12,7 +12,7 @@ description: >-
 
 # PipeGravity Workflow & Ecosystem Guide
 
-PipeGravity (`pipegravity_pipegravity`) embeds a streamlined 2-mode (`Preview | Ship`) visual iteration and release workspace inside Antigravity's Side Pane (`aux_pane`) and Left Sidebar (`global`), with slide-over **History (`↺`)** and **Settings (`⚙`)** drawers.
+PipeGravity (`pipegravity_pipegravity`) embeds a streamlined visual **`Preview`** and **`Publish`** workspace inside Antigravity's Side Pane (`aux_pane`) and Left Sidebar (`global`), with **`History (↺)`** and **`Settings (⚙)`** grouped right next to **`Preview`**.
 
 ## 1. Opening & Configuring PipeGravity via Chat
 
@@ -23,7 +23,7 @@ PipeGravity (`pipegravity_pipegravity`) embeds a streamlined 2-mode (`Preview | 
      "initialTab": "preview"
    }
    ```
-   Supported `initialTab` values: `"preview"`, `"ship"`, `"history"`, `"settings"`, `"support"`, or `"about"`.
+   Supported `initialTab` values: `"preview"`, `"publish"`, `"history"`, `"settings"`, `"support"`, or `"about"`.
    - **Friendly Side-by-Side Onboarding Tip:** When opening PipeGravity for a non-technical user or a brand-new project, encourage them to drag the Side Pane divider to **50%+ width** (or click **Maximize `⤢`** on the Side Pane header to use full-screen preview with the floating chat bar).
 2. **Chat-Driven Configuration (`configure_pipegravity`) + Manual Editability:**
    - Call `configure_pipegravity` whenever the user asks in chat to change preview commands/ports, default base branches, Lint/Playwright/Deploy commands (`gates.fastCheck`, `gates.fullVerify`, `gates.e2eTest`, `gates.deployStage`, `gates.stageE2e`, `gates.deployProd`, `gates.rollbackProd`), or Stage/Prod URLs—or to export `.pipegravity.json`.

@@ -394,9 +394,9 @@ const TOOLS = [
         },
         initialTab: {
           type: 'string',
-          enum: ['preview', 'ship', 'history', 'settings', 'support', 'about', 'pipeline', 'tools'],
+          enum: ['preview', 'publish', 'ship', 'history', 'settings', 'support', 'about', 'pipeline', 'tools'],
           description:
-            'Optional initial view to open ("preview", "ship", "history", "settings", "support", or "about").',
+            'Optional initial view to open ("preview", "publish", "history", "settings", "support", or "about").',
         },
       },
       additionalProperties: false,

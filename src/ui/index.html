@@ -20,24 +20,21 @@
           </button>
         </div>
 
-        <nav class="pg-mode-switch" role="tablist" aria-label="View mode">
-          <button id="tab-btn-preview" class="pg-mode-btn active" role="tab" aria-selected="true" data-mode="preview" type="button">
+        <nav class="pg-preview-cluster" aria-label="Preview, History &amp; Settings">
+          <button id="tab-btn-preview" class="pg-preview-tab active" aria-pressed="true" type="button" title="Live Preview">
             <span id="preview-live-dot" class="pg-dot"></span>
             Preview
           </button>
-          <button id="tab-btn-ship" class="pg-mode-btn" role="tab" aria-selected="false" data-mode="ship" type="button">
-            Ship
-            <span id="ship-run-dot" class="pg-dot warn" style="display:none"></span>
-          </button>
-        </nav>
-
-        <div class="pg-topbar-right">
           <button id="btn-open-history" class="pg-icon-pill" type="button" title="Version History &amp; Checkpoints" aria-label="Version History"></button>
           <button id="btn-open-settings" class="pg-icon-pill" type="button" title="Settings, Support &amp; About" aria-label="Settings, Support &amp; About">
             <span id="settings-icon-slot"></span>
             <span id="env-warn-dot" class="pg-corner-dot" style="display:none"></span>
           </button>
-          <button id="btn-publish-cta" class="pg-publish-btn" type="button" title="Check, sync &amp; publish your app">
+        </nav>
+
+        <div class="pg-topbar-right">
+          <button id="btn-publish-cta" class="pg-publish-btn" aria-pressed="false" type="button" title="Plan, verify, sync GitHub &amp; publish live">
+            <span id="publish-run-dot" class="pg-dot warn" style="display:none"></span>
             <span id="publish-live-dot" class="pg-dot live" style="display:none"></span>
             Publish
           </button>
@@ -113,8 +110,8 @@
           </div>
         </section>
 
-        <!-- MODE 2: FRICTIONLESS SHIP FLOW (OpenSpec · Check & Playwright · GitHub · Cloud Publish) -->
-        <section id="panel-ship" class="pg-panel pg-scroll-panel" role="tabpanel">
+        <!-- MODE 2: UNIFIED PUBLISH FLOW (OpenSpec · Check & Playwright · GitHub · Cloud Publish) -->
+        <section id="panel-publish" class="pg-panel pg-scroll-panel" role="region" aria-label="Publish">
           <div id="ship-flow-container" class="pg-ship-column"></div>
         </section>
       </main>

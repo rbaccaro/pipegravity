@@ -33,7 +33,7 @@ let snapshot: PipeGravitySnapshot | null = null;
 let pinnedWorkspace = '';
 let loadedWorkspace = '';
 let checkpoints: CheckpointCommit[] = [];
-let activeMode: 'preview' | 'ship' = 'preview';
+let activeMode: 'preview' | 'publish' = 'preview';
 let activeDrawer: 'history' | 'settings' | null = null;
 let projectPopoverOpen = false;
 let forceExpandConsole = false;
@@ -249,16 +249,27 @@ function postToPreviewBridge(payload: Record<string, unknown>) {
   }
 }
 
-function setMode(mode: 'preview' | 'ship') {
+function syncNavHighlights() {
+  const isPreviewActive = activeMode === 'preview' && activeDrawer === null;
+  const isPublishActive = activeMode === 'publish' && activeDrawer === null;
+
+  const previewBtn = $('tab-btn-preview');
+  previewBtn.classList.toggle('active', isPreviewActive);
+  previewBtn.setAttribute('aria-pressed', String(activeMode === 'preview'));
+
+  const publishBtn = $('btn-publish-cta');
+  publishBtn.classList.toggle('active', isPublishActive);
+  publishBtn.setAttribute('aria-pressed', String(activeMode === 'publish'));
+
+  $('btn-open-history').classList.toggle('active', activeDrawer === 'history');
+  $('btn-open-settings').classList.toggle('active', activeDrawer === 'settings');
+}
+
+function setMode(mode: 'preview' | 'publish') {
   activeMode = mode;
-  (['preview', 'ship'] as const).forEach((m) => {
-    const btn = $(`tab-btn-${m}`);
-    const panel = $(`panel-${m}`);
-    const isActive = m === mode;
-    btn.classList.toggle('active', isActive);
-    btn.setAttribute('aria-selected', String(isActive));
-    panel.classList.toggle('active', isActive);
-  });
+  $('panel-preview').classList.toggle('active', mode === 'preview');
+  $('panel-publish').classList.toggle('active', mode === 'publish');
+  syncNavHighlights();
   if (mode === 'preview') {
     window.requestAnimationFrame(updateViewportLayout);
   }
@@ -273,6 +284,7 @@ function openDrawer(drawer: 'history' | 'settings' | null) {
   $('drawer-backdrop').classList.toggle('open', drawer !== null);
   $('drawer-history').classList.toggle('open', drawer === 'history');
   $('drawer-settings').classList.toggle('open', drawer === 'settings');
+  syncNavHighlights();
 
   if (drawer === 'history') {
     renderHistoryDrawer();
@@ -314,9 +326,9 @@ function applyInitialTabParam(rawTab?: string) {
   if (rawTab === 'preview') {
     openDrawer(null);
     setMode('preview');
-  } else if (rawTab === 'ship' || rawTab === 'pipeline') {
+  } else if (rawTab === 'publish' || rawTab === 'ship' || rawTab === 'pipeline') {
     openDrawer(null);
-    setMode('ship');
+    setMode('publish');
   } else if (rawTab === 'history') {
     openDrawer('history');
   } else if (rawTab === 'support') {
@@ -508,10 +520,13 @@ function renderTopBarAndPreviewState() {
 
   renderPreviewStartupBanner();
 
-  $('ship-run-dot').style.display =
+  $('publish-run-dot').style.display =
     snapshot.currentRun?.status === 'running' ? 'inline-block' : 'none';
   $('publish-live-dot').style.display =
-    snapshot.stack.prodUrl || snapshot.stack.stageUrl ? 'inline-block' : 'none';
+    snapshot.currentRun?.status !== 'running' &&
+    Boolean(snapshot.stack.prodUrl || snapshot.stack.stageUrl)
+      ? 'inline-block'
+      : 'none';
   $('env-warn-dot').style.display = !snapshot.envDoctor.healthy ? 'inline-block' : 'none';
 }
 
@@ -565,7 +580,7 @@ function renderProjectPopover() {
   document.getElementById('pop-btn-go-git')?.addEventListener('click', () => {
     projectPopoverOpen = false;
     renderProjectPopover();
-    setMode('ship');
+    setMode('publish');
   });
 
   const brSel = document.getElementById('pop-branch-select') as HTMLSelectElement | null;
@@ -784,6 +799,14 @@ function renderShipFlow() {
     (run?.status === 'running' || run?.status === 'failed' || forceExpandConsole);
 
   container.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <div>
+        <strong style="font-size:13.5px;">Publish &amp; Quality Pipeline</strong>
+        <div class="pg-subtitle">Plan specs, run checks, sync GitHub, and deploy your app live.</div>
+      </div>
+      <button id="btn-back-to-preview" class="pg-btn" type="button">← Back to Preview</button>
+    </div>
+
     <!-- STEP 1: OPENSPEC (SPEC-DRIVEN ALIGNMENT) -->
     <div class="pg-card">
       <div class="pg-card-head">
@@ -1180,6 +1203,11 @@ function renderShipFlow() {
   `;
 
   bindGitInitBlock('ship');
+
+  document.getElementById('btn-back-to-preview')?.addEventListener('click', () => {
+    openDrawer(null);
+    setMode('preview');
+  });
 
   // File chips
   container.querySelectorAll('[data-file-uri]').forEach((btn) => {
@@ -2364,13 +2392,10 @@ function mountStaticIcons() {
 function setupDomListeners() {
   mountStaticIcons();
 
-  // Topbar Mode Switcher
-  document.querySelectorAll('[data-mode]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const m = (btn as HTMLElement).dataset.mode as 'preview' | 'ship';
-      openDrawer(null);
-      if (m) setMode(m);
-    });
+  // Topbar Preview button
+  $('tab-btn-preview').addEventListener('click', () => {
+    openDrawer(null);
+    setMode('preview');
   });
 
   // Topbar Project/Branch Popover
@@ -2415,11 +2440,9 @@ function setupDomListeners() {
   });
 
   $('btn-publish-cta').addEventListener('click', () => {
+    const wasViewingPublish = activeMode === 'publish' && activeDrawer === null;
     openDrawer(null);
-    setMode('ship');
-    window.requestAnimationFrame(() => {
-      document.getElementById('ship-publish-card')?.scrollIntoView({ behavior: 'smooth' });
-    });
+    setMode(wasViewingPublish ? 'preview' : 'publish');
   });
 
   window.addEventListener('keydown', (e) => {

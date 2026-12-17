@@ -456,7 +456,7 @@ export function buildStandbyHtml(targetPort, context = {}) {
       </div>
       <div class="step-box">
         <strong>3. Save &amp; Publish Safely</strong>
-        <span>Use ↺ for instant undo points, and Ship to save to GitHub or publish live.</span>
+        <span>Use ↺ for instant undo points, and Publish to save to GitHub or deploy live.</span>
       </div>
     </div>
   </div>

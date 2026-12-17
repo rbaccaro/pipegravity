@@ -7,7 +7,7 @@
 
 **PipeGravity** (`pipegravity`) is an open-source (**GNU AGPLv3**), cross-platform (macOS, Linux, Windows), and zero-runtime-dependency **MCP App plugin** for **Google Antigravity**.
 
-Built to make Antigravity welcoming for **non-technical builders, designers, founders**, and **open-source engineering teams** alike, PipeGravity gives you a calm **`Preview | Ship`** workspace beside your chat — seamlessly connecting **Live HMR Preview**, **Visual Element Selection**, **OpenSpec**, **Lint & TypeScript**, **Playwright Browser E2E**, **GitHub**, and **Google Cloud / Firebase** with **zero `node_modules` at runtime** and **zero Settings setup**.
+Built to make Antigravity welcoming for **non-technical builders, designers, founders**, and **open-source engineering teams** alike, PipeGravity gives you a calm **`Preview` + `Publish`** workspace beside your chat — seamlessly connecting **Live HMR Preview**, **Visual Element Selection**, **OpenSpec**, **Lint & TypeScript**, **Playwright Browser E2E**, **GitHub**, and **Google Cloud / Firebase** with **zero `node_modules` at runtime** and **zero Settings setup**.
 
 ---
 
@@ -80,9 +80,9 @@ irm https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/install.
 
 ---
 
-## Streamlined Interface (`Preview | Ship` + Clean Subtabs)
+## Streamlined Interface (`Preview` + `Publish` + Clean Subtabs)
 
-- **Top Command Bar (Strict Per-Window Project Isolation):** Each Antigravity window stays strictly pinned in memory to its own project and dedicated loopback HMR proxy port — click **`project · branch`** to switch or create safe Git branches, toggle **`Preview | Ship`**, open **`↺` Version History**, or open **`⚙` Settings, Support & About**.
+- **Top Command Bar (Strict Per-Window Project Isolation):** Each Antigravity window stays strictly pinned in memory to its own project and dedicated loopback HMR proxy port — click **`project · branch`** on the left to switch or create safe Git branches, use the unified **`Preview · ↺ History · ⚙ Settings`** cluster in the center, or click **`Publish`** on the right.
 - **`⚙` Drawer with Clean Subtabs (Zero Clutter):**
   - **`Settings`** → **`General` | `Checks` | `Cloud` | `Env`** subtabs (100% manually editable or chat-configurable via `configure_pipegravity`, exportable to `.pipegravity.json`).
   - **`Support`** → **`Report / Idea (Issue)` | `Submit Fix (PR)`** subtabs — always routed cleanly to GitHub (`Discussions`, `Issues`, or `Draft PRs`).
@@ -108,7 +108,7 @@ PipeGravity uses a safe, 5-stage **Agentic + Human-Verified** open-source workfl
 flowchart LR
   subgraph Host["Google Antigravity"]
     Agent["Agent Chat"]
-    Pane["Side Pane / Sidebar UI\nPreview | Ship + Subtab Drawers"]
+    Pane["Side Pane / Sidebar UI\nPreview · History · Settings + Publish"]
   end
 
   subgraph Plugin["PipeGravity (Zero Runtime node_modules)"]

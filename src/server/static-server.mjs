@@ -193,7 +193,7 @@ export function buildEmptyWorkspaceStarterHtml(projectName = 'My New App') {
       </div>
       <div class="step">
         <strong>3. Save &amp; Publish</strong>
-        <span>Click ↺ to save safe undo points, or Ship to publish to GitHub &amp; the web.</span>
+        <span>Click ↺ to save safe undo points, or Publish to sync GitHub &amp; deploy to the web.</span>
       </div>
     </div>
   </div>

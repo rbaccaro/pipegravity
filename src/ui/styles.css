@@ -136,37 +136,39 @@ body {
   color: var(--pg-text-tertiary);
 }
 
-/* Center Mode Switcher */
-.pg-mode-switch {
+/* Center Cluster: Preview + History + Settings grouped side-by-side */
+.pg-preview-cluster {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   padding: 3px;
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--pg-bg-muted);
   border: 1px solid var(--pg-border);
+  flex-shrink: 0;
 }
 
-.pg-mode-btn {
+.pg-preview-tab {
   appearance: none;
   border: none;
   background: transparent;
   color: var(--pg-text-secondary);
   font: 600 12px/1 var(--pg-font);
-  padding: 6px 12px;
-  border-radius: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  transition: background 120ms ease, color 120ms ease;
+  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
 }
 
-.pg-mode-btn:hover {
+.pg-preview-tab:hover {
   color: var(--pg-text);
 }
 
-.pg-mode-btn.active {
+.pg-preview-tab.active {
   background: var(--pg-bg-elevated);
   color: var(--pg-text);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
@@ -175,22 +177,28 @@ body {
 .pg-icon-pill {
   position: relative;
   appearance: none;
-  border: 1px solid var(--pg-border);
-  background: var(--pg-bg-elevated);
+  border: none;
+  background: transparent;
   color: var(--pg-text-secondary);
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background 120ms ease, color 120ms ease;
+  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
 }
 
 .pg-icon-pill:hover {
-  background: var(--pg-bg-muted);
+  background: rgba(148, 163, 184, 0.12);
   color: var(--pg-text);
+}
+
+.pg-icon-pill.active {
+  background: var(--pg-bg-elevated);
+  color: var(--pg-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
 }
 
 .pg-corner-dot {
@@ -209,18 +217,23 @@ body {
   background: var(--pg-accent);
   color: #fff;
   font: 600 12px/1 var(--pg-font);
-  height: 30px;
-  padding: 0 12px;
+  height: 32px;
+  padding: 0 13px;
   border-radius: 8px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  transition: background 120ms ease;
+  transition: background 120ms ease, box-shadow 120ms ease;
 }
 
 .pg-publish-btn:hover {
   background: var(--pg-accent-hover);
+}
+
+.pg-publish-btn.active {
+  background: var(--pg-accent-hover);
+  box-shadow: 0 0 0 3px var(--pg-accent-soft);
 }
 
 .pg-dot {
