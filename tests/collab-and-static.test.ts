@@ -4,9 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  cloneGitRepository,
   initGitRepository,
   manageBranch,
   normalizeBranchName,
+  normalizeCloneRepoUrl,
   parseGithubRepoSlug,
   readGitSnapshot,
 } from '../src/server/git-ops.mjs';
@@ -115,6 +117,60 @@ describe('Beginner Git Collaboration, Static Server & Marketplace Manifest Valid
     expect(parseGithubRepoSlug('git@github.com:rbaccaro/pipegravity.git')).toBe(
       'rbaccaro/pipegravity',
     );
+  });
+
+  it('normalizes Git clone URLs safely, expands owner/repo shorthand, and blocks flag injection', () => {
+    const httpsRes = normalizeCloneRepoUrl('https://github.com/rbaccaro/pipegravity.git');
+    expect(httpsRes).toMatchObject({
+      ok: true,
+      url: 'https://github.com/rbaccaro/pipegravity.git',
+      folderName: 'pipegravity',
+    });
+
+    const shorthandRes = normalizeCloneRepoUrl('rbaccaro/pipegravity');
+    expect(shorthandRes).toMatchObject({
+      ok: true,
+      url: 'https://github.com/rbaccaro/pipegravity.git',
+      folderName: 'pipegravity',
+    });
+
+    const sshRes = normalizeCloneRepoUrl('git@github.com:rbaccaro/my-app.git');
+    expect(sshRes).toMatchObject({
+      ok: true,
+      url: 'git@github.com:rbaccaro/my-app.git',
+      folderName: 'my-app',
+    });
+
+    // Reject option injection & whitespace
+    expect(normalizeCloneRepoUrl('--upload-pack=evil').ok).toBe(false);
+    expect(normalizeCloneRepoUrl('https://github.com/a/b --config core.sshCommand=evil').ok).toBe(
+      false,
+    );
+    expect(normalizeCloneRepoUrl('not a url').ok).toBe(false);
+  });
+
+  it('clones a local Git repository into a target parent directory cleanly', () => {
+    const sourceRepo = makeTempDir('clone-src');
+    const destParent = makeTempDir('clone-dest');
+    fs.writeFileSync(path.join(sourceRepo, 'index.html'), '<h1>Cloned App</h1>\n');
+    const init = initGitRepository(sourceRepo, {
+      userName: 'Clone Tester',
+      userEmail: 'clone@example.com',
+      createGitignore: false,
+      initialBranch: 'main',
+    });
+    expect(init.ok).toBe(true);
+
+    const cloned = cloneGitRepository(`file://${sourceRepo}`, destParent, 'my-cloned-app');
+    expect(cloned.ok).toBe(true);
+    expect(cloned.targetDir).toBe(path.join(destParent, 'my-cloned-app'));
+    expect(fs.existsSync(path.join(cloned.targetDir, 'index.html'))).toBe(true);
+    expect(readGitSnapshot(cloned.targetDir).isRepo).toBe(true);
+
+    // Re-running against the existing cloned git directory opens it cleanly instead of failing
+    const reopen = cloneGitRepository(`file://${sourceRepo}`, destParent, 'my-cloned-app');
+    expect(reopen.ok).toBe(true);
+    expect(reopen.alreadyExisted).toBe(true);
   });
 
   it('validates repository root against strict Antigravity Marketplace plugin rules', () => {

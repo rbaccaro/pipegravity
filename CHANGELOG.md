@@ -4,6 +4,16 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.8] - 2026-12-17
+
+### Added & Polished
+
+- **Reorganized 3-Tab Welcome & Git Clone Onboarding (`src/server/git-ops.mjs`, `src/server/server.mjs`, `src/ui/app.ts`):**
+  - Added `app_clone_repo` + safe `normalizeCloneRepoUrl` (`https://`, `http://`, `ssh://`, `git@`, `file://`, and `owner/repo` shorthand with leading `-` flag-injection protection) so builders can clone any Git repository directly from the Welcome screen.
+  - Reorganized the onboarding card into one compact 3-tab flow (**`+ New` | `📁 Open` | `⎇ Clone Git`**) with a shared inline save-location picker and 1-click **`✨ Connect This Chat's Project Folder`** action when launched from an Antigravity conversation.
+- **Consistent `Settings → About` Layout (`src/ui/styles.css`, `src/ui/app.ts`):**
+  - Fixed icon + label wrapping inside `.pg-file-chip` and `.pg-choice-pill` buttons with explicit inline-flex alignment, uniform heights (`26px` chips / `32px` pills), single-line `nowrap` labels, and consistent `.pg-subcard` spacing and key-value rows.
+
 ## [0.2.7] - 2026-12-17
 
 ### Hardened Isolation & Fixes

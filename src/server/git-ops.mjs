@@ -1015,3 +1015,95 @@ export function createPullRequest(
 export function createBranchAndDraftPr(workspaceDir, opts = {}) {
   return createPullRequest(workspaceDir, { ...opts, draft: true });
 }
+
+/**
+ * Validates and normalizes a Git repository URL or `owner/repo` shorthand.
+ * Rejects leading `-` flags and whitespace to prevent `git clone` argument injection.
+ */
+export function normalizeCloneRepoUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || trimmed.startsWith('-') || /\s/.test(trimmed)) {
+    return { ok: false, url: '', folderName: '', error: 'Enter a valid Git repository URL (e.g. https://github.com/owner/repo).' };
+  }
+
+  let url = trimmed;
+  // Support `owner/repo` GitHub shorthand
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) {
+    url = `https://github.com/${trimmed}.git`;
+  } else if (
+    !/^(?:https?:\/\/|ssh:\/\/|git@|file:\/\/)/i.test(trimmed)
+  ) {
+    return {
+      ok: false,
+      url: '',
+      folderName: '',
+      error: 'Repository URL must start with https://, git@, ssh://, or use owner/repo shorthand.',
+    };
+  }
+
+  const stripped = url.replace(/\/+$/, '').replace(/\.git$/i, '');
+  const seg = stripped.split(/[/:]/).filter(Boolean).pop() || '';
+  const folderName = seg.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!folderName || folderName === '.' || folderName === '..') {
+    return { ok: false, url: '', folderName: '', error: 'Could not determine a valid folder name from that Git URL.' };
+  }
+
+  return { ok: true, url, folderName, error: '' };
+}
+
+/**
+ * Safely clones a Git repository into `<parentDir>/<folderName>` (or opens it if already cloned there).
+ */
+export function cloneGitRepository(rawRepoUrl, parentDir, customFolderName = '') {
+  const parsed = normalizeCloneRepoUrl(rawRepoUrl);
+  if (!parsed.ok) {
+    return { ok: false, targetDir: '', error: parsed.error };
+  }
+
+  const slug = String(customFolderName || parsed.folderName)
+    .replace(/[^A-Za-z0-9._ -]+/g, '')
+    .trim()
+    .replace(/\s+/g, '-');
+  if (!slug || slug === '.' || slug === '..') {
+    return { ok: false, targetDir: '', error: 'Invalid target folder name.' };
+  }
+
+  const targetDir = path.join(parentDir, slug);
+  if (fs.existsSync(targetDir)) {
+    if (fs.existsSync(path.join(targetDir, '.git'))) {
+      return {
+        ok: true,
+        targetDir,
+        alreadyExisted: true,
+        message: `Opened existing repository at ${targetDir}.`,
+      };
+    }
+    return {
+      ok: false,
+      targetDir,
+      error: `Folder "${slug}" already exists inside ${parentDir} and is not a Git repository.`,
+    };
+  }
+
+  const res = spawnSync('git', ['clone', '--', parsed.url, targetDir], {
+    cwd: parentDir,
+    env: buildChildEnv(),
+    encoding: 'utf8',
+    timeout: 120000,
+  });
+
+  if (res.status !== 0) {
+    return {
+      ok: false,
+      targetDir,
+      error: (res.stderr || res.stdout || 'git clone failed.').trim().slice(0, 320),
+    };
+  }
+
+  return {
+    ok: true,
+    targetDir,
+    alreadyExisted: false,
+    message: `Cloned ${slug} into ${targetDir}.`,
+  };
+}
