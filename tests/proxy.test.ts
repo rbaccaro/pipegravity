@@ -2,7 +2,11 @@
 import http from 'node:http';
 import net from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildStandbyHtml, createBridgeProxy } from '../src/proxy/bridge-proxy.mjs';
+import {
+  buildStandbyHtml,
+  createBridgeProxy,
+  rewriteBridgeOriginValue,
+} from '../src/proxy/bridge-proxy.mjs';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -325,5 +329,192 @@ describe('Local HMR Bridge Reverse Proxy', () => {
       sock.on('error', reject);
     });
     expect(seenWsOrigin).toBe(`http://localhost:${targetPort}`);
+  });
+
+  it('retries WebSocket HMR upgrades while upstream is restarting, preserves vite-hmr subprotocol & token, and returns 503 when permanently offline', async () => {
+    // 1. Reserve a free port that is initially offline, then bind it ~120ms after WS upgrade begins
+    const delayedPort = await new Promise<number>((resolve) => {
+      const s = net.createServer();
+      s.listen(0, '127.0.0.1', () => {
+        const p = (s.address() as net.AddressInfo).port;
+        s.close(() => resolve(p));
+      });
+    });
+
+    const proxy = await createBridgeProxy({
+      getTargetPort: () => delayedPort,
+      preferredPorts: [0],
+      upgradeRetryCount: 8,
+      upgradeRetryDelayMs: 50,
+      upgradeProbeTimeoutMs: 100,
+    });
+    cleanups.push(() => proxy.close());
+
+    let seenUrl = '';
+    let seenProtocol = '';
+    let seenHost = '';
+    let seenOrigin = '';
+
+    const lateUpstream = http.createServer((_req, res) => {
+      res.writeHead(200);
+      res.end('ok');
+    });
+    const lateUpstreamSockets = new Set<{ destroy: () => void }>();
+    lateUpstream.on('connection', (s) => {
+      lateUpstreamSockets.add(s);
+      s.on('close', () => lateUpstreamSockets.delete(s));
+    });
+    lateUpstream.on('upgrade', (req, socket) => {
+      lateUpstreamSockets.add(socket);
+      socket.on('close', () => lateUpstreamSockets.delete(socket));
+      seenUrl = String(req.url || '');
+      seenProtocol = String(req.headers['sec-websocket-protocol'] || '');
+      seenHost = String(req.headers.host || '');
+      seenOrigin = String(req.headers.origin || '');
+      socket.write(
+        [
+          'HTTP/1.1 101 Switching Protocols',
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          'Sec-WebSocket-Protocol: vite-hmr',
+          '',
+          '',
+        ].join('\r\n'),
+      );
+      socket.on('data', (chunk) => socket.write(`hmr-ack:${chunk.toString('utf8')}`));
+    });
+
+    const bindTimer = setTimeout(() => {
+      lateUpstream.listen(delayedPort, '127.0.0.1');
+    }, 120);
+
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          clearTimeout(bindTimer);
+          for (const s of lateUpstreamSockets) s.destroy();
+          if (!lateUpstream.listening) {
+            resolve();
+            return;
+          }
+          lateUpstream.closeAllConnections?.();
+          lateUpstream.close(() => resolve());
+        }),
+    );
+
+    const upgraded = await new Promise<string>((resolve, reject) => {
+      const client = net.connect(proxy.port, '127.0.0.1', () => {
+        client.write(
+          [
+            'GET /?token=test-vite-token HTTP/1.1',
+            `Host: localhost:${proxy.port}`,
+            `Origin: http://[::1]:${proxy.port}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            'Sec-WebSocket-Protocol: vite-hmr',
+            '',
+            '',
+          ].join('\r\n'),
+        );
+      });
+      let buf = '';
+      let sent = false;
+      client.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        if (!sent && buf.includes('101 Switching Protocols')) {
+          sent = true;
+          client.write('ping');
+        }
+        if (buf.includes('hmr-ack:ping')) {
+          client.destroy();
+          resolve(buf);
+        }
+      });
+      client.on('error', reject);
+    });
+
+    expect(upgraded).toContain('101 Switching Protocols');
+    expect(upgraded).toContain('hmr-ack:ping');
+    expect(seenUrl).toBe('/?token=test-vite-token');
+    expect(seenProtocol).toBe('vite-hmr');
+    expect(seenHost).toBe(`localhost:${delayedPort}`);
+    expect(seenOrigin).toBe(`http://localhost:${delayedPort}`);
+
+    // 2. If IPv6 loopback listener bound, verify WebSocket upgrade over ::1 succeeds as well
+    if (proxy.ipv6Listening) {
+      const v6Upgraded = await new Promise<string>((resolve, reject) => {
+        const client = net.connect(proxy.port, '::1', () => {
+          client.write(
+            [
+              'GET /?token=v6-token HTTP/1.1',
+              `Host: localhost:${proxy.port}`,
+              `Origin: http://localhost:${proxy.port}`,
+              'Upgrade: websocket',
+              'Connection: Upgrade',
+              'Sec-WebSocket-Protocol: vite-hmr',
+              '',
+              '',
+            ].join('\r\n'),
+          );
+        });
+        let buf = '';
+        client.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          if (buf.includes('101 Switching Protocols')) {
+            client.destroy();
+            resolve(buf);
+          }
+        });
+        client.on('error', reject);
+      });
+      expect(v6Upgraded).toContain('101 Switching Protocols');
+    }
+
+    // 3. Permanently offline upstream returns a clean HTTP 503 instead of silently dropping
+    const deadPort = await new Promise<number>((resolve) => {
+      const s = net.createServer();
+      s.listen(0, '127.0.0.1', () => {
+        const p = (s.address() as net.AddressInfo).port;
+        s.close(() => resolve(p));
+      });
+    });
+    const offlineProxy = await createBridgeProxy({
+      getTargetPort: () => deadPort,
+      preferredPorts: [0],
+      upgradeRetryCount: 1,
+      upgradeRetryDelayMs: 0,
+      upgradeProbeTimeoutMs: 50,
+    });
+    cleanups.push(() => offlineProxy.close());
+
+    const offlineResp = await new Promise<string>((resolve, reject) => {
+      const client = net.connect(offlineProxy.port, '127.0.0.1', () => {
+        client.write(
+          [
+            'GET /?token=offline HTTP/1.1',
+            `Host: localhost:${offlineProxy.port}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            '',
+            '',
+          ].join('\r\n'),
+        );
+      });
+      let buf = '';
+      client.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+      });
+      client.on('end', () => resolve(buf));
+      client.on('error', reject);
+    });
+    expect(offlineResp).toContain('503 Service Unavailable');
+
+    // 4. Origin rewriter normalizes IPv4, localhost, IPv6 [::1], and ws/wss origins
+    expect(rewriteBridgeOriginValue('http://[::1]:45678', 45678, 3000)).toBe(
+      'http://localhost:3000',
+    );
+    expect(rewriteBridgeOriginValue('ws://localhost:45678/hmr', 45678, 3000)).toBe(
+      'ws://localhost:3000/hmr',
+    );
   });
 });
