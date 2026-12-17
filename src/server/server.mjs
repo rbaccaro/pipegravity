@@ -1065,6 +1065,34 @@ async function buildSnapshot(ws, extra = {}) {
   };
 }
 
+function needsNodeModulesInstall(ws, stack) {
+  if (!stack.devCommand || stack.devCommand === BUILTIN_STATIC_CMD) return false;
+  if (!/^(?:npm|pnpm|yarn|bun|npx)\b/.test(stack.devCommand.trim())) return false;
+  const pkgPath = path.join(ws, 'package.json');
+  if (!fs.existsSync(pkgPath)) return false;
+
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    const depCount =
+      Object.keys(pkg?.dependencies || {}).length +
+      Object.keys(pkg?.devDependencies || {}).length;
+    if (depCount === 0) return false;
+  } catch {
+    return false;
+  }
+
+  let cursor = ws;
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (fs.existsSync(path.join(cursor, 'node_modules'))) {
+      return false;
+    }
+    const parent = path.dirname(cursor);
+    if (!parent || parent === cursor) break;
+    cursor = parent;
+  }
+  return true;
+}
+
 async function handleTogglePreview(ws, action) {
   const session = getOrCreateWorkspaceSession(ws);
   const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
@@ -1126,6 +1154,17 @@ async function handleTogglePreview(ws, action) {
     if (!stack.devCommand) {
       session.previewStartupError =
         'No preview command detected yet. Click "Ask Agent to Set Up" or choose one in Settings (⚙).';
+      const snap = await buildSnapshot(ws);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: session.previewStartupError }],
+        structuredContent: snap,
+      };
+    }
+
+    if (needsNodeModulesInstall(ws, stack)) {
+      session.previewStartupError =
+        'Project dependencies are not installed yet. Click "Ask Agent to Set Up" to install packages & launch Live Preview.';
       const snap = await buildSnapshot(ws);
       return {
         isError: true,

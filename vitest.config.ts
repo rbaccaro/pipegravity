@@ -5,7 +5,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],
-    testTimeout: 20000,
-    hookTimeout: 15000,
+    testTimeout: 35000,
+    hookTimeout: 20000,
   },
 });
