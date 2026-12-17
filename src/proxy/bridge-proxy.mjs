@@ -621,13 +621,31 @@ export function buildStandbyHtml(targetPort, context = {}) {
 </html>`;
 }
 
-function sanitizeUpstreamHeaders(rawHeaders) {
+function rewriteBridgeOriginValue(rawValue, bridgePort, targetPort) {
+  if (!rawValue || !bridgePort || !targetPort) return rawValue;
+  const re = new RegExp(`^https?://(?:localhost|127\\.0\\.0\\.1):${bridgePort}(?=/|$)`, 'i');
+  return String(rawValue).replace(re, `http://localhost:${targetPort}`);
+}
+
+function rewriteUpstreamLocationValue(rawValue, bridgePort, targetPort) {
+  if (!rawValue || !bridgePort || !targetPort) return rawValue;
+  const re = new RegExp(`^https?://(?:localhost|127\\.0\\.0\\.1):${targetPort}(?=/|$)`, 'i');
+  return String(rawValue).replace(re, `http://localhost:${bridgePort}`);
+}
+
+function sanitizeUpstreamHeaders(
+  rawHeaders,
+  { isHtml = false, statusCode = 200, bridgePort = 0, targetPort = 0 } = {},
+) {
   const cleaned = {};
+  const isRedirect = statusCode >= 300 && statusCode < 400;
   for (const [key, value] of Object.entries(rawHeaders)) {
     if (value === undefined) continue;
     const lower = key.toLowerCase();
     if (lower === 'x-frame-options') continue;
-    if (lower === 'content-security-policy') {
+    if (lower === 'content-security-policy' || lower === 'content-security-policy-report-only') {
+      // On local dev HTML responses, strip strict CSP so the injected PipeGravity bridge script can run
+      if (isHtml) continue;
       const strVal = Array.isArray(value) ? value.join('; ') : String(value);
       const withoutAncestors = strVal
         .split(';')
@@ -636,6 +654,12 @@ function sanitizeUpstreamHeaders(rawHeaders) {
       if (withoutAncestors.trim()) {
         cleaned[key] = withoutAncestors;
       }
+      continue;
+    }
+    if (lower === 'location' && isRedirect && bridgePort && targetPort) {
+      cleaned[key] = Array.isArray(value)
+        ? value.map((v) => rewriteUpstreamLocationValue(v, bridgePort, targetPort))
+        : rewriteUpstreamLocationValue(value, bridgePort, targetPort);
       continue;
     }
     cleaned[key] = value;
@@ -737,6 +761,7 @@ export async function createBridgeProxy({
   preferredPorts = CANDIDATE_BRIDGE_PORTS,
 } = {}) {
   const bridgePort = await findAvailablePort(preferredPorts);
+  let actualBridgePort = bridgePort;
 
   const server = http.createServer(async (req, res) => {
     const rawUrl = String(req.url || '/');
@@ -774,6 +799,12 @@ export async function createBridgeProxy({
 
     const forwardHeaders = { ...req.headers };
     forwardHeaders.host = `localhost:${targetPort}`;
+    if (forwardHeaders.origin) {
+      forwardHeaders.origin = rewriteBridgeOriginValue(forwardHeaders.origin, actualBridgePort, targetPort);
+    }
+    if (forwardHeaders.referer) {
+      forwardHeaders.referer = rewriteBridgeOriginValue(forwardHeaders.referer, actualBridgePort, targetPort);
+    }
     // Request uncompressed upstream responses so HTML bridge injection works deterministically
     forwardHeaders['accept-encoding'] = 'identity';
 
@@ -787,9 +818,16 @@ export async function createBridgeProxy({
       },
       (upstreamRes) => {
         const contentType = String(upstreamRes.headers['content-type'] || '').toLowerCase();
-        const safeHeaders = sanitizeUpstreamHeaders(upstreamRes.headers);
+        const isHtml = contentType.includes('text/html');
+        const statusCode = upstreamRes.statusCode || 200;
+        const safeHeaders = sanitizeUpstreamHeaders(upstreamRes.headers, {
+          isHtml,
+          statusCode,
+          bridgePort: actualBridgePort,
+          targetPort,
+        });
 
-        if (contentType.includes('text/html')) {
+        if (isHtml) {
           const chunks = [];
           upstreamRes.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
           upstreamRes.on('end', () => {
@@ -843,8 +881,11 @@ export async function createBridgeProxy({
       for (let i = 0; i < req.rawHeaders.length; i += 2) {
         const k = req.rawHeaders[i];
         const v = req.rawHeaders[i + 1];
-        if (k.toLowerCase() === 'host') {
+        const lower = k.toLowerCase();
+        if (lower === 'host') {
           headerLines.push(`Host: localhost:${targetPort}`);
+        } else if (lower === 'origin' || lower === 'referer') {
+          headerLines.push(`${k}: ${rewriteBridgeOriginValue(v, actualBridgePort, targetPort)}`);
         } else {
           headerLines.push(`${k}: ${v}`);
         }
@@ -874,6 +915,7 @@ export async function createBridgeProxy({
 
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : bridgePort;
+  actualBridgePort = actualPort;
 
   return {
     port: actualPort,

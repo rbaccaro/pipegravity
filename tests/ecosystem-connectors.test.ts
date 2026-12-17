@@ -102,8 +102,12 @@ describe('OpenSpec, Lint, Playwright & Google Cloud / Firebase Connectors', () =
     expect(stack.gates.fastCheck).toBe('npx tsc --noEmit && npx @biomejs/biome check .');
     expect(stack.gates.e2eTest).toBe('npx playwright test');
     expect(stack.gates.stageE2e).toBe('npx playwright test');
-    expect(stack.gates.deployStage).toBe('npx -y firebase-tools hosting:channel:deploy preview');
-    expect(stack.gates.deployProd).toBe('npx -y firebase-tools deploy --only hosting');
+    expect(stack.gates.deployStage).toBe(
+      'npm run build && npx -y firebase-tools hosting:channel:deploy preview --non-interactive',
+    );
+    expect(stack.gates.deployProd).toBe(
+      'npm run build && npx -y firebase-tools deploy --only hosting --non-interactive',
+    );
   });
 
   it('detects Google Cloud Run configuration and Supabase / Prisma backends', () => {

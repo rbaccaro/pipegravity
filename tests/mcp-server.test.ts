@@ -954,12 +954,73 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(cloneSnap.git.isRepo).toBe(true);
     expect(cloneSnap.stack.framework).toBe('static');
 
-    // Verify bundled UI includes app_clone_repo & stage-gated Publish actions
+    // Verify bundled UI includes app_clone_repo, stage-gated Publish actions, reload/recheck, and focus preservation
     const uiHtml = fs.readFileSync(path.join(REPO_ROOT, 'ui', 'app.html'), 'utf8');
     expect(uiHtml).toContain('app_clone_repo');
     expect(uiHtml).toContain('PR to GitHub');
     expect(uiHtml).toContain('Deploy to Stage');
     expect(uiHtml).toContain('Promote to Production');
     expect(uiHtml).toContain('Fix preview error');
+    expect(uiHtml).toContain('Preview your changes first');
+    expect(uiHtml).toContain('Clear &amp; Recheck');
+    expect(uiHtml).toMatch(/Opening PR(?:…|\\u2026)/);
+    expect(uiHtml).toContain('Commit &amp; Push');
+    expect(uiHtml).toContain('Update Plugin');
+    expect(uiHtml).toContain('app_update_plugin');
+  });
+
+  it('self-heals renamed roots/list URIs automatically and extracts labeled/last deployed cloud URLs', async () => {
+    const parentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-root-heal-'));
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-root-heal-state-'));
+    tempDirs.push(parentDir, stateDir);
+
+    const renamedDir = path.join(parentDir, 'Civic.Center-OS');
+    fs.mkdirSync(renamedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(renamedDir, 'package.json'),
+      JSON.stringify({ name: 'civic-center', scripts: { dev: 'vite' } }),
+    );
+    const oldMissingRoot = path.join(parentDir, 'Civic Center');
+
+    const client = new StdioMcpClient({ PLUGIN_DATA: stateDir });
+    clients.push(client);
+
+    await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: { roots: { listChanged: true } },
+      clientInfo: { name: 'antigravity-root-heal-test', version: '1.0.0' },
+    });
+
+    const openPromise = client.request('tools/call', {
+      name: 'open_pipegravity',
+      arguments: {},
+    });
+    const rootsReq = await client.waitForServerRequest('roots/list');
+    client.respond(rootsReq.id, {
+      roots: [{ uri: pathToFileURL(oldMissingRoot).href, name: 'Civic Center' }],
+    });
+    const openResp = await openPromise;
+    const snap = (
+      openResp.result as {
+        structuredContent: { workspace: string; workspaceState: string };
+      }
+    ).structuredContent;
+    expect(snap.workspaceState).toBe('bound');
+    expect(snap.workspace).toBe(fs.realpathSync(renamedDir));
+
+    // Also verify extractDeployedUrlFromLog prefers labeled URLs and takes the LAST cloud URL
+    const { extractDeployedUrlFromLog } = await import('../src/server/server.mjs');
+    const multiLog = [
+      'Uploading build to https://old-preview.web.app',
+      'Channel URL (preview): https://new-channel-42.web.app',
+      'Docs: https://docs.vercel.app/guide',
+    ].join('\n');
+    expect(extractDeployedUrlFromLog(multiLog)).toBe('https://new-channel-42.web.app');
+
+    const unlabeledLog = [
+      'Previous revision: https://rev-1.run.app',
+      'Active revision: https://rev-2.run.app',
+    ].join('\n');
+    expect(extractDeployedUrlFromLog(unlabeledLog)).toBe('https://rev-2.run.app');
   });
 });

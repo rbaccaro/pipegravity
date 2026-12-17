@@ -193,6 +193,17 @@ export interface BrowseFoldersResult {
   entries: BrowseDirectoryEntry[];
 }
 
+export interface PluginUpdateInfo {
+  ok: boolean;
+  checked: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  checkedAt: string;
+  error: string;
+}
+
 export interface PipeGravitySnapshot {
   workspace: string;
   workspaceState?: 'bound' | 'needs_project_folder';
@@ -210,6 +221,7 @@ export interface PipeGravitySnapshot {
   pluginRoot?: string;
   upstreamContribDir?: string;
   upstreamRepoUrl?: string;
+  updateInfo?: PluginUpdateInfo;
   diagnostics?: DiagnosticsReport;
   initialTab?: string;
   stack: DetectedStack;
@@ -249,6 +261,7 @@ export interface PipeGravitySnapshot {
   };
   draftPrResult?: {
     ok: boolean;
+    existing?: boolean;
     draft?: boolean;
     branch?: string;
     baseBranch?: string;

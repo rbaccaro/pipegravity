@@ -4,6 +4,20 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-17
+
+### Hardened
+
+- **Mandatory Preview-First Pipeline Gate (`src/ui/app.ts`, `src/ui/styles.css`, `skills/pipegravity/SKILL.md`, `AGENTS.md`):**
+  - Web apps whose Live Preview server is not running now display an amber **`Preview your changes first`** gate with a 1-click **`Start Live Preview`** button inside `#publish-popover`, keeping **`PR to GitHub`**, **`Deploy to Stage`**, and **`Promote to Production`** gated until Live Preview is running with `0` runtime errors.
+  - Added live change-count preview inside the inline `PR to GitHub` form and an explicit readiness checklist (`Preview ✓ · Checks ✓ · Stage ✓`) inside the 2-step `Promote to Production` confirmation guard.
+  - Codified the Preview-First PR & Release rule in `AGENTS.md` and `skills/pipegravity/SKILL.md`, and clarified the `100% free forever` callout in `README.md`.
+- **10-Point E2E Hardening Pass & Built-In Plugin Updater (`src/proxy/bridge-proxy.mjs`, `src/server/git-ops.mjs`, `src/server/detector.mjs`, `src/server/server.mjs`, `src/server/updater.mjs`, `src/ui/app.ts`):**
+  - Rewrites `Origin`/`Referer` on HTTP & WebSocket upgrades, rewrites `3xx` `Location` redirects back to the bridge, and strips conflicting CSP on local HTML responses.
+  - Converts network Git/`gh` operations to non-blocking async `spawn` with `app_cancel_run` cancellation, hardens PR flow (fork `--repo`, empty-branch guard, existing PR detection, loading state + form preservation on error), and uses exact `git read-tree --reset -u` snapshot restore.
+  - Preserves focused inputs & open `<details>` across 6s polls, adds `Clear & Recheck` + true bridge reload, enables solo-builder `Commit & Push`, improves `roots/list` rename self-healing, upgrades `extractDeployedUrlFromLog` + Firebase `--non-interactive` build deploys, and allows disabling gates with `""`.
+  - Added SHA-256-verified **`Update Plugin`** section in `Settings → About` (`app_check_update` / `app_update_plugin`) with active-when-needed update button.
+
 ## [0.3.2] - 2026-12-17
 
 ### Improved

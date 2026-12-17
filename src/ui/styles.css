@@ -496,6 +496,16 @@ html[data-theme='light'] .pg-header-icon-btn.active-toggle {
   gap: 8px;
 }
 
+.pg-pub-preview-gate {
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  border-radius: 12px;
+  background: var(--pg-warning-soft);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .pg-pub-health-strip {
   display: flex;
   align-items: center;

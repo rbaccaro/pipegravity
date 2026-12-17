@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { buildChildEnv } from './platform.mjs';
+import { spawn, spawnSync } from 'node:child_process';
+import { buildChildEnv, killProcessTree } from './platform.mjs';
 import { scanWorkspaceSecrets } from './secret-scanner.mjs';
 
 let ghStateCache = { checkedAt: 0, installed: false, authenticated: false, login: '' };
@@ -44,6 +44,104 @@ function runGit(workspaceDir, args, timeoutMs = 15000) {
     encoding: 'utf8',
     timeout: timeoutMs,
     maxBuffer: 8 * 1024 * 1024,
+  });
+}
+
+/**
+ * Non-blocking async process runner for network Git / `gh` operations.
+ * Streams output into `log`, respects `signal` cancellation, and notifies `onChild`
+ * so `app_cancel_run` can terminate the child process tree cleanly.
+ */
+export function runProcessAsync(
+  bin,
+  args,
+  {
+    cwd,
+    env,
+    timeoutMs = 45000,
+    log = null,
+    signal = null,
+    onChild = null,
+  } = {},
+) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({ status: 130, stdout: '', stderr: 'Operation cancelled.', cancelled: true });
+      return;
+    }
+
+    const child = spawn(bin, args, {
+      cwd,
+      env: env || buildChildEnv({ GIT_TERMINAL_PROMPT: '0' }),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+    });
+
+    if (typeof onChild === 'function') {
+      try {
+        onChild(child);
+      } catch {
+        // ignore
+      }
+    }
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let cancelled = false;
+
+    const finish = (status) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal && abortHandler) {
+        signal.removeEventListener('abort', abortHandler);
+      }
+      if (typeof onChild === 'function') {
+        try {
+          onChild(null);
+        } catch {
+          // ignore
+        }
+      }
+      resolve({ status, stdout, stderr, cancelled });
+    };
+
+    const abortHandler = () => {
+      cancelled = true;
+      killProcessTree(child);
+      finish(130);
+    };
+    if (signal) {
+      signal.addEventListener('abort', abortHandler, { once: true });
+    }
+
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            stderr += `\nTimed out after ${Math.round(timeoutMs / 1000)}s.`;
+            killProcessTree(child);
+            finish(124);
+          }, timeoutMs)
+        : null;
+
+    child.stdout?.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      stdout += text;
+      if (typeof log === 'function') log(text);
+    });
+    child.stderr?.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      stderr += text;
+      if (typeof log === 'function') log(text);
+    });
+    child.on('error', (err) => {
+      stderr += err.message || String(err);
+      finish(1);
+    });
+    child.on('close', (code) => {
+      finish(typeof code === 'number' ? code : cancelled ? 130 : 1);
+    });
   });
 }
 
@@ -552,7 +650,9 @@ export function restoreCheckpoint(
     return { ok: true, mode: 'revert', message: `Reverted commit ${cleanHash.slice(0, 7)}.` };
   }
 
-  // Safe non-destructive snapshot restore: auto-stash dirty changes first
+  // Safe non-destructive exact snapshot restore:
+  // 1. Auto-stash any dirty/untracked changes first.
+  // 2. Reset both index and working tree to `<cleanHash>`'s exact tree (removing files added AFTER `<cleanHash>`).
   const status = runGit(workspaceDir, ['status', '--porcelain']);
   if (status.status === 0 && status.stdout.trim()) {
     runGit(workspaceDir, [
@@ -564,11 +664,11 @@ export function restoreCheckpoint(
     ]);
   }
 
-  const checkout = runGit(workspaceDir, ['checkout', cleanHash, '--', '.']);
-  if (checkout.status !== 0) {
+  const resetTree = runGit(workspaceDir, ['read-tree', '--reset', '-u', cleanHash]);
+  if (resetTree.status !== 0) {
     return {
       ok: false,
-      error: checkout.stderr || 'Failed to restore files from checkpoint.',
+      error: resetTree.stderr || 'Failed to restore exact tree from checkpoint.',
     };
   }
 
@@ -593,9 +693,20 @@ export function restoreCheckpoint(
 }
 
 /**
- * Executes PipeGravity's secret-scanned GitHub Sync flow.
+ * Executes PipeGravity's secret-scanned GitHub Sync flow asynchronously (non-blocking)
+ * so the MCP server and local preview proxy stay responsive and `app_cancel_run` works.
+ *
+ * @param {string} workspaceDir
+ * @param {string} [rawCommitMessage]
+ * @param {(chunk: string) => void} [log]
+ * @param {{ signal?: AbortSignal | null, onChild?: ((child: any) => void) | null }} [opts]
  */
-export function executeGitSync(workspaceDir, rawCommitMessage = '', log = () => {}) {
+export async function executeGitSync(
+  workspaceDir,
+  rawCommitMessage = '',
+  log = () => {},
+  { signal = null, onChild = null } = {},
+) {
   log('Running PipeGravity pre-stage secret scanner...\n');
   const scan = scanWorkspaceSecrets(workspaceDir);
   if (!scan.ok) {
@@ -626,18 +737,27 @@ export function executeGitSync(workspaceDir, rawCommitMessage = '', log = () => 
       String(rawCommitMessage || '').trim() ||
       `chore: sync ${snap.branch} via PipeGravity`;
     log(`$ git add -A\n`);
-    const addRes = runGit(workspaceDir, ['add', '-A']);
+    const addRes = await runProcessAsync('git', ['add', '-A'], {
+      cwd: workspaceDir,
+      timeoutMs: 15000,
+      log,
+      signal,
+      onChild,
+    });
     if (addRes.status !== 0) {
-      log(addRes.stderr || 'git add failed.\n');
-      return { ok: false, exitCode: addRes.status || 1 };
+      return { ok: false, exitCode: addRes.status || 1, cancelled: addRes.cancelled };
     }
 
     log(`$ git commit -m "${commitMsg}"\n`);
-    const commitRes = runGit(workspaceDir, ['commit', '-m', commitMsg]);
-    if (commitRes.stdout) log(commitRes.stdout);
+    const commitRes = await runProcessAsync('git', ['commit', '-m', commitMsg], {
+      cwd: workspaceDir,
+      timeoutMs: 15000,
+      log,
+      signal,
+      onChild,
+    });
     if (commitRes.status !== 0) {
-      if (commitRes.stderr) log(commitRes.stderr);
-      return { ok: false, exitCode: commitRes.status || 1 };
+      return { ok: false, exitCode: commitRes.status || 1, cancelled: commitRes.cancelled };
     }
   } else {
     log('Working tree clean — no new local commit needed.\n');
@@ -649,30 +769,47 @@ export function executeGitSync(workspaceDir, rawCommitMessage = '', log = () => 
   }
 
   log(`$ git fetch origin ${snap.branch}\n`);
-  const fetchRes = runGit(workspaceDir, ['fetch', 'origin', snap.branch], 30000);
+  const fetchRes = await runProcessAsync('git', ['fetch', 'origin', snap.branch], {
+    cwd: workspaceDir,
+    timeoutMs: 30000,
+    log,
+    signal,
+    onChild,
+  });
+  if (fetchRes.cancelled) {
+    return { ok: false, exitCode: 130, cancelled: true };
+  }
   if (fetchRes.status === 0) {
     log(`$ git rebase origin/${snap.branch}\n`);
-    const rebaseRes = runGit(workspaceDir, ['rebase', `origin/${snap.branch}`], 30000);
-    if (rebaseRes.stdout) log(rebaseRes.stdout);
+    const rebaseRes = await runProcessAsync('git', ['rebase', `origin/${snap.branch}`], {
+      cwd: workspaceDir,
+      timeoutMs: 30000,
+      log,
+      signal,
+      onChild,
+    });
     if (rebaseRes.status !== 0) {
-      if (rebaseRes.stderr) log(rebaseRes.stderr);
       runGit(workspaceDir, ['rebase', '--abort']);
       log('Rebase conflict detected — aborted cleanly so your files stay safe.\n');
-      return { ok: false, exitCode: rebaseRes.status || 1 };
+      return { ok: false, exitCode: rebaseRes.status || 1, cancelled: rebaseRes.cancelled };
     }
   }
 
   log(`$ git push -u origin ${snap.branch}\n`);
-  const pushRes = runGit(workspaceDir, ['push', '-u', 'origin', snap.branch], 45000);
-  if (pushRes.stdout) log(pushRes.stdout);
-  if (pushRes.stderr) log(pushRes.stderr);
+  const pushRes = await runProcessAsync('git', ['push', '-u', 'origin', snap.branch], {
+    cwd: workspaceDir,
+    timeoutMs: 45000,
+    log,
+    signal,
+    onChild,
+  });
   if (pushRes.status !== 0) {
     if (/403|denied|permission/i.test(String(pushRes.stderr || ''))) {
       log(
         '\nTip: You do not have direct push access to `origin`. Click "Fork to My GitHub" to push to your own fork and open a Pull Request!\n',
       );
     }
-    return { ok: false, exitCode: pushRes.status || 1 };
+    return { ok: false, exitCode: pushRes.status || 1, cancelled: pushRes.cancelled };
   }
 
   return { ok: true, exitCode: 0 };
@@ -684,9 +821,17 @@ export function executeGitSync(workspaceDir, rawCommitMessage = '', log = () => 
  * - `fork_repo`: Forks a cloned repository to the user's GitHub (`origin` -> user's fork, `upstream` -> original)
  * - `sync_upstream`: Syncs the current branch with `upstream/<baseBranch>` (or `origin/<baseBranch>`)
  */
-export function githubCollabAction(
+export async function githubCollabAction(
   workspaceDir,
-  { action, repoName = '', visibility = 'private', baseBranch = 'main' } = {},
+  {
+    action,
+    repoName = '',
+    visibility = 'private',
+    baseBranch = 'main',
+    log = null,
+    signal = null,
+    onChild = null,
+  } = {},
 ) {
   const gh = checkGhStatus(true);
 
@@ -742,14 +887,16 @@ export function githubCollabAction(
         .replace(/[^A-Za-z0-9._-]/g, '-') || 'my-app';
     const visFlag = visibility === 'public' ? '--public' : '--private';
 
-    const createRes = spawnSync(
+    const createRes = await runProcessAsync(
       'gh',
       ['repo', 'create', safeRepoName, visFlag, '--source=.', '--remote=origin', '--push'],
       {
         cwd: workspaceDir,
         env: buildChildEnv(),
-        encoding: 'utf8',
-        timeout: 45000,
+        timeoutMs: 45000,
+        log,
+        signal,
+        onChild,
       },
     );
 
@@ -785,11 +932,13 @@ export function githubCollabAction(
       };
     }
 
-    const forkRes = spawnSync('gh', ['repo', 'fork', '--remote=true'], {
+    const forkRes = await runProcessAsync('gh', ['repo', 'fork', '--remote=true'], {
       cwd: workspaceDir,
       env: buildChildEnv(),
-      encoding: 'utf8',
-      timeout: 45000,
+      timeoutMs: 45000,
+      log,
+      signal,
+      onChild,
     });
 
     if (forkRes.status !== 0) {
@@ -820,7 +969,13 @@ export function githubCollabAction(
     }
     const targetBase = String(baseBranch || snap.defaultBranch || 'main').trim();
 
-    const fetchRes = runGit(workspaceDir, ['fetch', syncRemote, targetBase], 30000);
+    const fetchRes = await runProcessAsync('git', ['fetch', syncRemote, targetBase], {
+      cwd: workspaceDir,
+      timeoutMs: 30000,
+      log,
+      signal,
+      onChild,
+    });
     if (fetchRes.status !== 0) {
       return {
         ok: false,
@@ -829,10 +984,16 @@ export function githubCollabAction(
     }
 
     if (snap.dirtyCount === 0 && snap.branch === targetBase) {
-      const ff = runGit(
-        workspaceDir,
+      const ff = await runProcessAsync(
+        'git',
         ['merge', '--ff-only', `${syncRemote}/${targetBase}`],
-        20000,
+        {
+          cwd: workspaceDir,
+          timeoutMs: 20000,
+          log,
+          signal,
+          onChild,
+        },
       );
       if (ff.status === 0) {
         return {
@@ -850,7 +1011,13 @@ export function githubCollabAction(
       };
     }
 
-    const reb = runGit(workspaceDir, ['rebase', `${syncRemote}/${targetBase}`], 30000);
+    const reb = await runProcessAsync('git', ['rebase', `${syncRemote}/${targetBase}`], {
+      cwd: workspaceDir,
+      timeoutMs: 30000,
+      log,
+      signal,
+      onChild,
+    });
     if (reb.status !== 0) {
       runGit(workspaceDir, ['rebase', '--abort']);
       return {
@@ -872,9 +1039,9 @@ export function githubCollabAction(
 
 /**
  * Creates or uses a safe feature branch, commits changes (after secret scan), pushes to `origin`,
- * and opens either a Draft or Ready-for-Review Pull Request (targeting `upstream` or `origin`).
+ * and opens (or updates an existing) Draft or Ready-for-Review Pull Request asynchronously.
  */
-export function createPullRequest(
+export async function createPullRequest(
   workspaceDir,
   {
     branchName = '',
@@ -884,6 +1051,9 @@ export function createPullRequest(
     commitMessage = '',
     prTitle = '',
     prBody = '',
+    log = null,
+    signal = null,
+    onChild = null,
   } = {},
 ) {
   const scan = scanWorkspaceSecrets(workspaceDir);
@@ -921,6 +1091,25 @@ export function createPullRequest(
   const onDefaultBranch =
     snap.branch === resolvedBase || snap.branch === 'main' || snap.branch === 'master';
 
+  // Guard against creating/pushing an empty orphan branch when there are no uncommitted edits
+  // and no commits ahead of baseBranch.
+  const statusBefore = runGit(workspaceDir, ['status', '--porcelain']);
+  const hasDirtyChanges = Boolean(statusBefore.status === 0 && statusBefore.stdout.trim());
+  let commitsAheadOfBase = 0;
+  for (const baseRef of [`origin/${resolvedBase}`, resolvedBase]) {
+    const revRes = runGit(workspaceDir, ['rev-list', '--count', `${baseRef}..HEAD`]);
+    if (revRes.status === 0) {
+      commitsAheadOfBase = Number(revRes.stdout.trim()) || 0;
+      break;
+    }
+  }
+  if (!hasDirtyChanges && commitsAheadOfBase === 0) {
+    return {
+      ok: false,
+      error: `No uncommitted changes or commits ahead of "${resolvedBase}" to include in a Pull Request.`,
+    };
+  }
+
   let activeBranch = snap.branch;
   const requestedBranch = String(branchName || '').trim();
 
@@ -953,7 +1142,13 @@ export function createPullRequest(
     }
   }
 
-  const push = runGit(workspaceDir, ['push', '-u', 'origin', activeBranch], 45000);
+  const push = await runProcessAsync('git', ['push', '-u', 'origin', activeBranch], {
+    cwd: workspaceDir,
+    timeoutMs: 45000,
+    log,
+    signal,
+    onChild,
+  });
   if (push.status !== 0) {
     const stderr = String(push.stderr || '');
     if (/403|denied|permission/i.test(stderr)) {
@@ -964,6 +1159,42 @@ export function createPullRequest(
       };
     }
     return { ok: false, error: stderr || 'Failed to push branch to origin.' };
+  }
+
+  // Determine exact target repo slug (`upstream` vs `origin`)
+  const upstreamSlug = parseGithubRepoSlug(snap.upstreamUrl);
+  const originSlug = parseGithubRepoSlug(snap.remoteUrl);
+  const targetingUpstream = Boolean(upstreamSlug && targetRepo !== 'origin');
+  const targetSlug = targetingUpstream ? upstreamSlug : originSlug;
+  const forkOwner = originSlug.split('/')[0] || gh.login;
+  const headSpec = targetingUpstream && forkOwner ? `${forkOwner}:${activeBranch}` : activeBranch;
+
+  // Check if an open PR already exists for this branch after pushing new commits
+  const viewArgs = ['pr', 'view', headSpec, '--json', 'url'];
+  if (targetSlug) viewArgs.push('--repo', targetSlug);
+  const existingView = await runProcessAsync('gh', viewArgs, {
+    cwd: workspaceDir,
+    env: buildChildEnv(),
+    timeoutMs: 15000,
+    signal,
+    onChild,
+  });
+  if (existingView.status === 0 && existingView.stdout.trim()) {
+    try {
+      const parsed = JSON.parse(existingView.stdout.trim());
+      if (parsed?.url) {
+        return {
+          ok: true,
+          existing: true,
+          draft: draft !== false,
+          branch: activeBranch,
+          baseBranch: resolvedBase,
+          prUrl: String(parsed.url),
+        };
+      }
+    } catch {
+      // fall through to pr create
+    }
   }
 
   const title = String(prTitle || commitMessage || activeBranch).trim();
@@ -977,25 +1208,35 @@ export function createPullRequest(
   }
   ghArgs.push('--base', resolvedBase, '--title', title, '--body', body);
 
-  // When working in a fork (`upstream` exists), target upstream unless user explicitly picked `origin`
-  const upstreamSlug = parseGithubRepoSlug(snap.upstreamUrl);
-  const originSlug = parseGithubRepoSlug(snap.remoteUrl);
-  if (upstreamSlug && targetRepo !== 'origin') {
-    ghArgs.push('--repo', upstreamSlug);
-    const forkOwner = originSlug.split('/')[0] || gh.login;
-    if (forkOwner) {
-      ghArgs.push('--head', `${forkOwner}:${activeBranch}`);
-    }
+  if (targetSlug) {
+    ghArgs.push('--repo', targetSlug);
+  }
+  if (targetingUpstream && forkOwner) {
+    ghArgs.push('--head', `${forkOwner}:${activeBranch}`);
   }
 
-  const prRes = spawnSync('gh', ghArgs, {
+  const prRes = await runProcessAsync('gh', ghArgs, {
     cwd: workspaceDir,
     env: buildChildEnv(),
-    encoding: 'utf8',
-    timeout: 30000,
+    timeoutMs: 30000,
+    log,
+    signal,
+    onChild,
   });
 
   if (prRes.status !== 0) {
+    const combinedErr = `${prRes.stderr || ''}\n${prRes.stdout || ''}`;
+    const existingUrlMatch = combinedErr.match(/https:\/\/github\.com\/[^\s]+\/pull\/\d+/i);
+    if (/already exists/i.test(combinedErr) && existingUrlMatch) {
+      return {
+        ok: true,
+        existing: true,
+        draft: draft !== false,
+        branch: activeBranch,
+        baseBranch: resolvedBase,
+        prUrl: existingUrlMatch[0],
+      };
+    }
     return {
       ok: false,
       error: prRes.stderr || prRes.stdout || 'gh pr create failed.',
@@ -1005,6 +1246,7 @@ export function createPullRequest(
   const prUrl = prRes.stdout.trim().split(/\r?\n/).pop() || '';
   return {
     ok: true,
+    existing: false,
     draft: draft !== false,
     branch: activeBranch,
     baseBranch: resolvedBase,
@@ -1012,7 +1254,7 @@ export function createPullRequest(
   };
 }
 
-export function createBranchAndDraftPr(workspaceDir, opts = {}) {
+export async function createBranchAndDraftPr(workspaceDir, opts = {}) {
   return createPullRequest(workspaceDir, { ...opts, draft: true });
 }
 
@@ -1054,7 +1296,12 @@ export function normalizeCloneRepoUrl(rawUrl) {
 /**
  * Safely clones a Git repository into `<parentDir>/<folderName>` (or opens it if already cloned there).
  */
-export function cloneGitRepository(rawRepoUrl, parentDir, customFolderName = '') {
+export async function cloneGitRepository(
+  rawRepoUrl,
+  parentDir,
+  customFolderName = '',
+  { log = null, signal = null, onChild = null } = {},
+) {
   const parsed = normalizeCloneRepoUrl(rawRepoUrl);
   if (!parsed.ok) {
     return { ok: false, targetDir: '', error: parsed.error };
@@ -1085,11 +1332,13 @@ export function cloneGitRepository(rawRepoUrl, parentDir, customFolderName = '')
     };
   }
 
-  const res = spawnSync('git', ['clone', '--', parsed.url, targetDir], {
+  const res = await runProcessAsync('git', ['clone', '--', parsed.url, targetDir], {
     cwd: parentDir,
     env: buildChildEnv(),
-    encoding: 'utf8',
-    timeout: 120000,
+    timeoutMs: 120000,
+    log,
+    signal,
+    onChild,
   });
 
   if (res.status !== 0) {

@@ -792,7 +792,6 @@ export function readProjectConfigFile(workspaceDir) {
  */
 export function writeProjectConfigFile(workspaceDir, config) {
   const clean = {
-    $schema: 'https://raw.githubusercontent.com/rbaccaro/pipegravity/main/plugin.json',
     projectName: String(config.projectName || '').trim() || undefined,
     devCommand: String(config.devCommand || '').trim() || undefined,
     devPort: Number(config.devPort) || undefined,
@@ -1105,7 +1104,8 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     } else if (scripts['deploy:preview']) {
       autoDeployStage = formatRunScript(pm, 'deploy:preview');
     } else if (ecosystem.cloud.firebase.hasHosting) {
-      autoDeployStage = 'npx -y firebase-tools hosting:channel:deploy preview';
+      const fbStage = 'npx -y firebase-tools hosting:channel:deploy preview --non-interactive';
+      autoDeployStage = scripts.build ? `${formatRunScript(pm, 'build')} && ${fbStage}` : fbStage;
     }
 
     if (scripts['deploy:stage:fast']) {
@@ -1123,7 +1123,8 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     } else if (scripts.deploy) {
       autoDeployProd = formatRunScript(pm, 'deploy');
     } else if (ecosystem.cloud.firebase.hasHosting) {
-      autoDeployProd = 'npx -y firebase-tools deploy --only hosting';
+      const fbProd = 'npx -y firebase-tools deploy --only hosting --non-interactive';
+      autoDeployProd = scripts.build ? `${formatRunScript(pm, 'build')} && ${fbProd}` : fbProd;
     }
 
     if (scripts['rollback:prod']) {
@@ -1144,8 +1145,8 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     autoFullVerify = 'cargo test && cargo build';
   } else if (ecosystem.cloud.firebase.hasHosting) {
     // Even a static HTML site with firebase.json gets instant Firebase Hosting Preview & Prod!
-    autoDeployStage = 'npx -y firebase-tools hosting:channel:deploy preview';
-    autoDeployProd = 'npx -y firebase-tools deploy --only hosting';
+    autoDeployStage = 'npx -y firebase-tools hosting:channel:deploy preview --non-interactive';
+    autoDeployProd = 'npx -y firebase-tools deploy --only hosting --non-interactive';
   }
 
   const inferredStageUrl = inferUrlFromScripts(
@@ -1187,16 +1188,19 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
 
   const baseBranch = String(mergedOverrides.baseBranch || '').trim() || 'main';
 
+  const pickGate = (key, fallback) =>
+    mergedOverrides.gates?.[key] !== undefined ? mergedOverrides.gates[key] : fallback;
+
   const resolvedGates = {
-    fastCheck: mergedOverrides.gates?.fastCheck || autoFastCheck,
-    fullVerify: mergedOverrides.gates?.fullVerify || autoFullVerify,
-    e2eTest: mergedOverrides.gates?.e2eTest || autoE2eTest,
-    deployStage: mergedOverrides.gates?.deployStage || autoDeployStage,
-    deployStageFast: mergedOverrides.gates?.deployStageFast || autoDeployStageFast,
-    stageE2e: mergedOverrides.gates?.stageE2e || autoStageE2e,
-    gitSync: mergedOverrides.gates?.gitSync || autoGitSync,
-    deployProd: mergedOverrides.gates?.deployProd || autoDeployProd,
-    rollbackProd: mergedOverrides.gates?.rollbackProd || autoRollbackProd,
+    fastCheck: pickGate('fastCheck', autoFastCheck),
+    fullVerify: pickGate('fullVerify', autoFullVerify),
+    e2eTest: pickGate('e2eTest', autoE2eTest),
+    deployStage: pickGate('deployStage', autoDeployStage),
+    deployStageFast: pickGate('deployStageFast', autoDeployStageFast),
+    stageE2e: pickGate('stageE2e', autoStageE2e),
+    gitSync: pickGate('gitSync', autoGitSync),
+    deployProd: pickGate('deployProd', autoDeployProd),
+    rollbackProd: pickGate('rollbackProd', autoRollbackProd),
   };
 
   if (ecosystem.cloud.activeProvider === 'none' && (resolvedGates.deployProd || resolvedGates.deployStage)) {
