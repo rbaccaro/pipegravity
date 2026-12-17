@@ -15,7 +15,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.2.6' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.2.7' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -44,14 +44,11 @@ const SCOPE_TAGLINES: Record<SettingsScope, string> = {
 let snapshot: PipeGravitySnapshot | null = null;
 let pinnedWorkspace = '';
 let loadedWorkspace = '';
-let lastSeenWorkspaceEpoch = 0;
-let epochSwitchInFlight = false;
 let newProjectNameDraft = '';
 let newProjectParentDraft = '';
 let existingFolderDraft = '';
 let manualFolderOverlayMode: 'choose' | 'create' | null = null;
 let welcomeTab: 'create' | 'open' = 'create';
-let awaitingChatWorkspaceBind = false;
 let folderBrowserTarget: 'open_existing' | 'new_parent' | null = null;
 let folderBrowserData: BrowseFoldersResult | null = null;
 let folderBrowserLoading = false;
@@ -897,7 +894,6 @@ function renderUnboundProjectOverlay() {
       newProjectNameDraft = '';
       manualFolderOverlayMode = null;
       folderBrowserTarget = null;
-      awaitingChatWorkspaceBind = false;
       applySnapshot(createdSnap, { allowWorkspaceSwitch: true });
       ensureSettingsDraft(true);
       showToast(`Created ${formatDisplayProjectName(createdSnap.stack.projectName)}!`);
@@ -924,7 +920,6 @@ function renderUnboundProjectOverlay() {
   });
 
   document.getElementById('btn-ask-chat-folder')?.addEventListener('click', () => {
-    awaitingChatWorkspaceBind = true;
     void sendPromptToAgent(
       'Please connect PipeGravity to this conversation\'s active workspace folder by calling `open_pipegravity` with `workspacePath`.',
       'Asked chat to connect this window\'s project folder.',
@@ -999,7 +994,6 @@ async function switchWorkspaceFromUi(targetWorkspace: string) {
     const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot;
     manualFolderOverlayMode = null;
     folderBrowserTarget = null;
-    awaitingChatWorkspaceBind = false;
     applySnapshot(nextSnap, { allowWorkspaceSwitch: true });
     ensureSettingsDraft(true);
     showToast(`Switched to ${formatDisplayProjectName(nextSnap.stack.projectName)}`);
@@ -2465,7 +2459,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:13px;height:13px;"></span>
           <strong style="font-size:13.5px;">PipeGravity</strong>
-          <span class="pg-badge">v0.2.6</span>
+          <span class="pg-badge">v0.2.7</span>
         </div>
         <span class="pg-badge success">AGPL-3.0-only</span>
       </div>
@@ -2674,53 +2668,14 @@ function applySnapshot(
   next: PipeGravitySnapshot,
   opts: { allowWorkspaceSwitch?: boolean } = {},
 ) {
-  const nextEpoch = next.workspaceEpoch ?? 0;
-  const epochAdvanced = snapshot !== null && nextEpoch > lastSeenWorkspaceEpoch;
-  const currentlyUnbound =
-    !pinnedWorkspace ||
-    snapshot?.workspaceState === 'needs_project_folder' ||
-    awaitingChatWorkspaceBind;
-
-  if (
-    !opts.allowWorkspaceSwitch &&
-    currentlyUnbound &&
-    epochAdvanced &&
-    next.activeWorkspace &&
-    !epochSwitchInFlight
-  ) {
-    lastSeenWorkspaceEpoch = nextEpoch;
-    epochSwitchInFlight = true;
-    void app
-      .callServerTool({
-        name: 'app_get_status',
-        arguments: { workspacePath: next.activeWorkspace, passive: false },
-      })
-      .then((res) => {
-        if (res.structuredContent) {
-          manualFolderOverlayMode = null;
-          folderBrowserTarget = null;
-          awaitingChatWorkspaceBind = false;
-          applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot, {
-            allowWorkspaceSwitch: true,
-          });
-        }
-      })
-      .finally(() => {
-        epochSwitchInFlight = false;
-      });
-    return;
-  }
-
-  if (nextEpoch > lastSeenWorkspaceEpoch) {
-    lastSeenWorkspaceEpoch = nextEpoch;
-  }
-
+  // Strict per-window isolation: a Side Pane ONLY switches workspaces on explicit local actions
+  // (`ontoolresult` for this conversation, `app_set_workspace`, `app_create_project`, or rename healing).
   if (opts.allowWorkspaceSwitch && next.workspace) {
     manualFolderOverlayMode = null;
     folderBrowserTarget = null;
-    awaitingChatWorkspaceBind = false;
   }
 
+  const currentlyUnbound = !pinnedWorkspace || snapshot?.workspaceState === 'needs_project_folder';
   const canSwitchWorkspace =
     opts.allowWorkspaceSwitch === true ||
     currentlyUnbound ||
@@ -2799,6 +2754,10 @@ function ensurePollingMode() {
   const running = snapshot?.currentRun?.status === 'running';
   const startingPreview = Boolean(snapshot?.preview.starting && !snapshot?.preview.running);
   const intervalMs = running ? 900 : startingPreview ? 1500 : 6000;
+
+  if (!pinnedWorkspace) {
+    return;
+  }
 
   pollTimer = window.setInterval(async () => {
     try {

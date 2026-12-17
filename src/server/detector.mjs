@@ -26,7 +26,23 @@ export function getStateFilePath(env = process.env) {
   } catch {
     // fallback to tmpdir
   }
-  return path.join(os.tmpdir(), 'pipegravity-state.json');
+  let userSlug = 'user';
+  try {
+    const u = os.userInfo();
+    userSlug = String(typeof u.uid === 'number' && u.uid >= 0 ? u.uid : u.username || 'user').replace(
+      /[^A-Za-z0-9_-]+/g,
+      '_',
+    );
+  } catch {
+    userSlug = 'user';
+  }
+  const userTmpDir = path.join(os.tmpdir(), `pipegravity-${userSlug}`);
+  try {
+    fs.mkdirSync(userTmpDir, { recursive: true, mode: 0o700 });
+  } catch {
+    // ignore
+  }
+  return path.join(userTmpDir, 'pipegravity-state.json');
 }
 
 export function loadPersistedState(stateFilePath = getStateFilePath()) {
@@ -64,15 +80,17 @@ export function loadPersistedState(stateFilePath = getStateFilePath()) {
 export function savePersistedState(state, stateFilePath = getStateFilePath()) {
   try {
     const dir = path.dirname(stateFilePath);
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(stateFilePath, JSON.stringify(state, null, 2), 'utf8');
-  } catch {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmpFile = `${stateFilePath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpFile, stateFilePath);
     try {
-      const fallback = path.join(os.tmpdir(), 'pipegravity-state.json');
-      fs.writeFileSync(fallback, JSON.stringify(state, null, 2), 'utf8');
+      fs.chmodSync(stateFilePath, 0o600);
     } catch {
-      // ignore
+      // Windows / restricted fs
     }
+  } catch {
+    // non-fatal
   }
 }
 

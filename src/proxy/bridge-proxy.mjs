@@ -339,7 +339,9 @@ function escapeStandbyHtml(str) {
 }
 
 export function buildStandbyHtml(targetPort, context = {}) {
-  const projName = escapeStandbyHtml(context?.projectName || 'Your Project');
+  const rawName = String(context?.projectName || 'Your Project').trim();
+  const normalizedName = rawName.toLowerCase() === 'pipegravity' ? 'PipeGravity' : rawName;
+  const projName = escapeStandbyHtml(normalizedName);
   const framework = String(context?.framework || 'custom');
   const isStarter = framework === 'starter';
   const isPluginRepo = Boolean(context?.isPluginRepo);
@@ -385,7 +387,7 @@ export function buildStandbyHtml(targetPort, context = {}) {
   <div class="card">
     <span class="pill">✓ MCP Plugin / CLI Repository</span>
     <h2>${projName}</h2>
-    <p>This repository builds a plugin/CLI rather than a browser web server. Click <strong>Publish</strong> in the top right to view OpenSpec tasks, run Lint &amp; Vitest checks, or sync with GitHub.</p>
+    <p>This repository builds a plugin/CLI rather than a browser web server. Open <strong>Settings (⚙)</strong> in the top left to view OpenSpec tasks, run Lint &amp; Vitest checks, or sync with GitHub.</p>
   </div>
   ${buildBridgeClientScript()}
 </body>
