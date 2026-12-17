@@ -900,4 +900,62 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(browseData.entries.some((e) => e.name === 'Civic.Center-OS' && e.isProject)).toBe(true);
     expect(browseData.entries.some((e) => e.name === 'PipeGravity' && e.isPluginRepo)).toBe(true);
   });
+
+  it('clones a repository via app_clone_repo and binds the cloned project cleanly', async () => {
+    const srcRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-mcp-clone-src-'));
+    const parentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-mcp-clone-dest-'));
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-mcp-clone-state-'));
+    tempDirs.push(srcRepo, parentDir, stateDir);
+
+    fs.writeFileSync(path.join(srcRepo, 'index.html'), '<!doctype html><h1>Cloned via MCP</h1>');
+    const client = new StdioMcpClient({ PLUGIN_DATA: stateDir });
+    clients.push(client);
+
+    await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'antigravity-clone-test', version: '1.0.0' },
+    });
+
+    // Initialize source repo via app_init_git
+    const initResp = await client.request('tools/call', {
+      name: 'app_init_git',
+      arguments: {
+        workspacePath: srcRepo,
+        userName: 'MCP Cloner',
+        userEmail: 'cloner@example.com',
+        createGitignore: false,
+      },
+    });
+    expect((initResp.result as { isError: boolean }).isError).toBe(false);
+
+    // Clone via app_clone_repo
+    const cloneResp = await client.request('tools/call', {
+      name: 'app_clone_repo',
+      arguments: {
+        repoUrl: pathToFileURL(srcRepo).href,
+        parentDir,
+        folderName: 'cloned-mcp-site',
+      },
+    });
+    expect((cloneResp.result as { isError: boolean }).isError).toBe(false);
+    const cloneSnap = (
+      cloneResp.result as {
+        structuredContent: {
+          workspace: string;
+          workspaceState: string;
+          git: { isRepo: boolean };
+          stack: { framework: string };
+        };
+      }
+    ).structuredContent;
+    expect(cloneSnap.workspaceState).toBe('bound');
+    expect(cloneSnap.workspace).toBe(fs.realpathSync(path.join(parentDir, 'cloned-mcp-site')));
+    expect(cloneSnap.git.isRepo).toBe(true);
+    expect(cloneSnap.stack.framework).toBe('static');
+
+    // Verify bundled UI includes app_clone_repo action
+    const uiHtml = fs.readFileSync(path.join(REPO_ROOT, 'ui', 'app.html'), 'utf8');
+    expect(uiHtml).toContain('app_clone_repo');
+  });
 });

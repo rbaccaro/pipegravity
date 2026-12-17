@@ -36,6 +36,7 @@ import {
 } from './diagnostics.mjs';
 import { initEnvFromExample, runEnvDoctor } from './env-doctor.mjs';
 import {
+  cloneGitRepository,
   createBranchAndDraftPr,
   createPullRequest,
   executeGitSync,
@@ -74,7 +75,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.2.7';
+const SERVER_VERSION = '0.2.8';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -667,6 +668,23 @@ const TOOLS = [
         dirPath: { type: 'string' },
         workspacePath: { type: 'string' },
       },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_clone_repo',
+    title: 'Clone Git Repository',
+    description:
+      'Clone a Git repository URL (or owner/repo shorthand) into a chosen parent folder and auto-start preview.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoUrl: { type: 'string' },
+        parentDir: { type: 'string' },
+        folderName: { type: 'string' },
+      },
+      required: ['repoUrl'],
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -1994,6 +2012,61 @@ async function handleToolCall(name, args = {}) {
     return {
       isError: false,
       content: [{ type: 'text', text: `Created new project at ${canonTarget}` }],
+      structuredContent: snap,
+    };
+  }
+
+  if (name === 'app_clone_repo') {
+    const repoUrl = String(args.repoUrl || '').trim();
+    const explicitParent = expandUserPath(args.parentDir);
+    const resolvedParent = explicitParent || detectSafeProjectsParentDir(persistedState) || '';
+    if (!resolvedParent) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: 'Choose a parent folder where the repository should be cloned first.',
+          },
+        ],
+      };
+    }
+
+    const absParent = path.resolve(resolvedParent);
+    if (isInstalledPluginCachePath(absParent) || absParent === path.parse(absParent).root) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'Please choose a normal projects directory inside your user folder.' }],
+      };
+    }
+    if (!isValidDirectory(absParent)) {
+      const grandParent = path.dirname(absParent);
+      if (!explicitParent || !isValidDirectory(grandParent)) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Parent folder "${absParent}" does not exist yet.` }],
+        };
+      }
+      fs.mkdirSync(absParent, { recursive: true });
+    }
+
+    const cloneRes = cloneGitRepository(repoUrl, absParent, String(args.folderName || ''));
+    if (!cloneRes.ok || !cloneRes.targetDir) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: cloneRes.error || 'Could not clone repository.' }],
+      };
+    }
+
+    const canonTarget = canonicalWorkspacePath(cloneRes.targetDir);
+    recordWorkspaceVisit(canonTarget, canonTarget);
+    savePersistedState(persistedState);
+    await maybeAutoStartPreview(canonTarget, { forceResetStop: true });
+
+    const snap = await buildSnapshot(canonTarget);
+    return {
+      isError: false,
+      content: [{ type: 'text', text: cloneRes.message || `Cloned repository into ${canonTarget}` }],
       structuredContent: snap,
     };
   }
