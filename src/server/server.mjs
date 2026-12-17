@@ -6,6 +6,11 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
+  loadProjectState,
+  migrateProjectStateFile,
+  saveProjectState,
+} from './project-store.mjs';
+import {
   CANDIDATE_BRIDGE_PORTS,
   createBridgeProxy,
 } from '../proxy/bridge-proxy.mjs';
@@ -69,7 +74,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.2.6';
+const SERVER_VERSION = '0.2.7';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -87,14 +92,13 @@ const envDefaultWorkspace =
   process.env.PIPEGRAVITY_WORKSPACE && isValidDirectory(process.env.PIPEGRAVITY_WORKSPACE)
     ? path.resolve(process.env.PIPEGRAVITY_WORKSPACE)
     : null;
-let lastFallbackWorkspace = envDefaultWorkspace;
-let workspaceEpoch = 0;
-let activeWorkspace = envDefaultWorkspace ? path.resolve(envDefaultWorkspace) : '';
 let mcpRoots = [];
 let clientSupportsRoots = false;
 let rpcReqSeq = 1;
 const pendingClientRequests = new Map();
 const pendingRootsWaiters = new Map();
+/** @type {Map<string, ReturnType<typeof loadProjectState>>} */
+const projectStateCache = new Map();
 
 /**
  * Strictly isolated per-workspace runtime state so multiple open Antigravity windows/projects
@@ -145,11 +149,21 @@ function getOrCreateWorkspaceSession(ws) {
   return session;
 }
 
-function bumpActiveWorkspace(ws) {
-  workspaceEpoch += 1;
-  activeWorkspace = ws;
-  lastFallbackWorkspace = ws;
-  return workspaceEpoch;
+function getProjectState(ws) {
+  const key = canonicalWorkspacePath(ws);
+  let state = projectStateCache.get(key);
+  if (!state) {
+    state = loadProjectState(key, persistedState);
+    projectStateCache.set(key, state);
+  }
+  return state;
+}
+
+function persistProjectState(ws, nextState) {
+  const key = canonicalWorkspacePath(ws);
+  const saved = saveProjectState(key, nextState);
+  projectStateCache.set(key, saved);
+  return saved;
 }
 
 function isExplicitPluginWorkspace(targetPath, explicitArg = null) {
@@ -217,21 +231,15 @@ function collectCategorizedRoots() {
 }
 
 /**
- * Resolves the target workspace for a single RPC request strictly within the current window/session:
+ * Resolves the target workspace for a single RPC request with strict per-window isolation:
  * - Explicit `args.workspacePath` always wins (with `~` expansion + sibling folder-rename healing).
+ * - NEVER falls back to another window's previously opened workspace (`lastFallbackWorkspace` removed!).
  * - When `args.workspacePath` is omitted (e.g. clicking `+ PipeGravity` in the Side Pane, which sends `{}`):
- *   - Prefers non-plugin app workspaces (`appRoots`): if exactly 1 app workspace is open, binds to it
- *     immediately (skipping sibling plugin repos when both are open).
- *   - If 0 non-plugin app roots exist AND exactly 1 valid IDE workspace root is open (e.g. working
- *     directly inside a plugin/CLI repo like `PipeGravity` itself), binds to it automatically so
- *     its `openspec/`, Git branches, and Checks are immediately detected!
- *   - If 0 valid roots exist (brand-new folderless chat) or 2+ app workspaces are open simultaneously
- *     (`!allowSessionFallback`), returns `{ unbound: true, openIdeRoots }`.
+ *   - Prefers non-plugin app workspaces (`appRoots`): if exactly 1 app workspace is open, binds to it.
+ *   - If 0 non-plugin app roots exist AND exactly 1 valid IDE workspace root is open, binds to it.
+ *   - Otherwise returns `{ unbound: true, openIdeRoots }` so no window ever overrides another project.
  */
-function resolveRequestWorkspaceInfo(
-  args = {},
-  { passive = false, allowSessionFallback = true } = {},
-) {
+function resolveRequestWorkspaceInfo(args = {}, { passive = false } = {}) {
   const rawArg = expandUserPath(typeof args?.workspacePath === 'string' ? args.workspacePath : '');
   if (rawArg) {
     if (isValidDirectory(rawArg)) {
@@ -245,7 +253,6 @@ function resolveRequestWorkspaceInfo(
       }
       const resolved = canonicalWorkspacePath(rawArg);
       if (!passive) {
-        lastFallbackWorkspace = resolved;
         recordWorkspaceVisit(resolved, resolved);
       }
       return { ws: resolved, healedFrom: null, unbound: false, openIdeRoots: [] };
@@ -253,8 +260,9 @@ function resolveRequestWorkspaceInfo(
     const healed = healRenamedWorkspacePath(rawArg, persistedState);
     if (healed && isValidDirectory(healed) && !isUnboundWorkspaceDir(healed)) {
       const resolved = canonicalWorkspacePath(healed);
+      migrateProjectStateFile(rawArg, resolved);
+      projectStateCache.delete(resolved);
       if (!passive) {
-        lastFallbackWorkspace = resolved;
         recordWorkspaceVisit(resolved, resolved);
       }
       return { ws: resolved, healedFrom: rawArg, unbound: false, openIdeRoots: [] };
@@ -276,20 +284,12 @@ function resolveRequestWorkspaceInfo(
   }
 
   if (appRoots.length > 1) {
-    if (!allowSessionFallback) {
-      return {
-        ws: canonicalWorkspacePath(os.homedir()),
-        healedFrom: null,
-        unbound: true,
-        openIdeRoots: appRoots,
-      };
-    }
-    const preferred =
-      lastFallbackWorkspace && appRoots.includes(lastFallbackWorkspace)
-        ? lastFallbackWorkspace
-        : appRoots[0];
-    if (!passive) recordWorkspaceVisit(preferred, preferred);
-    return { ws: preferred, healedFrom: null, unbound: false, openIdeRoots: appRoots };
+    return {
+      ws: canonicalWorkspacePath(os.homedir()),
+      healedFrom: null,
+      unbound: true,
+      openIdeRoots: appRoots,
+    };
   }
 
   if (allValidRoots.length === 1) {
@@ -312,18 +312,6 @@ function resolveRequestWorkspaceInfo(
     return { ws: resolved, healedFrom: null, unbound: false, openIdeRoots: [] };
   }
 
-  if (allowSessionFallback && lastFallbackWorkspace) {
-    let targetFb = lastFallbackWorkspace;
-    if (!isValidDirectory(targetFb)) {
-      targetFb = healRenamedWorkspacePath(targetFb, persistedState) || '';
-    }
-    if (targetFb && isValidDirectory(targetFb) && !isUnboundWorkspaceDir(targetFb)) {
-      const resolved = canonicalWorkspacePath(targetFb);
-      if (!passive) recordWorkspaceVisit(resolved);
-      return { ws: resolved, healedFrom: null, unbound: false, openIdeRoots: [] };
-    }
-  }
-
   return {
     ws: canonicalWorkspacePath(os.homedir()),
     healedFrom: null,
@@ -337,19 +325,26 @@ function resolveRequestWorkspace(args = {}, options = {}) {
 }
 
 function getWorkspaceOverrides(ws) {
-  return persistedState.workspaceOverrides[ws] || {};
+  return getProjectState(ws).overrides || {};
 }
 
 function hasWorkspaceOverrides(ws) {
-  const ov = persistedState.workspaceOverrides[ws];
+  const ov = getProjectState(ws).overrides;
   return Boolean(ov && Object.keys(ov).length > 0);
 }
 
-function getWorkspaceSteps(ws) {
-  if (!persistedState.stepHistory[ws]) {
-    persistedState.stepHistory[ws] = {};
-  }
-  return persistedState.stepHistory[ws];
+function getWorkspaceAutoHeal(ws) {
+  return Boolean(getProjectState(ws).autoHeal);
+}
+
+function getWorkspaceStepsReadOnly(ws) {
+  return { ...(getProjectState(ws).stepHistory || {}) };
+}
+
+function setWorkspaceStepRecord(ws, key, record) {
+  const pState = getProjectState(ws);
+  pState.stepHistory = { ...(pState.stepHistory || {}), [key]: record };
+  persistProjectState(ws, pState);
 }
 
 function getEffectiveDevPort(session, stack) {
@@ -994,13 +989,11 @@ async function buildSnapshot(ws, extra = {}) {
       workspaceState: 'needs_project_folder',
       suggestedParentDir,
       openIdeProjects,
-      workspaceEpoch,
-      activeWorkspace,
       isPluginRepo: false,
       candidateWorkspaces: [],
       candidateProjects: [],
       hasLocalOverrides: false,
-      autoHeal: Boolean(persistedState.autoHeal),
+      autoHeal: false,
       pluginRoot: PLUGIN_ROOT,
       upstreamContribDir: resolveUpstreamContribDir(PLUGIN_ROOT),
       upstreamRepoUrl: UPSTREAM_REPO_URL,
@@ -1117,8 +1110,6 @@ async function buildSnapshot(ws, extra = {}) {
     workspace: ws,
     workspaceState: 'bound',
     suggestedParentDir: detectSafeProjectsParentDir(persistedState),
-    workspaceEpoch,
-    activeWorkspace: activeWorkspace || ws,
     isPluginRepo: pluginRepo,
     // Strictly 1-window = 1-project: never expose other open projects inside a bound window!
     candidateWorkspaces: [ws],
@@ -1130,7 +1121,7 @@ async function buildSnapshot(ws, extra = {}) {
       },
     ],
     hasLocalOverrides: hasWorkspaceOverrides(ws),
-    autoHeal: Boolean(persistedState.autoHeal),
+    autoHeal: getWorkspaceAutoHeal(ws),
     pluginRoot: PLUGIN_ROOT,
     upstreamContribDir: resolveUpstreamContribDir(PLUGIN_ROOT),
     upstreamRepoUrl: UPSTREAM_REPO_URL,
@@ -1161,7 +1152,7 @@ async function buildSnapshot(ws, extra = {}) {
       startupError: !devListening ? session.previewStartupError : '',
     },
     envDoctor: envSummary,
-    steps: { ...(persistedState.stepHistory[ws] || {}) },
+    steps: getWorkspaceStepsReadOnly(ws),
     currentRun: session.currentRun ? { ...session.currentRun } : null,
     ...extra,
   };
@@ -1397,15 +1388,17 @@ async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {
   const ws = resolveRequestWorkspace(targetWsArg, { passive: false });
   const session = getOrCreateWorkspaceSession(ws);
   if (fromChat || switchedWorkspace) {
-    bumpActiveWorkspace(ws);
     recordWorkspaceVisit(ws, ws);
   }
 
+  const pState = getProjectState(ws);
   if (typeof args.autoHeal === 'boolean') {
-    persistedState.autoHeal = args.autoHeal;
+    pState.autoHeal = args.autoHeal;
   }
 
   if (args.resetOverrides === true) {
+    pState.overrides = {};
+    persistProjectState(ws, pState);
     delete persistedState.workspaceOverrides[ws];
     savePersistedState(persistedState);
     const snap = await buildSnapshot(ws);
@@ -1421,7 +1414,7 @@ async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {
     };
   }
 
-  const prev = getWorkspaceOverrides(ws);
+  const prev = pState.overrides || {};
   const prevStack = detectWorkspaceStack(ws, prev);
   const wasManagedForWs = Boolean(session.previewChild || session.staticPreviewServer);
   const nextOverrides = {
@@ -1438,7 +1431,8 @@ async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {
     },
   };
 
-  persistedState.workspaceOverrides[ws] = nextOverrides;
+  pState.overrides = nextOverrides;
+  persistProjectState(ws, pState);
   savePersistedState(persistedState);
 
   const mergedStack = detectWorkspaceStack(ws, nextOverrides);
@@ -1525,7 +1519,6 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
 
   const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
   const openspec = inspectOpenSpec(ws);
-  const stepsMap = getWorkspaceSteps(ws);
   const startedAt = Date.now();
   const runId = `${stepName}-${startedAt}`;
 
@@ -1540,7 +1533,7 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
       startedAt,
       logTail: '',
     };
-    stepsMap[def.recordKey] = { status: 'running' };
+    setWorkspaceStepRecord(ws, def.recordKey, { status: 'running' });
 
     const syncRes = executeGitSync(ws, commitMessage, (chunk) => {
       if (session.currentRun && session.currentRun.runId === runId) {
@@ -1558,12 +1551,11 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
       1000
     ).toFixed(1)}s]\n`.slice(-28000);
 
-    stepsMap[def.recordKey] = {
+    setWorkspaceStepRecord(ws, def.recordKey, {
       status,
       durationMs: finishedAt - startedAt,
       finishedAt: new Date(finishedAt).toISOString(),
-    };
-    savePersistedState(persistedState);
+    });
 
     const snap = await buildSnapshot(ws);
     return {
@@ -1598,11 +1590,11 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
         exitCode: 2,
         logTail: `[SECRET SCANNER BLOCKED SYNC]\n${msg}\n`,
       };
-      stepsMap[def.recordKey] = {
+      setWorkspaceStepRecord(ws, def.recordKey, {
         status: 'failed',
         durationMs: finishedAt - startedAt,
         finishedAt: new Date(finishedAt).toISOString(),
-      };
+      });
       savePersistedState(persistedState);
       const snap = await buildSnapshot(ws);
       return {
@@ -1649,7 +1641,7 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
     startedAt,
     logTail: initialLog,
   };
-  stepsMap[def.recordKey] = { status: 'running' };
+  setWorkspaceStepRecord(ws, def.recordKey, { status: 'running' });
 
   const extraEnv = {};
   if (stepName === 'git_sync' && commitMessage) {
@@ -1687,12 +1679,11 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
     session.currentRun.logTail = `${session.currentRun.logTail}\nProcess error: ${err.message}\n`.slice(
       -28000,
     );
-    stepsMap[def.recordKey] = {
+    setWorkspaceStepRecord(ws, def.recordKey, {
       status: 'failed',
       durationMs: finishedAt - startedAt,
       finishedAt: new Date(finishedAt).toISOString(),
-    };
-    savePersistedState(persistedState);
+    });
     session.activeChild = null;
   });
 
@@ -1708,15 +1699,18 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
       code ?? signal ?? 0
     } · ${((finishedAt - startedAt) / 1000).toFixed(1)}s]\n`.slice(-28000);
 
-    // Auto-capture deployed Stage / Production URLs from Firebase, Cloud Run, Vercel, Cloudflare, etc.
+    // Auto-capture deployed Stage / Production URLs strictly into THIS project's isolated state
     if (nextStatus === 'passed') {
       const detectedUrl = extractDeployedUrlFromLog(session.currentRun.logTail);
       if (detectedUrl) {
-        const ov = getWorkspaceOverrides(ws);
+        const pState = getProjectState(ws);
+        const ov = pState.overrides || {};
         if ((stepName === 'deploy_stage' || stepName === 'deploy_stage_fast') && !stack.stageUrl) {
-          persistedState.workspaceOverrides[ws] = { ...ov, stageUrl: detectedUrl };
+          pState.overrides = { ...ov, stageUrl: detectedUrl };
+          persistProjectState(ws, pState);
         } else if (stepName === 'deploy_prod' && !stack.prodUrl) {
-          persistedState.workspaceOverrides[ws] = { ...ov, prodUrl: detectedUrl };
+          pState.overrides = { ...ov, prodUrl: detectedUrl };
+          persistProjectState(ws, pState);
         }
       }
     } else if (nextStatus === 'failed') {
@@ -1731,12 +1725,11 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
       });
     }
 
-    stepsMap[def.recordKey] = {
+    setWorkspaceStepRecord(ws, def.recordKey, {
       status: nextStatus,
       durationMs: finishedAt - startedAt,
       finishedAt: new Date(finishedAt).toISOString(),
-    };
-    savePersistedState(persistedState);
+    });
     session.activeChild = null;
   });
 
@@ -1770,10 +1763,8 @@ async function handleToolCall(name, args = {}) {
     }
     const { ws, healedFrom, unbound, openIdeRoots } = resolveRequestWorkspaceInfo(args, {
       passive: false,
-      allowSessionFallback: false,
     });
     if (!unbound) {
-      bumpActiveWorkspace(ws);
       savePersistedState(persistedState);
       await maybeAutoStartPreview(ws, { forceResetStop: true });
     }
@@ -1829,7 +1820,6 @@ async function handleToolCall(name, args = {}) {
     const isPassive = Boolean(args.passive);
     const { ws, healedFrom, unbound, openIdeRoots } = resolveRequestWorkspaceInfo(args, {
       passive: isPassive,
-      allowSessionFallback: !clientSupportsRoots,
     });
     if (!unbound) {
       const session = getOrCreateWorkspaceSession(ws);
@@ -1881,7 +1871,10 @@ async function handleToolCall(name, args = {}) {
       };
     }
     const resolved = canonicalWorkspacePath(validTarget);
-    bumpActiveWorkspace(resolved);
+    if (resolved !== candidate) {
+      migrateProjectStateFile(candidate, resolved);
+      projectStateCache.delete(resolved);
+    }
     recordWorkspaceVisit(resolved, resolved);
     savePersistedState(persistedState);
     await maybeAutoStartPreview(resolved, { forceResetStop: true });
@@ -1993,7 +1986,6 @@ async function handleToolCall(name, args = {}) {
     });
 
     const canonTarget = canonicalWorkspacePath(targetDir);
-    bumpActiveWorkspace(canonTarget);
     recordWorkspaceVisit(canonTarget, canonTarget);
     savePersistedState(persistedState);
     await maybeAutoStartPreview(canonTarget, { forceResetStop: true });
@@ -2314,7 +2306,7 @@ function handleClientResponse(msg) {
     }
     if (resolvedRoots.length > 0) {
       mcpRoots = resolvedRoots;
-      if (!envDefaultWorkspace && !lastFallbackWorkspace) {
+      if (!envDefaultWorkspace) {
         recordWorkspaceVisit(resolvedRoots[0]);
         savePersistedState(persistedState);
       }

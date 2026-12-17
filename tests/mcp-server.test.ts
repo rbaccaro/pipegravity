@@ -329,7 +329,7 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     // Start 1-click built-in static preview server and fetch proxied HTML with injected bridge
     const startResp = await client.request('tools/call', {
       name: 'app_toggle_preview',
-      arguments: { action: 'start' },
+      arguments: { workspacePath: staticWs, action: 'start' },
     });
     const startSnap = (startResp.result as {
       isError: boolean;
@@ -347,6 +347,7 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     const initGitResp = await client.request('tools/call', {
       name: 'app_init_git',
       arguments: {
+        workspacePath: staticWs,
         userName: 'New Builder',
         userEmail: 'newbuilder@example.com',
         createGitignore: true,
@@ -431,7 +432,7 @@ describe('MCP Stdio Server End-to-End Integration', () => {
       // Verify initial external server is detected (`running: true`, `managedByPlugin: false`)
       const beforeResp = await client.request('tools/call', {
         name: 'app_get_status',
-        arguments: {},
+        arguments: { workspacePath: appWs },
       });
       const beforeSnap = (beforeResp.result as {
         structuredContent: {
@@ -445,7 +446,7 @@ describe('MCP Stdio Server End-to-End Integration', () => {
       // Explicit restart reclaims `testPort` from external process and launches `v2-restarted`
       const restartResp = await client.request('tools/call', {
         name: 'app_toggle_preview',
-        arguments: { action: 'restart' },
+        arguments: { workspacePath: appWs, action: 'restart' },
       });
       const restartSnap = (restartResp.result as {
         isError: boolean;
@@ -461,7 +462,7 @@ describe('MCP Stdio Server End-to-End Integration', () => {
       // Stop cleans up managed server
       await client.request('tools/call', {
         name: 'app_toggle_preview',
-        arguments: { action: 'stop' },
+        arguments: { workspacePath: appWs, action: 'stop' },
       });
     } finally {
       try {
@@ -645,7 +646,7 @@ describe('MCP Stdio Server End-to-End Integration', () => {
         structuredContent: {
           workspace: string;
           workspaceState: string;
-          workspaceEpoch: number;
+          autoHeal: boolean;
           git: { isRepo: boolean };
           preview: { running: boolean; bridgeUrl: string };
         };
@@ -653,32 +654,47 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     ).structuredContent;
     expect((createdResp.result as { isError: boolean }).isError).toBe(false);
     expect(createdSnap.workspaceState).toBe('bound');
-    expect(createdSnap.workspaceEpoch).toBe(1);
+    expect(createdSnap.autoHeal).toBe(false);
     expect(createdSnap.git.isRepo).toBe(true);
     expect(createdSnap.preview.running).toBe(true);
     expect(await (await fetch(createdSnap.preview.bridgeUrl)).text()).toContain('Bakery App');
 
-    // 3. Chat configures oldAppTwo -> bumps workspaceEpoch = 2 and updates lastWorkspace to oldAppTwo
+    // 3. Chat configures oldAppTwo with its own isolated projectName, prodUrl & autoHeal: true
     const cfgTwo = await client.request('tools/call', {
       name: 'configure_pipegravity',
       arguments: {
         workspacePath: oldAppTwo,
         projectName: 'Civic Center',
+        prodUrl: 'https://civic.example.org',
+        autoHeal: true,
       },
     });
     const snapTwo = (
       cfgTwo.result as {
         structuredContent: {
           workspace: string;
-          workspaceEpoch: number;
-          activeWorkspace: string;
+          autoHeal: boolean;
+          stack: { projectName: string; prodUrl: string };
         };
       }
     ).structuredContent;
-    expect(snapTwo.workspaceEpoch).toBe(2);
-    expect(snapTwo.activeWorkspace).toBe(fs.realpathSync(oldAppTwo));
+    expect(snapTwo.workspace).toBe(fs.realpathSync(oldAppTwo));
+    expect(snapTwo.autoHeal).toBe(true);
+    expect(snapTwo.stack.prodUrl).toBe('https://civic.example.org');
 
-    // 4. Passive background poll from Window 1 (`createdSnap.workspace`, `passive: true`) MUST NOT overwrite `lastWorkspace`!
+    // 3b. Hardened cross-window isolation: an unbound window (`app_get_status({})` / `open_pipegravity({})`)
+    // MUST remain `needs_project_folder` and NEVER be overridden by `oldAppTwo` or `Bakery App`!
+    const unboundPoll = await client.request('tools/call', {
+      name: 'app_get_status',
+      arguments: {},
+    });
+    const unboundPollSnap = (
+      unboundPoll.result as { structuredContent: { workspaceState: string; workspace: string } }
+    ).structuredContent;
+    expect(unboundPollSnap.workspaceState).toBe('needs_project_folder');
+    expect(unboundPollSnap.workspace).toBe('');
+
+    // 4. Passive background poll from Window 1 (`createdSnap.workspace`) stays 100% isolated from Project 2's config & autoHeal!
     const passivePoll = await client.request('tools/call', {
       name: 'app_get_status',
       arguments: { workspacePath: createdSnap.workspace, passive: true },
@@ -687,16 +703,21 @@ describe('MCP Stdio Server End-to-End Integration', () => {
       passivePoll.result as {
         structuredContent: {
           workspace: string;
+          autoHeal: boolean;
+          stack: { prodUrl: string };
           candidateWorkspaces: string[];
         };
       }
     ).structuredContent;
     expect(passiveSnap.workspace).toBe(createdSnap.workspace);
+    expect(passiveSnap.autoHeal).toBe(false);
+    expect(passiveSnap.stack.prodUrl).toBe('');
     expect(passiveSnap.candidateWorkspaces).toEqual([createdSnap.workspace]);
 
-    const stateFile = path.join(stateDir, 'pipegravity-state.json');
-    const persistedBeforeRename = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-    expect(persistedBeforeRename.lastWorkspace).toBe(fs.realpathSync(oldAppTwo));
+    // Verify per-project isolated state file exists under `<PLUGIN_DATA>/projects/<sha256>.json`
+    const projectsDir = path.join(stateDir, 'projects');
+    expect(fs.existsSync(projectsDir)).toBe(true);
+    expect(fs.readdirSync(projectsDir).filter((f) => f.endsWith('.json')).length).toBeGreaterThanOrEqual(1);
 
     // 5. Rename `Civic Center` -> `Civic.Center-OS` on disk, then switch via `app_set_workspace` using the old path!
     fs.renameSync(oldAppTwo, renamedAppTwo);
@@ -709,10 +730,10 @@ describe('MCP Stdio Server End-to-End Integration', () => {
         isError: boolean;
         structuredContent: {
           workspace: string;
-          workspaceEpoch: number;
           healedFrom?: string;
+          autoHeal: boolean;
           candidateWorkspaces: string[];
-          stack: { projectName: string };
+          stack: { projectName: string; prodUrl: string };
           preview: { running: boolean; bridgeUrl: string };
         };
       }
@@ -721,7 +742,8 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(switchedSnap.workspace).toBe(fs.realpathSync(renamedAppTwo));
     expect(switchedSnap.healedFrom).toBe(oldAppTwo);
     expect(switchedSnap.stack.projectName).toBe('Civic Center');
-    expect(switchedSnap.workspaceEpoch).toBe(3);
+    expect(switchedSnap.stack.prodUrl).toBe('https://civic.example.org');
+    expect(switchedSnap.autoHeal).toBe(true);
     expect(switchedSnap.preview.running).toBe(true);
     expect(switchedSnap.candidateWorkspaces).toEqual([fs.realpathSync(renamedAppTwo)]);
     expect(await (await fetch(switchedSnap.preview.bridgeUrl)).text()).toContain(

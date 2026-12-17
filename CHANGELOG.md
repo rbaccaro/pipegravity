@@ -4,6 +4,16 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.7] - 2026-12-17
+
+### Hardened Isolation & Fixes
+
+- **Strict Per-Project & Multi-User State Isolation (`src/server/project-store.mjs`, `src/server/server.mjs`, `src/ui/app.ts`):**
+  - Replaced monolithic shared overrides/autoHeal/stepHistory storage with isolated per-project `<PLUGIN_DATA>/projects/<sha256>.json` files written atomically with owner-only `0700`/`0600` permissions and per-user tmpdir scoping.
+  - Eliminated all cross-window server globals (`lastFallbackWorkspace`, `activeWorkspace`, `workspaceEpoch`) and UI background epoch hijacking so connecting or configuring Project A in one Antigravity window can never override Project B or an unbound window.
+  - Scoped `autoHeal` per project and automatically migrated per-project state files on sibling folder renames.
+- **Normalized Standby Card Label (`src/proxy/bridge-proxy.mjs`):** Normalized `pipegravity` -> `PipeGravity` on the plugin repository standby card and updated its hint copy to point to `Settings (⚙)`.
+
 ## [0.2.6] - 2026-12-17
 
 ### Fixed & Streamlined
