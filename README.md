@@ -9,6 +9,8 @@
 
 Built to make Antigravity welcoming for **non-technical builders, designers, founders**, and **open-source engineering teams** alike, PipeGravity gives you a calm **`Preview` + `Publish`** workspace beside your chat — seamlessly connecting **Live HMR Preview**, **Visual Element Selection**, **OpenSpec**, **Lint & TypeScript**, **Playwright Browser E2E**, **GitHub**, and **Google Cloud / Firebase** with **zero `node_modules` at runtime** and **zero Settings setup**.
 
+![PipeGravity live preview, Antigravity chat integration, and Settings drawer](docs/images/pipegravity-preview.png)
+
 ---
 
 ## Why Builders Use PipeGravity in Antigravity
@@ -21,7 +23,7 @@ Built to make Antigravity welcoming for **non-technical builders, designers, fou
 | **4. Quality & Browser E2E** | **ESLint**, **Biome**, **Oxlint**, **TypeScript (`tsc`)**, **Ruff**, **Vitest/Jest/Pytest**, **Playwright** | 1-click **Verify App** & **Playwright E2E** (`PLAYWRIGHT_BASE_URL` wired automatically); logs stay collapsed when green and auto-expand on failure. |
 | **5. GitHub Collaboration** | **Git** + **GitHub CLI (`gh`)** + **Pre-Stage Secret Scanner** | 1-click **Start Version History**, **↺ History** undo checkpoints, safe **Branches**, **Fork to My GitHub**, **Sync Upstream**, and **Draft / Ready Pull Requests**. |
 | **6. Cloud Publishing** | **Google Cloud Run (`gcloud`)**, **Firebase Hosting / App Hosting**, Vercel, Cloudflare, Netlify, Fly.io, Custom | Auto-wires Firebase preview channels & live deploys, captures live `.run.app` / `.web.app` URLs automatically, and enforces a 2-step Production confirmation guard. |
-| **7. Collaborative GitHub Support** | **Settings (`⚙`) → `Settings | Support | About`** | Clean subtabs to configure your app, ask questions in **GitHub Discussions**, open secret-scrubbed **GitHub Issues**, or submit **Draft Pull Requests** for human-verified releases. |
+| **7. Collaborative GitHub Support** | **Settings (`⚙`) → `Project · GitHub · Checks · Cloud · About`** | Clean scope tabs to manage folders, `.env` keys, Git remotes/branches/PRs, Checks, Cloud deploys, and GitHub Discussions, Issues, or Draft PRs. |
 
 ---
 
