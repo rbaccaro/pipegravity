@@ -471,4 +471,117 @@ describe('MCP Stdio Server End-to-End Integration', () => {
       }
     }
   });
+
+  it('strictly isolates multiple simultaneous project windows on dedicated proxy ports without cross-project leakage', async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-multi-state-'));
+    const projA = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-multi-alpha-'));
+    const projB = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-multi-beta-'));
+    tempDirs.push(stateDir, projA, projB);
+
+    fs.writeFileSync(path.join(projA, 'index.html'), '<!doctype html><h1>Alpha Window Only</h1>');
+    fs.writeFileSync(path.join(projB, 'index.html'), '<!doctype html><h1>Beta Window Only</h1>');
+
+    const client = new StdioMcpClient({ PLUGIN_DATA: stateDir });
+    clients.push(client);
+
+    await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'antigravity-multi-window', version: '1.0.0' },
+    });
+
+    // Window 1 opens Project Alpha & starts preview
+    const openA = await client.request('tools/call', {
+      name: 'open_pipegravity',
+      arguments: { workspacePath: projA },
+    });
+    const snapA1 = (
+      openA.result as {
+        structuredContent: {
+          workspace: string;
+          candidateWorkspaces: string[];
+          preview: { bridgePort: number; bridgeUrl: string };
+        };
+      }
+    ).structuredContent;
+
+    const startA = await client.request('tools/call', {
+      name: 'app_toggle_preview',
+      arguments: { workspacePath: projA, action: 'start' },
+    });
+    const runningA = (
+      startA.result as {
+        structuredContent: { preview: { running: boolean; bridgePort: number; bridgeUrl: string } };
+      }
+    ).structuredContent;
+    expect(runningA.preview.running).toBe(true);
+
+    // Window 2 opens Project Beta & starts preview simultaneously on the SAME MCP server process
+    const openB = await client.request('tools/call', {
+      name: 'open_pipegravity',
+      arguments: { workspacePath: projB },
+    });
+    const snapB1 = (
+      openB.result as {
+        structuredContent: {
+          workspace: string;
+          candidateWorkspaces: string[];
+          preview: { bridgePort: number; bridgeUrl: string };
+        };
+      }
+    ).structuredContent;
+
+    const startB = await client.request('tools/call', {
+      name: 'app_toggle_preview',
+      arguments: { workspacePath: projB, action: 'start' },
+    });
+    const runningB = (
+      startB.result as {
+        structuredContent: { preview: { running: boolean; bridgePort: number; bridgeUrl: string } };
+      }
+    ).structuredContent;
+    expect(runningB.preview.running).toBe(true);
+
+    // 1. Dedicated isolated proxy ports
+    expect(runningA.preview.bridgePort).not.toBe(runningB.preview.bridgePort);
+
+    // 2. Neither project exposes the other project in candidateWorkspaces
+    expect(snapA1.candidateWorkspaces).toEqual([fs.realpathSync(projA)]);
+    expect(snapB1.candidateWorkspaces).toEqual([fs.realpathSync(projB)]);
+
+    // 3. Both previews serve ONLY their own window's project simultaneously!
+    const htmlA = await (await fetch(runningA.preview.bridgeUrl)).text();
+    const htmlB = await (await fetch(runningB.preview.bridgeUrl)).text();
+    expect(htmlA).toContain('Alpha Window Only');
+    expect(htmlA).not.toContain('Beta Window Only');
+    expect(htmlB).toContain('Beta Window Only');
+    expect(htmlB).not.toContain('Alpha Window Only');
+
+    // 4. Polling Window 1 (`app_get_status` with pinned `workspacePath: projA`) stays strictly on Alpha
+    const pollA = await client.request('tools/call', {
+      name: 'app_get_status',
+      arguments: { workspacePath: projA },
+    });
+    const polledA = (
+      pollA.result as {
+        structuredContent: { workspace: string; preview: { running: boolean; bridgeUrl: string } };
+      }
+    ).structuredContent;
+    expect(polledA.workspace).toBe(fs.realpathSync(projA));
+    expect(polledA.preview.running).toBe(true);
+    expect(polledA.preview.bridgeUrl).toBe(runningA.preview.bridgeUrl);
+
+    // 5. Stopping Beta never stops Alpha!
+    await client.request('tools/call', {
+      name: 'app_toggle_preview',
+      arguments: { workspacePath: projB, action: 'stop' },
+    });
+    const htmlAAfterBStop = await (await fetch(runningA.preview.bridgeUrl)).text();
+    expect(htmlAAfterBStop).toContain('Alpha Window Only');
+
+    await client.request('tools/call', {
+      name: 'app_toggle_preview',
+      arguments: { workspacePath: projA, action: 'stop' },
+    });
+  });
 });

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { runEnvDoctor } from '../src/server/env-doctor.mjs';
+import { initEnvFromExample, runEnvDoctor } from '../src/server/env-doctor.mjs';
 
 const tempDirs: string[] = [];
 
@@ -67,5 +67,25 @@ describe('Zero-Knowledge Env Doctor', () => {
     expect(serialized).not.toContain(ultraSecretDb);
     expect(serialized).not.toContain(ultraSecretJwt);
     expect(serialized).not.toContain('enabled_value_xyz');
+  });
+
+  it('safely initializes .env from .env.example without overwriting existing .env or exposing values', () => {
+    const ws = makeTempDir();
+    fs.writeFileSync(path.join(ws, '.env.example'), 'PORT=8080\nSECRET_KEY=\n');
+
+    const created = initEnvFromExample(ws);
+    expect(created.ok).toBe(true);
+    expect(created.created).toBe(true);
+    expect(fs.existsSync(path.join(ws, '.env'))).toBe(true);
+    expect(created.envDoctor.configuredCount).toBe(1);
+    expect(created.envDoctor.emptyKeys).toEqual(['SECRET_KEY']);
+
+    // Write custom value into .env and ensure repeat calls never overwrite it
+    fs.writeFileSync(path.join(ws, '.env'), 'PORT=9000\nSECRET_KEY=top_secret_never_leak\n');
+    const second = initEnvFromExample(ws);
+    expect(second.ok).toBe(true);
+    expect(second.created).toBe(false);
+    expect(fs.readFileSync(path.join(ws, '.env'), 'utf8')).toContain('PORT=9000');
+    expect(JSON.stringify(second)).not.toContain('top_secret_never_leak');
   });
 });

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileUri } from './platform.mjs';
 
 const EXAMPLE_CANDIDATES = ['.env.example', '.env.sample', '.env.template'];
 const ENV_CANDIDATES = ['.env', '.env.local', '.env.development.local'];
@@ -104,15 +105,69 @@ export function runEnvDoctor(workspaceDir) {
   const healthy =
     Boolean(exampleFile ? missingKeys.length === 0 && emptyKeys.length === 0 : true);
 
+  const primaryEnvPath =
+    envFilesFound.length > 0 ? path.join(workspaceDir, envFilesFound[0]) : null;
+  const exampleFullPath = exampleFile ? path.join(workspaceDir, exampleFile) : null;
+
   return {
     hasExample: Boolean(exampleFile),
     exampleFile,
+    exampleFileUri: exampleFullPath ? pathToFileUri(exampleFullPath) : null,
     envFilesFound,
+    primaryEnvFileUri: primaryEnvPath ? pathToFileUri(primaryEnvPath) : null,
     requiredCount,
     configuredCount,
     missingKeys,
     emptyKeys,
     extraKeys,
     healthy,
+  };
+}
+
+/**
+ * Safely creates `<workspace>/.env` by copying `.env.example` / `.env.sample` / `.env.template`
+ * when no `.env` file exists yet. Never overwrites an existing `.env` file and never reads,
+ * parses, logs, or returns secret values.
+ */
+export function initEnvFromExample(workspaceDir) {
+  let sourceExample = null;
+  for (const candidate of EXAMPLE_CANDIDATES) {
+    const full = path.join(workspaceDir, candidate);
+    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+      sourceExample = full;
+      break;
+    }
+  }
+
+  if (!sourceExample) {
+    return {
+      ok: false,
+      created: false,
+      envFileUri: null,
+      error: 'No .env.example file found in this project.',
+      envDoctor: runEnvDoctor(workspaceDir),
+    };
+  }
+
+  const targetEnv = path.join(workspaceDir, '.env');
+  let created = false;
+  if (!fs.existsSync(targetEnv)) {
+    fs.copyFileSync(sourceExample, targetEnv);
+    try {
+      fs.chmodSync(targetEnv, 0o600);
+    } catch {
+      // ignore on platforms without POSIX chmod
+    }
+    created = true;
+  }
+
+  return {
+    ok: true,
+    created,
+    envFileUri: pathToFileUri(targetEnv),
+    message: created
+      ? 'Created .env from template (mode 0600). Open it in the editor to fill in local values if needed.'
+      : '.env already exists in this project.',
+    envDoctor: runEnvDoctor(workspaceDir),
   };
 }

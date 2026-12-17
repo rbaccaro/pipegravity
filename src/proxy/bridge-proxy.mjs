@@ -3,7 +3,10 @@ import http from 'node:http';
 import net from 'node:net';
 import { findAvailablePort, probeLocalPort } from '../server/platform.mjs';
 
-export const CANDIDATE_BRIDGE_PORTS = [45678, 45679, 45680, 45681, 45682];
+export const CANDIDATE_BRIDGE_PORTS = [
+  45678, 45679, 45680, 45681, 45682, 45683,
+  45684, 45685, 45686, 45687, 45688, 45689,
+];
 
 /**
  * Generates the self-contained client-side `<script data-pipegravity-bridge="1">`
