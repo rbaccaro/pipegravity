@@ -24,7 +24,7 @@
   ],
   "suggestedPrompts": [
     "Open PipeGravity to launch Live Preview and start building visually",
-    "Open PipeGravity Ship view to check Lint, Playwright tests, and OpenSpec tasks",
+    "Open PipeGravity to check Lint, Playwright tests, and OpenSpec tasks",
     "Open PipeGravity to save a checkpoint, sync GitHub, or publish live"
   ]
 }
