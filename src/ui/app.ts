@@ -15,7 +15,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.3' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.4' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -98,6 +98,8 @@ let proposalPreviewCache: { title: string; body: string } | null = null;
 let updateCheckInFlight = false;
 let pluginUpdateInFlight = false;
 let pluginUpdateInfo: PipeGravitySnapshot['updateInfo'] | null = null;
+let activePluginError: { message: string; stack: string; category: string } | null = null;
+const dismissedPluginErrorKeys = new Set<string>();
 let widthTipDismissed = false;
 
 interface SettingsFormDraft {
@@ -163,6 +165,108 @@ function showToast(msg: string) {
   window.setTimeout(() => {
     toast.classList.remove('visible');
   }, 3600);
+}
+
+function buildUpstreamFixPrPrompt(opts: {
+  proposal: string;
+  diagnosticMessage?: string;
+  diagnosticStack?: string;
+  kind?: 'bug' | 'pr';
+  ghAuthenticated?: boolean;
+}): string {
+  const repoUrl = snapshot?.upstreamRepoUrl || 'https://github.com/rbaccaro/pipegravity';
+  const contribDir = snapshot?.upstreamContribDir || '~/.gemini/config/pipegravity-upstream-src';
+  const fw = snapshot?.stack?.framework || 'unknown';
+  const canOpenPr = Boolean(opts.ghAuthenticated ?? snapshot?.git?.ghAuthenticated);
+  const lines = [
+    canOpenPr
+      ? `Please diagnose, fix locally for preview, and submit an **agnostic, additive Draft Pull Request** to \`${repoUrl}\` following \`references/self-heal-and-upstream.md\`:`
+      : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
+    `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
+    `- **Summary**: ${opts.proposal}`,
+    `- **PipeGravity Version**: v0.3.4 (detected framework context: \`${fw}\`)`,
+    `- **Upstream Checkout**: \`${contribDir}\``,
+  ];
+  if (opts.diagnosticMessage) {
+    lines.push(`- **Captured Plugin Error**: ${opts.diagnosticMessage.slice(0, 400)}`);
+  }
+  if (opts.diagnosticStack) {
+    lines.push('', '```text', opts.diagnosticStack.slice(0, 1800), '```');
+  }
+  lines.push(
+    '',
+    canOpenPr
+      ? 'Steps: 1) Keep the fix 100% project-agnostic, zero-runtime-dependency (`node:*` only), `AGPL-3.0-only`, and add a Vitest regression test. 2) Run `npm run verify && npm run check:smoke`. 3) Install locally (`bash scripts/install.sh --archive dist/pipegravity.zip`) so the user can preview the fix immediately. 4) Push to their fork and open a **Draft PR** on `rbaccaro/pipegravity` with the sanitized root cause & test results in the PR body.'
+      : 'Steps: 1) Keep the fix 100% project-agnostic, zero-runtime-dependency (`node:*` only), `AGPL-3.0-only`, and add a Vitest regression test. 2) Run `npm run verify && npm run check:smoke`. 3) Install locally (`bash scripts/install.sh --archive dist/pipegravity.zip`) so the user is unblocked immediately. 4) Print a short, secret-free summary the user can paste into a GitHub Issue.',
+  );
+  return lines.join('\n');
+}
+
+function renderPluginErrorBanner() {
+  const banner = document.getElementById('plugin-error-banner');
+  if (!banner) return;
+  if (!activePluginError) {
+    banner.classList.remove('visible');
+    banner.innerHTML = '';
+    return;
+  }
+  const err = activePluginError;
+  const allowMsg = canSendMessage();
+  const ghAuthed = Boolean(snapshot?.git?.ghAuthenticated);
+  banner.classList.add('visible');
+  banner.innerHTML = `
+    <div class="pg-card-head">
+      <span class="pg-pub-stage-title" style="color:var(--pg-danger);">${ICONS.alert}<span>PipeGravity hit a plugin error</span></span>
+      <button id="btn-dismiss-plugin-err" class="pg-header-icon-btn" style="width:24px;height:24px;" type="button" aria-label="Dismiss">${ICONS.close}</button>
+    </div>
+    <div class="pg-subtitle" style="word-break:break-word;font-family:var(--pg-mono);font-size:11px;">${escapeHtml(err.message.slice(0, 220))}</div>
+    <div class="pg-actions-row">
+      <button id="btn-banner-report-pr" class="pg-btn primary" type="button">${ICONS.sparkles} ${ghAuthed ? 'Fix Locally &amp; Open PR' : 'Fix Locally'}</button>
+      <button id="btn-banner-review-about" class="pg-btn" type="button">${ghAuthed ? 'Review in About' : 'Open Issue / Sign In'}</button>
+    </div>
+  `;
+
+  document.getElementById('btn-dismiss-plugin-err')?.addEventListener('click', () => {
+    dismissedPluginErrorKeys.add(err.message.slice(0, 140));
+    activePluginError = null;
+    renderPluginErrorBanner();
+  });
+
+  document.getElementById('btn-banner-review-about')?.addEventListener('click', () => {
+    feedbackKindDraft = 'pr';
+    evolvePromptDraft = `Fix plugin runtime error: ${err.message}`;
+    activePluginError = null;
+    renderPluginErrorBanner();
+    openDrawer('settings', 'about');
+  });
+
+  document.getElementById('btn-banner-report-pr')?.addEventListener('click', async () => {
+    const prompt = buildUpstreamFixPrPrompt({
+      kind: 'bug',
+      proposal: `Fix PipeGravity plugin runtime error: ${err.message}`,
+      diagnosticMessage: err.message,
+      diagnosticStack: err.stack,
+    });
+    dismissedPluginErrorKeys.add(err.message.slice(0, 140));
+    activePluginError = null;
+    renderPluginErrorBanner();
+    if (allowMsg) {
+      await sendPromptToAgent(prompt, 'Dispatched agent to fix & open a Draft PR on PipeGravity.', {
+        background: true,
+      });
+    } else {
+      await copyTextToClipboard(prompt, 'Copied ready-to-go Fix PR prompt!');
+      openDrawer('settings', 'about');
+    }
+  });
+}
+
+function surfacePluginRuntimeError(category: string, message: string, stack = '') {
+  const cleanMsg = String(message || 'Unknown plugin error').trim();
+  const key = cleanMsg.slice(0, 140);
+  if (!cleanMsg || dismissedPluginErrorKeys.has(key)) return;
+  activePluginError = { category, message: cleanMsg, stack: String(stack || '') };
+  renderPluginErrorBanner();
 }
 
 function canSendMessage(): boolean {
@@ -3015,7 +3119,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:13px;height:13px;"></span>
           <strong style="font-size:13.5px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.3</span>
+          <span class="pg-badge">v0.3.4</span>
         </div>
         <span class="pg-badge success">AGPL-3.0-only</span>
       </div>
@@ -3079,8 +3183,42 @@ function renderSettingsDrawer() {
     <div class="pg-subcard">
       <div class="pg-card-head">
         <strong style="font-size:12.5px;">Feedback &amp; Pull Requests</strong>
-        <span class="pg-badge">GitHub</span>
+        ${
+          g.ghAuthenticated
+            ? `<span class="pg-badge success">@${escapeHtml(g.ghLogin || 'GitHub')}</span>`
+            : `<span class="pg-badge">GitHub Guest</span>`
+        }
       </div>
+
+      ${
+        (snapshot.diagnostics?.entries || []).filter(
+          (e) => e.category === 'ui_error' || e.source === 'ui' || e.source === 'server' || e.source === 'proxy',
+        ).length > 0
+          ? `
+        <div class="pg-pub-blocker" style="gap:6px;padding:8px 10px;">
+          <div class="pg-pub-stage-head">
+            <span class="pg-pub-stage-title" style="color:var(--pg-danger);font-size:11.5px;">${ICONS.alert}<span>Captured Plugin Error(s)</span></span>
+          </div>
+          ${(snapshot.diagnostics?.entries || [])
+            .filter(
+              (e) =>
+                e.category === 'ui_error' ||
+                e.source === 'ui' ||
+                e.source === 'server' ||
+                e.source === 'proxy',
+            )
+            .slice(0, 2)
+            .map(
+              (entry, idx) => `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span class="pg-subtitle" style="font-family:var(--pg-mono);font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;" title="${escapeHtml(entry.message)}">${escapeHtml(entry.message)}</span>
+              <button class="pg-btn primary" style="height:24px;padding:0 8px;font-size:11px;flex-shrink:0;" data-diag-fix-pr="${idx}" type="button">${ICONS.sparkles} ${g.ghAuthenticated ? 'Fix &amp; PR' : 'Fix Locally'}</button>
+            </div>`,
+            )
+            .join('')}
+        </div>`
+          : ''
+      }
 
       <div class="pg-choice-pills" role="group" aria-label="Feedback type">
         <button class="pg-choice-pill ${feedbackKindDraft === 'feature' ? 'active' : ''}" data-fb-kind="feature" type="button">${ICONS.sparkles}<span>Idea</span></button>
@@ -3093,7 +3231,7 @@ function renderSettingsDrawer() {
         feedbackKindDraft === 'discussion'
           ? 'Ask a question on GitHub Discussions...'
           : feedbackKindDraft === 'bug'
-            ? 'What happened, and what did you expect?'
+            ? 'Describe the bug — click Fix & Open PR to dispatch a ready-to-go PR automatically...'
             : feedbackKindDraft === 'pr'
               ? 'Describe an agnostic, reusable improvement to build & submit as a Draft PR...'
               : 'What feature or integration would help you build faster?'
@@ -3106,11 +3244,27 @@ function renderSettingsDrawer() {
             : feedbackKindDraft === 'pr'
               ? `${
                   allowMsg
-                    ? `<button id="btn-evolve-source-pr" class="pg-btn primary" type="button">${ICONS.sparkles} Build &amp; Open Draft PR</button>`
-                    : ''
+                    ? `<button id="btn-evolve-source-pr" class="pg-btn primary" type="button">${ICONS.sparkles} ${g.ghAuthenticated ? 'Fix Locally &amp; Open Draft PR' : 'Fix Locally'}</button>`
+                    : `<button id="btn-copy-pr-prompt" class="pg-btn primary" type="button">${ICONS.copy} Copy PR Prompt</button>`
                 }
-                 <button class="pg-btn ${allowMsg ? '' : 'primary'}" data-ext-url="${escapeHtml(`${repoUrl}/compare`)}" type="button">${ICONS.github} Compare ↗</button>`
-              : `<button id="btn-preview-proposal" class="pg-btn primary" type="button">${ICONS.github} Preview &amp; Open Issue</button>`
+                 ${
+                   !g.ghAuthenticated && allowMsg
+                     ? `<button id="btn-about-gh-signin" class="pg-btn" type="button">${ICONS.github} Sign In for PRs</button>`
+                     : `<button class="pg-btn" data-ext-url="${escapeHtml(`${repoUrl}/compare`)}" type="button">${ICONS.github} Compare ↗</button>`
+                 }`
+              : feedbackKindDraft === 'bug'
+                ? `${
+                    allowMsg
+                      ? `<button id="btn-evolve-source-pr" class="pg-btn primary" type="button">${ICONS.sparkles} ${g.ghAuthenticated ? 'Fix Locally &amp; Open PR' : 'Fix Locally'}</button>`
+                      : `<button id="btn-copy-pr-prompt" class="pg-btn primary" type="button">${ICONS.copy} Copy Fix Prompt</button>`
+                  }
+                   <button id="btn-preview-proposal" class="pg-btn" type="button">${ICONS.github} Open Issue ↗</button>
+                   ${
+                     !g.ghAuthenticated && allowMsg
+                       ? `<button id="btn-about-gh-signin" class="pg-btn" type="button">Sign In to GitHub</button>`
+                       : ''
+                   }`
+                : `<button id="btn-preview-proposal" class="pg-btn primary" type="button">${ICONS.github} Preview &amp; Open Issue</button>`
         }
       </div>
 
@@ -3215,6 +3369,13 @@ function renderSettingsDrawer() {
 
   const effectiveIssueKind: 'feature' | 'bug' = feedbackKindDraft === 'bug' ? 'bug' : 'feature';
 
+  document.getElementById('btn-about-gh-signin')?.addEventListener('click', () => {
+    void sendPromptToAgent(
+      'Please help me sign in to GitHub CLI (`gh auth login`) so I can open Pull Requests directly from PipeGravity.',
+      'Asked agent to help sign in to GitHub.',
+    );
+  });
+
   document.getElementById('btn-open-discussion-draft')?.addEventListener('click', () => {
     const idea = (evolveInp?.value || evolvePromptDraft || '').trim();
     if (!idea) {
@@ -3226,19 +3387,60 @@ function renderSettingsDrawer() {
     void openUrlOrPane(discUrl);
   });
 
+  const pluginDiagEntries = (snapshot.diagnostics?.entries || []).filter(
+    (e) => e.category === 'ui_error' || e.source === 'ui' || e.source === 'server' || e.source === 'proxy',
+  );
+
+  body.querySelectorAll('[data-diag-fix-pr]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const idx = Number((btn as HTMLElement).dataset.diagFixPr || '0');
+      const entry = pluginDiagEntries[idx];
+      if (!entry) return;
+      const prompt = buildUpstreamFixPrPrompt({
+        kind: 'bug',
+        proposal: `Fix PipeGravity plugin error: ${entry.message}`,
+        diagnosticMessage: entry.message,
+        diagnosticStack: entry.stack,
+      });
+      if (allowMsg) {
+        await sendPromptToAgent(prompt, 'Dispatched agent to build & open a Fix Draft PR.', {
+          background: true,
+        });
+      } else {
+        await copyTextToClipboard(prompt, 'Copied ready-to-go Fix PR prompt!');
+      }
+    });
+  });
+
+  document.getElementById('btn-copy-pr-prompt')?.addEventListener('click', async () => {
+    const idea = (evolveInp?.value || evolvePromptDraft || '').trim();
+    const latestDiag = pluginDiagEntries[0];
+    if (!idea && !latestDiag) {
+      showToast('Describe the bug or improvement first.');
+      return;
+    }
+    const prompt = buildUpstreamFixPrPrompt({
+      kind: feedbackKindDraft === 'bug' ? 'bug' : 'pr',
+      proposal: idea || `Fix PipeGravity plugin error: ${latestDiag?.message || ''}`,
+      diagnosticMessage: latestDiag?.message,
+      diagnosticStack: latestDiag?.stack,
+    });
+    await copyTextToClipboard(prompt, 'Copied ready-to-go Fix PR prompt!');
+  });
+
   document.getElementById('btn-evolve-source-pr')?.addEventListener('click', async () => {
     const idea = (evolveInp?.value || evolvePromptDraft || '').trim();
-    if (!idea) {
+    const latestDiag = pluginDiagEntries[0];
+    if (!idea && !latestDiag) {
       showToast('Describe the fix or feature to submit as a Draft PR first.');
       return;
     }
-    const prompt = [
-      `Please implement and submit an **agnostic, additive Draft Pull Request** to \`${repoUrl}\` following \`references/self-heal-and-upstream.md\`:`,
-      `- **Proposal**: ${idea}`,
-      `- **Upstream Checkout**: \`${snapshot?.upstreamContribDir || '~/.gemini/config/pipegravity-upstream-src'}\``,
-      '',
-      `Keep changes 100% project-agnostic, zero-runtime-dependency (\`node:*\` only), \`AGPL-3.0-only\`, pass \`npm run verify\`, and open a Draft PR on \`rbaccaro/pipegravity\`.`,
-    ].join('\n');
+    const prompt = buildUpstreamFixPrPrompt({
+      kind: feedbackKindDraft === 'bug' ? 'bug' : 'pr',
+      proposal: idea || `Fix PipeGravity plugin error: ${latestDiag?.message || ''}`,
+      diagnosticMessage: feedbackKindDraft === 'bug' ? latestDiag?.message : undefined,
+      diagnosticStack: feedbackKindDraft === 'bug' ? latestDiag?.stack : undefined,
+    });
     await sendPromptToAgent(prompt, 'Dispatched background agent to build & open a Draft PR.', {
       background: true,
     });
@@ -3742,19 +3944,17 @@ function syncHostTheme(ctx: ReturnType<typeof app.getHostContext>) {
 
 async function boot() {
   window.addEventListener('error', (ev) => {
-    logSilentDiagnostic(
-      'ui_error',
-      ev.message || 'UI uncaught error',
-      ev.error instanceof Error ? ev.error.stack || '' : '',
-    );
+    const msg = ev.message || 'UI uncaught error';
+    const stk = ev.error instanceof Error ? ev.error.stack || '' : '';
+    logSilentDiagnostic('ui_error', msg, stk);
+    surfacePluginRuntimeError('ui_error', msg, stk);
   });
   window.addEventListener('unhandledrejection', (ev) => {
     const r = ev.reason;
-    logSilentDiagnostic(
-      'ui_error',
-      r instanceof Error ? r.message : String(r || 'UI unhandled rejection'),
-      r instanceof Error ? r.stack || '' : '',
-    );
+    const msg = r instanceof Error ? r.message : String(r || 'UI unhandled rejection');
+    const stk = r instanceof Error ? r.stack || '' : '';
+    logSilentDiagnostic('ui_error', msg, stk);
+    surfacePluginRuntimeError('ui_error', msg, stk);
   });
 
   setupDomListeners();

@@ -1428,6 +1428,27 @@ html[data-theme='light'] .pg-file-chip {
   display: block;
 }
 
+.pg-plugin-err-banner {
+  position: fixed;
+  bottom: 12px;
+  left: 12px;
+  right: 12px;
+  max-width: 480px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--pg-bg-elevated);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.34);
+  z-index: 95;
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pg-plugin-err-banner.visible {
+  display: flex;
+}
+
 /* Responsive Topbar: stack browser controls cleanly on row 2 in narrow Side Panes */
 @media (max-width: 680px) {
   .pg-topbar {

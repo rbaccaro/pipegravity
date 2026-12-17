@@ -967,6 +967,9 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(uiHtml).toContain('Commit &amp; Push');
     expect(uiHtml).toContain('Update Plugin');
     expect(uiHtml).toContain('app_update_plugin');
+    expect(uiHtml).toContain('Fix Locally &amp; Open PR');
+    expect(uiHtml).toContain('Sign In to GitHub');
+    expect(uiHtml).toContain('plugin-error-banner');
   });
 
   it('self-heals renamed roots/list URIs automatically and extracts labeled/last deployed cloud URLs', async () => {
