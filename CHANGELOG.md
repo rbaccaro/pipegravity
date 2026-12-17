@@ -4,6 +4,14 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-17
+
+### Improved
+
+- **Stage-Gated Publish / Republish Button & Popover (`src/ui/app.ts`, `src/ui/styles.css`, `src/ui/index.html`):**
+  - Topbar CTA automatically reflects live status (red dot on preview runtime error or failed check, amber while running, green when clean/ready) and switches to **`Republish`** when a live Production URL has pending edits.
+  - Rebuilt `#publish-popover` around real release stages: **Preview Health Gate** (blocks release actions & offers 1-click **`Fix in Chat`** when preview errors exist), **Verify & Test** (`Run Checks`, `Playwright E2E`), **GitHub & Upstream** (`PR to GitHub` with inline Draft/Ready PR creation, `Commit & Push`, `Sync Upstream`), **Staging** (`Deploy to Stage`, `Stage E2E`, Staging URL), and **Production** (`Promote to Production` & `Rollback Production` with mandatory 2-step `confirmProd: true` guard), hiding unconfigured stages cleanly.
+
 ## [0.3.1] - 2026-12-17
 
 ### Fixed

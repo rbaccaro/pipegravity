@@ -15,7 +15,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.1' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.2' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -82,6 +82,7 @@ let showRemoteForm = false;
 let remoteUrlDraft = '';
 let confirmDisconnectRemote = false;
 let showPrForm = false;
+let showPublishPrForm = false;
 let prBranchDraft = '';
 let prTitleDraft = '';
 let prDraftMode = true;
@@ -1027,6 +1028,32 @@ function renderUnboundProjectOverlay() {
   });
 }
 
+function updatePublishButtonState() {
+  if (!snapshot) return;
+  const pubDot = $('publish-status-dot');
+  const pubLabel = document.getElementById('publish-cta-label');
+  const isRunActive = snapshot.currentRun?.status === 'running';
+  const hasPreviewErr = capturedErrors.length > 0;
+  const lastRunFailed = snapshot.currentRun?.status === 'failed';
+  const dirtyOrUnpushed =
+    snapshot.git.isRepo && (snapshot.git.dirtyCount > 0 || snapshot.git.aheadCount > 0);
+  const hasProdUrl = Boolean(snapshot.stack.prodUrl);
+
+  pubDot.classList.toggle('error', !isRunActive && (hasPreviewErr || lastRunFailed));
+  pubDot.classList.toggle('warn', isRunActive);
+  pubDot.classList.toggle(
+    'live',
+    !isRunActive &&
+      !hasPreviewErr &&
+      !lastRunFailed &&
+      Boolean(snapshot.stack.prodUrl || snapshot.stack.stageUrl || snapshot.git.remoteUrl),
+  );
+
+  if (pubLabel) {
+    pubLabel.textContent = hasProdUrl && dirtyOrUnpushed ? 'Republish' : 'Publish';
+  }
+}
+
 function renderTopBarAndPreviewState() {
   if (!snapshot) return;
   const isUnbound = snapshot.workspaceState === 'needs_project_folder';
@@ -1044,13 +1071,7 @@ function renderTopBarAndPreviewState() {
   liveDot.classList.toggle('live', snapshot.preview.running);
   liveDot.classList.toggle('warn', Boolean(snapshot.preview.starting && !snapshot.preview.running));
 
-  const pubDot = $('publish-status-dot');
-  const isRunActive = snapshot.currentRun?.status === 'running';
-  pubDot.classList.toggle('warn', isRunActive);
-  pubDot.classList.toggle(
-    'live',
-    !isRunActive && Boolean(snapshot.stack.prodUrl || snapshot.stack.stageUrl),
-  );
+  updatePublishButtonState();
 
   $('env-warn-dot').style.display = !snapshot.envDoctor.healthy ? 'inline-block' : 'none';
 
@@ -1182,39 +1203,64 @@ function bindRunConsoleListeners(rootEl: HTMLElement) {
   if (pre) pre.scrollTop = pre.scrollHeight;
 }
 
-/* Focused Top-Right Publish Popover — ONLY what is needed to publish live */
+/* Stage-Gated Top-Right Publish / Republish Popover */
 function renderPublishPopover() {
   const pop = $('publish-popover');
   pop.classList.toggle('open', publishPopoverOpen);
   if (!publishPopoverOpen || !snapshot) return;
 
-  const { gates, stageUrl, prodUrl, ecosystem } = snapshot.stack;
+  const { gates, stageUrl, prodUrl, ecosystem, baseBranch } = snapshot.stack;
   const g = snapshot.git;
   const run = snapshot.currentRun;
   const isRunning = run?.status === 'running';
-  const hasDeploy = Boolean(gates.deployProd || gates.deployStage);
-  const primaryUrl = prodUrl || stageUrl || '';
+  const allowMsg = canSendMessage();
+  const hasPreviewErrors = capturedErrors.length > 0;
+  const hasChecks = Boolean(gates.fullVerify || gates.fastCheck || gates.e2eTest);
+  const primaryCheckStep = gates.fullVerify ? 'full_verify' : gates.fastCheck ? 'fast_check' : '';
+  const hasStage = Boolean(gates.deployStage || stageUrl);
+  const hasProd = Boolean(gates.deployProd || prodUrl);
+  const hasAnyCloud = hasStage || hasProd;
   const dirtyOrUnpushed = g.isRepo && (g.dirtyCount > 0 || g.aheadCount > 0);
+  const onDefaultBranch =
+    g.branch === g.defaultBranch || g.branch === 'main' || g.branch === 'master';
+  const isRepublish = Boolean(prodUrl && dirtyOrUnpushed);
+
+  const publishSteps = new Set([
+    'fast_check',
+    'full_verify',
+    'e2e_test',
+    'stage_e2e',
+    'git_sync',
+    'deploy_stage',
+    'deploy_stage_fast',
+    'deploy_prod',
+    'rollback_prod',
+  ]);
   const showPublishRunLog =
     Boolean(run) &&
-    (run?.step === 'deploy_prod' ||
-      run?.step === 'deploy_stage' ||
-      run?.step === 'deploy_stage_fast' ||
-      run?.step === 'rollback_prod') &&
+    publishSteps.has(run?.step || '') &&
     (run?.status === 'running' || run?.status === 'failed' || forceExpandConsole);
 
-  const statusLine = !hasDeploy
-    ? 'Connect Google Cloud, Firebase, or a custom deploy target'
+  const checksPassed = Boolean(
+    snapshot.steps.full_verify?.status === 'passed' ||
+      snapshot.steps.fast_check?.status === 'passed',
+  );
+  const stagePassed = Boolean(snapshot.steps.deploy_stage?.status === 'passed');
+
+  const statusLine = hasPreviewErrors
+    ? `Fix ${capturedErrors.length} preview error${capturedErrors.length === 1 ? '' : 's'} before releasing`
     : dirtyOrUnpushed
       ? `${g.dirtyCount > 0 ? `${g.dirtyCount} edited` : ''}${g.dirtyCount > 0 && g.aheadCount > 0 ? ' · ' : ''}${g.aheadCount > 0 ? `${g.aheadCount} unpushed` : ''} on ${g.branch}`
-      : `Ready to publish on ${g.isRepo ? g.branch : 'local workspace'}`;
+      : g.isRepo
+        ? `Ready on branch ${g.branch}`
+        : 'Ready in local workspace';
 
   pop.innerHTML = `
     <div style="display:flex;flex-direction:column;gap:3px;">
       <div class="pg-card-head">
         <div style="display:flex;align-items:center;gap:7px;">
-          <span class="pg-dot ${isRunning ? 'warn' : primaryUrl ? 'live' : ''}"></span>
-          <strong style="font-size:15px;">Publish</strong>
+          <span class="pg-dot ${hasPreviewErrors ? 'error' : isRunning ? 'warn' : prodUrl || stageUrl || g.remoteUrl ? 'live' : ''}"></span>
+          <strong style="font-size:15px;">${isRepublish ? 'Republish' : 'Publish'}</strong>
         </div>
         <button id="pub-open-cloud-settings" class="pg-pub-link-btn" type="button">${ICONS.settings} Manage</button>
       </div>
@@ -1222,125 +1268,255 @@ function renderPublishPopover() {
     </div>
 
     ${
-      hasDeploy || primaryUrl
+      hasPreviewErrors
         ? `
-      <div style="display:flex;flex-direction:column;gap:6px;">
-        <div class="pg-card-head">
-          <strong style="font-size:12px;">Website URL</strong>
+      <div class="pg-pub-blocker">
+        <div class="pg-pub-stage-head">
+          <span class="pg-pub-stage-title" style="color:var(--pg-danger);">${ICONS.alert}<span>Fix preview error${capturedErrors.length === 1 ? '' : 's'} (${capturedErrors.length})</span></span>
+        </div>
+        <div class="pg-subtitle">Resolve runtime issues in Live Preview before opening a PR or deploying.</div>
+        <div class="pg-actions-row">
+          <button id="pub-view-errors" class="pg-btn" type="button">View Issues</button>
           ${
-            ecosystem.cloud.providerLabel
-              ? `<span class="pg-badge success">${ICONS.cloud} ${escapeHtml(ecosystem.cloud.providerLabel)}</span>`
+            allowMsg
+              ? `<button id="pub-fix-errors-chat" class="pg-btn primary" type="button">${ICONS.sparkles} Fix in Chat</button>`
               : ''
           }
         </div>
-        <div class="pg-pub-url-group">
-          ${
-            primaryUrl
-              ? `
-            <div class="pg-pub-url-row">
-              <div style="display:flex;align-items:center;gap:7px;min-width:0;flex:1;">
-                <span class="pg-icon-inline">${ICONS.globe}</span>
-                <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(primaryUrl)}">${escapeHtml(formatDisplayHost(primaryUrl))}</strong>
-              </div>
-              <div class="pg-actions-row" style="flex-shrink:0;">
-                <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(primaryUrl)}" type="button" title="Copy URL">${ICONS.copy}</button>
-                <button class="pg-header-icon-btn" data-open-url="${escapeHtml(primaryUrl)}" type="button" title="Open live site">${ICONS.external}</button>
-              </div>
-            </div>`
-              : `
-            <div class="pg-pub-url-row">
-              <span class="pg-subtitle">No live URL set yet</span>
-              <button id="pub-set-url-link" class="pg-pub-link-btn" type="button">Add URL →</button>
-            </div>`
-          }
-          ${
-            stageUrl && stageUrl !== primaryUrl
-              ? `
-            <div class="pg-pub-url-row">
-              <span class="pg-subtitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Preview: ${escapeHtml(formatDisplayHost(stageUrl))}</span>
-              <button class="pg-pub-link-btn" data-open-url="${escapeHtml(stageUrl)}" type="button">Open ${ICONS.external}</button>
-            </div>`
-              : ''
-          }
-        </div>
-      </div>
+      </div>`
+        : `
+      <div class="pg-pub-health-strip">
+        <span style="display:inline-flex;align-items:center;gap:6px;font-weight:500;">${ICONS.shield}<span>Preview clean · Secret-safe</span></span>
+        ${ecosystem.cloud.providerLabel && hasAnyCloud ? `<span class="pg-badge success">${escapeHtml(ecosystem.cloud.providerLabel)}</span>` : ''}
+      </div>`
+    }
 
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--pg-text-secondary);">
-        <span style="display:inline-flex;align-items:center;gap:6px;">
-          ${ICONS.shield}
-          ${
-            isRunning
-              ? `Running ${escapeHtml(run?.label || 'checks')}…`
-              : dirtyOrUnpushed
-                ? 'Unsaved edits pending sync'
-                : 'Secret-safe · Checks ready'
-          }
-        </span>
-        ${
-          dirtyOrUnpushed && !isRunning
-            ? `<button id="pub-go-github-sync" class="pg-pub-link-btn" type="button">Sync GitHub →</button>`
-            : renderStepPill('Live', snapshot.steps.deploy_prod) ||
-              renderStepPill('Preview', snapshot.steps.deploy_stage)
-        }
-      </div>
-
-      ${showPublishRunLog && run ? renderRunConsoleBlock(run) : ''}
-
-      ${
-        pendingProdAction
-          ? `
-        <div class="pg-confirm-box">
-          <span>Confirm live <strong>${pendingProdAction === 'deploy_prod' ? 'Publish' : 'Rollback'}</strong>?</span>
-          <div class="pg-actions-row">
-            <button id="btn-confirm-prod" class="pg-btn danger" type="button">Confirm</button>
-            <button id="btn-cancel-prod" class="pg-btn" type="button">Cancel</button>
-          </div>
-        </div>`
-          : `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:2px;">
+    ${
+      hasChecks
+        ? `
+      <div class="pg-pub-stage">
+        <div class="pg-pub-stage-head">
+          <span class="pg-pub-stage-title">${ICONS.check}<span>Verify &amp; Test</span></span>
           <div class="pg-actions-row">
             ${
-              gates.deployStage && gates.deployProd
-                ? `<button class="pg-btn" data-run-step="deploy_stage" ${isRunning ? 'disabled' : ''} type="button">Preview</button>`
+              renderStepPill('Checks', snapshot.steps.full_verify || snapshot.steps.fast_check) ||
+              ''
+            }
+            ${renderStepPill('E2E', snapshot.steps.e2e_test) || ''}
+          </div>
+        </div>
+        <div class="pg-actions-row">
+          ${
+            primaryCheckStep
+              ? `<button class="pg-btn" data-run-step="${primaryCheckStep}" ${isRunning ? 'disabled' : ''} type="button">${ICONS.check} Run Checks</button>`
+              : ''
+          }
+          ${
+            gates.e2eTest
+              ? `<button class="pg-btn" data-run-step="e2e_test" ${isRunning ? 'disabled' : ''} type="button">${ICONS.play} Playwright E2E</button>`
+              : ''
+          }
+        </div>
+      </div>`
+        : ''
+    }
+
+    ${
+      g.isRepo && !hasPreviewErrors
+        ? `
+      <div class="pg-pub-stage">
+        <div class="pg-pub-stage-head">
+          <span class="pg-pub-stage-title">${ICONS.github}<span>GitHub &amp; Upstream</span></span>
+          <span class="pg-badge">${escapeHtml(g.branch)}</span>
+        </div>
+        ${
+          g.remoteUrl
+            ? `
+          <div class="pg-actions-row">
+            <button id="pub-toggle-pr" class="pg-btn ${!hasStage && !hasProd ? 'primary' : ''}" ${isRunning ? 'disabled' : ''} type="button">${ICONS.branch} PR to GitHub</button>
+            ${
+              dirtyOrUnpushed && !onDefaultBranch
+                ? `<button id="pub-git-sync" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button">Commit &amp; Push</button>`
                 : ''
+            }
+            ${
+              g.isFork
+                ? `<button id="pub-sync-upstream" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button">Sync Upstream</button>`
+                : ''
+            }
+          </div>
+          ${
+            showPublishPrForm
+              ? `
+            <div class="pg-field-grid" style="padding-top:4px;">
+              <div class="pg-subtitle">
+                ${
+                  onDefaultBranch
+                    ? `Creates a safe feature branch off <code>${escapeHtml(g.branch)}</code> &amp; opens PR.`
+                    : `Opens PR from <code>${escapeHtml(g.branch)}</code> → <code>${escapeHtml(baseBranch || g.defaultBranch)}</code>.`
+                }
+              </div>
+              <input id="pub-pr-title" class="pg-input" type="text" placeholder="Pull Request title" value="${escapeHtml(prTitleDraft)}" />
+              <div class="pg-actions-row">
+                <select id="pub-pr-mode" class="pg-input" style="flex:1;">
+                  <option value="draft" ${prDraftMode ? 'selected' : ''}>Draft PR</option>
+                  <option value="ready" ${!prDraftMode ? 'selected' : ''}>Ready PR</option>
+                </select>
+                ${
+                  g.isFork
+                    ? `<select id="pub-pr-target" class="pg-input" style="flex:1;">
+                        <option value="upstream" ${prTargetRepoDraft === 'upstream' ? 'selected' : ''}>Upstream</option>
+                        <option value="origin" ${prTargetRepoDraft === 'origin' ? 'selected' : ''}>My Fork</option>
+                      </select>`
+                    : ''
+                }
+              </div>
+              <div class="pg-actions-row">
+                <button id="pub-submit-pr" class="pg-btn primary" ${!g.ghAuthenticated || isRunning ? 'disabled' : ''} type="button">
+                  ${prDraftMode ? 'Open Draft PR' : 'Open Pull Request'}
+                </button>
+                <button id="pub-cancel-pr" class="pg-btn" type="button">Cancel</button>
+              </div>
+              ${!g.ghAuthenticated ? `<div class="pg-subtitle">Sign in via GitHub CLI (<code>gh auth login</code>) in Settings → GitHub first.</div>` : ''}
+            </div>`
+              : ''
+          }`
+            : `
+          <div class="pg-actions-row">
+            <button id="pub-go-github-sync" class="pg-btn" type="button">${ICONS.github} Connect GitHub →</button>
+          </div>`
+        }
+      </div>`
+        : ''
+    }
+
+    ${
+      hasStage && !hasPreviewErrors
+        ? `
+      <div class="pg-pub-stage">
+        <div class="pg-pub-stage-head">
+          <span class="pg-pub-stage-title">${ICONS.cloud}<span>Staging</span></span>
+          ${renderStepPill('Stage', snapshot.steps.deploy_stage) || ''}
+        </div>
+        ${
+          stageUrl
+            ? `
+          <div class="pg-pub-url-group">
+            <div class="pg-pub-url-row" style="padding:7px 10px;">
+              <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
+                <span class="pg-icon-inline">${ICONS.globe}</span>
+                <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(stageUrl)}">${escapeHtml(formatDisplayHost(stageUrl))}</strong>
+              </div>
+              <div class="pg-actions-row" style="flex-shrink:0;">
+                <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(stageUrl)}" type="button" title="Copy Staging URL">${ICONS.copy}</button>
+                <button class="pg-header-icon-btn" data-open-url="${escapeHtml(stageUrl)}" type="button" title="Open Staging">${ICONS.external}</button>
+              </div>
+            </div>
+          </div>`
+            : ''
+        }
+        <div class="pg-actions-row">
+          ${
+            gates.deployStage
+              ? `<button class="pg-btn ${!hasProd ? 'primary' : ''}" data-run-step="deploy_stage" ${isRunning ? 'disabled' : ''} type="button">Deploy to Stage</button>`
+              : ''
+          }
+          ${
+            gates.stageE2e
+              ? `<button class="pg-btn" data-run-step="stage_e2e" ${isRunning ? 'disabled' : ''} type="button">${ICONS.play} Stage E2E</button>`
+              : ''
+          }
+        </div>
+      </div>`
+        : ''
+    }
+
+    ${
+      hasProd && !hasPreviewErrors
+        ? `
+      <div class="pg-pub-stage">
+        <div class="pg-pub-stage-head">
+          <span class="pg-pub-stage-title">${ICONS.globe}<span>Production</span></span>
+          ${renderStepPill('Prod', snapshot.steps.deploy_prod) || ''}
+        </div>
+        ${
+          prodUrl
+            ? `
+          <div class="pg-pub-url-group">
+            <div class="pg-pub-url-row" style="padding:7px 10px;">
+              <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
+                <span class="pg-icon-inline">${ICONS.globe}</span>
+                <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(prodUrl)}">${escapeHtml(formatDisplayHost(prodUrl))}</strong>
+              </div>
+              <div class="pg-actions-row" style="flex-shrink:0;">
+                <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(prodUrl)}" type="button" title="Copy Production URL">${ICONS.copy}</button>
+                <button class="pg-header-icon-btn" data-open-url="${escapeHtml(prodUrl)}" type="button" title="Open Production">${ICONS.external}</button>
+              </div>
+            </div>
+          </div>`
+            : ''
+        }
+        ${
+          pendingProdAction
+            ? `
+          <div class="pg-confirm-box">
+            <span>Confirm <strong>${pendingProdAction === 'deploy_prod' ? 'Promote to Production' : 'Rollback Production'}</strong>?${
+              pendingProdAction === 'deploy_prod' &&
+              ((hasChecks && !checksPassed) || (hasStage && !stagePassed))
+                ? ' (Tip: running Checks / Stage first is recommended.)'
+                : ''
+            }</span>
+            <div class="pg-actions-row">
+              <button id="btn-confirm-prod" class="pg-btn danger" type="button">Confirm</button>
+              <button id="btn-cancel-prod" class="pg-btn" type="button">Cancel</button>
+            </div>
+          </div>`
+            : `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            ${
+              gates.deployProd
+                ? `<button id="btn-req-prod" class="pg-pub-cta-pill" style="height:32px;padding:0 14px;" ${isRunning ? 'disabled' : ''} type="button">Promote to Production</button>`
+                : `<button id="pub-set-url-link" class="pg-pub-link-btn" type="button">Configure deploy command →</button>`
             }
             ${
               gates.rollbackProd
-                ? `<button id="btn-req-rollback" class="pg-pub-link-btn" style="color:var(--pg-danger);" ${isRunning ? 'disabled' : ''} type="button">Rollback</button>`
+                ? `<button id="btn-req-rollback" class="pg-pub-link-btn" style="color:var(--pg-danger);" ${isRunning ? 'disabled' : ''} type="button">Rollback Production</button>`
                 : ''
             }
+          </div>`
+        }
+      </div>`
+        : ''
+    }
+
+    ${showPublishRunLog && run ? renderRunConsoleBlock(run) : ''}
+
+    ${
+      !hasAnyCloud
+        ? `
+      <details class="pg-details" ${!g.isRepo ? 'open' : ''}>
+        <summary>+ Connect Cloud Hosting (Firebase / Cloud Run)</summary>
+        <div class="pg-pub-url-group" style="margin-top:6px;">
+          <div class="pg-pub-url-row" style="padding:8px 10px;">
+            <div>
+              <strong style="font-size:12px;">Firebase Hosting</strong>
+              <div class="pg-subtitle">Preview channels &amp; CDN</div>
+            </div>
+            <button id="pub-setup-firebase" class="pg-btn primary" type="button">${ICONS.sparkles} Connect</button>
           </div>
-          ${
-            gates.deployProd
-              ? `<button id="btn-req-prod" class="pg-pub-cta-pill" ${isRunning ? 'disabled' : ''} type="button">Publish changes</button>`
-              : gates.deployStage
-                ? `<button class="pg-pub-cta-pill" data-run-step="deploy_stage" ${isRunning ? 'disabled' : ''} type="button">Publish preview</button>`
-                : ''
-          }
-        </div>`
-      }
-    `
-        : `
-      <div class="pg-pub-url-group">
-        <div class="pg-pub-url-row">
-          <div>
-            <strong style="font-size:12.5px;">Firebase Hosting</strong>
-            <div class="pg-subtitle">Instant preview channels &amp; global CDN</div>
+          <div class="pg-pub-url-row" style="padding:8px 10px;">
+            <div>
+              <strong style="font-size:12px;">Google Cloud Run</strong>
+              <div class="pg-subtitle">Full-stack apps &amp; APIs</div>
+            </div>
+            <button id="pub-setup-cloudrun" class="pg-btn primary" type="button">${ICONS.sparkles} Connect</button>
           </div>
-          <button id="pub-setup-firebase" class="pg-btn primary" type="button">${ICONS.sparkles} Connect</button>
         </div>
-        <div class="pg-pub-url-row">
-          <div>
-            <strong style="font-size:12.5px;">Google Cloud Run</strong>
-            <div class="pg-subtitle">Full-stack web apps, APIs &amp; containers</div>
-          </div>
-          <button id="pub-setup-cloudrun" class="pg-btn primary" type="button">${ICONS.sparkles} Connect</button>
+        <div style="display:flex;justify-content:flex-end;margin-top:6px;">
+          <button id="pub-setup-custom" class="pg-pub-link-btn" type="button">Custom deploy command →</button>
         </div>
-      </div>
-      <div style="display:flex;justify-content:flex-end;">
-        <button id="pub-setup-custom" class="pg-pub-link-btn" type="button">Or configure custom URL &amp; deploy command →</button>
-      </div>
-    `
+      </details>`
+        : ''
     }
   `;
 
@@ -1348,9 +1524,26 @@ function renderPublishPopover() {
     bindRunConsoleListeners(pop);
   }
 
+  pop.querySelector('#pub-view-errors')?.addEventListener('click', () => {
+    setPublishPopoverOpen(false);
+    errorDrawerOpen = true;
+    renderErrorsUI();
+  });
+  pop.querySelector('#pub-fix-errors-chat')?.addEventListener('click', () => {
+    setPublishPopoverOpen(false);
+    const summary = capturedErrors
+      .slice(0, 5)
+      .map((e, i) => `${i + 1}. [${e.kind}] ${e.message}${e.url ? ` (${e.url})` : ''}`)
+      .join('\n');
+    void sendPromptToAgent(
+      `Please fix these Live Preview runtime error(s) in \`${snapshot?.workspace || ''}\` so we can safely publish:\n\n${summary}`,
+      'Sent preview errors to chat to fix.',
+    );
+  });
+
   pop.querySelector('#pub-open-cloud-settings')?.addEventListener('click', () => {
     setPublishPopoverOpen(false);
-    openDrawer('settings', 'cloud');
+    openDrawer('settings', hasAnyCloud ? 'cloud' : 'github');
   });
   pop.querySelector('#pub-set-url-link')?.addEventListener('click', () => {
     setPublishPopoverOpen(false);
@@ -1363,6 +1556,58 @@ function renderPublishPopover() {
   pop.querySelector('#pub-go-github-sync')?.addEventListener('click', () => {
     setPublishPopoverOpen(false);
     openDrawer('settings', 'github');
+  });
+
+  pop.querySelector('#pub-toggle-pr')?.addEventListener('click', () => {
+    showPublishPrForm = !showPublishPrForm;
+    renderPublishPopover();
+  });
+  pop.querySelector('#pub-cancel-pr')?.addEventListener('click', () => {
+    showPublishPrForm = false;
+    renderPublishPopover();
+  });
+  const pubPrTitleInp = pop.querySelector('#pub-pr-title') as HTMLInputElement | null;
+  pubPrTitleInp?.addEventListener('input', () => {
+    prTitleDraft = pubPrTitleInp.value;
+  });
+  const pubPrModeSel = pop.querySelector('#pub-pr-mode') as HTMLSelectElement | null;
+  pubPrModeSel?.addEventListener('change', () => {
+    prDraftMode = pubPrModeSel.value !== 'ready';
+    renderPublishPopover();
+  });
+  const pubPrTargetSel = pop.querySelector('#pub-pr-target') as HTMLSelectElement | null;
+  pubPrTargetSel?.addEventListener('change', () => {
+    prTargetRepoDraft = pubPrTargetSel.value === 'origin' ? 'origin' : 'upstream';
+  });
+  pop.querySelector('#pub-submit-pr')?.addEventListener('click', async () => {
+    const res = await callAppTool('app_create_pr', {
+      draft: prDraftMode,
+      targetRepo: g.isFork ? prTargetRepoDraft : 'origin',
+      prTitle: (pubPrTitleInp?.value || prTitleDraft || '').trim() || undefined,
+    });
+    const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
+    if (nextSnap) {
+      showPublishPrForm = false;
+      prTitleDraft = '';
+      applySnapshot(nextSnap);
+    }
+    const prRes = nextSnap?.draftPrResult;
+    if (prRes?.ok && prRes.prUrl) {
+      showToast(`PR opened: ${prRes.prUrl}`);
+      void openUrlOrPane(prRes.prUrl);
+    } else {
+      showToast(prRes?.error || 'Could not create Pull Request.');
+    }
+  });
+  pop.querySelector('#pub-git-sync')?.addEventListener('click', () => {
+    void triggerStep('git_sync', false, '');
+  });
+  pop.querySelector('#pub-sync-upstream')?.addEventListener('click', async () => {
+    const res = await callAppTool('app_github_collab', { action: 'sync_upstream' });
+    const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
+    if (nextSnap) applySnapshot(nextSnap);
+    const cr = nextSnap?.collabResult;
+    showToast(cr?.ok ? cr.message || 'Synced with upstream.' : cr?.error || 'Sync failed.');
   });
 
   pop.querySelector('#pub-setup-firebase')?.addEventListener('click', () => {
@@ -1425,6 +1670,8 @@ function renderErrorsUI() {
   if (count === 0) errorDrawerOpen = false;
 
   $('error-drawer').classList.toggle('open', errorDrawerOpen);
+  updatePublishButtonState();
+  if (publishPopoverOpen) renderPublishPopover();
 
   const list = $('error-list');
   if (count === 0) {
@@ -2685,7 +2932,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:13px;height:13px;"></span>
           <strong style="font-size:13.5px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.1</span>
+          <span class="pg-badge">v0.3.2</span>
         </div>
         <span class="pg-badge success">AGPL-3.0-only</span>
       </div>
