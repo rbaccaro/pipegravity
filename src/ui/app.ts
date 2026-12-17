@@ -15,7 +15,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.0' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.1' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -2102,7 +2102,7 @@ function renderSettingsDrawer() {
           ? `
         <div class="pg-subcard">
           <div class="pg-card-head">
-            <strong style="font-size:12.5px;">${ICONS.branch} Git Branch</strong>
+            <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;">${ICONS.branch}<span>Git Branch</span></strong>
             <div class="pg-actions-row">
               ${g.isFork ? '<span class="pg-badge">Fork</span>' : ''}
               <span class="pg-badge">${escapeHtml(g.branch)}</span>
@@ -2685,7 +2685,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:13px;height:13px;"></span>
           <strong style="font-size:13.5px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.0</span>
+          <span class="pg-badge">v0.3.1</span>
         </div>
         <span class="pg-badge success">AGPL-3.0-only</span>
       </div>
