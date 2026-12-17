@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  browseDirectoryEntries,
   detectAncestorWorkspace,
   detectSafeProjectsParentDir,
   detectWorkspaceStack,
@@ -308,8 +309,9 @@ describe('Framework & Stack Auto-Detection (100% Agnostic)', () => {
     expect(savedOnDisk.lastWorkspace).toBe(canonicalRenamed);
     expect(savedOnDisk.workspaceOverrides[canonicalRenamed]).toBeDefined();
 
-    // Implicit fallback skips `isAntigravityPluginRepo(pluginRepoSibling)` even if listed in lastWorkspace/cwd
+    // Implicit fallback AND mcpRoots skip `isAntigravityPluginRepo(pluginRepoSibling)` when a real web app exists
     const fallbackResolved = resolveActiveWorkspace({
+      mcpRoots: [pluginRepoSibling, canonicalRenamed],
       persistedState: {
         lastWorkspace: pluginRepoSibling,
         recentWorkspaces: [pluginRepoSibling, canonicalRenamed],
@@ -318,6 +320,20 @@ describe('Framework & Stack Auto-Detection (100% Agnostic)', () => {
       stateFilePath: false,
     });
     expect(fs.realpathSync(fallbackResolved)).toBe(canonicalRenamed);
+
+    // Visual folder browser (`browseDirectoryEntries`) lists projects first, hides hidden/plugin-cache dirs, and never reads .env
+    fs.mkdirSync(path.join(parentAppsDir, '.secret-hidden'), { recursive: true });
+    fs.mkdirSync(path.join(parentAppsDir, 'node_modules'), { recursive: true });
+    fs.mkdirSync(path.join(parentAppsDir, 'plain-notes'), { recursive: true });
+    const browsed = browseDirectoryEntries(parentAppsDir);
+    expect(browsed.currentDir).toBe(fs.realpathSync(parentAppsDir));
+    const entryNames = browsed.entries.map((e) => e.name);
+    expect(entryNames).toContain('Civic.Center-OS');
+    expect(entryNames).toContain('plain-notes');
+    expect(entryNames).not.toContain('.secret-hidden');
+    expect(entryNames).not.toContain('node_modules');
+    expect(browsed.entries[0].name).toBe('Civic.Center-OS');
+    expect(browsed.entries[0].isProject).toBe(true);
 
     // Unbound container checks ($HOME, /, os.tmpdir()) must never be treated as a single web project
     expect(isUnboundWorkspaceDir(os.homedir())).toBe(true);

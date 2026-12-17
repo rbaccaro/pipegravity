@@ -309,6 +309,97 @@ function looksLikeWebOrCodeProject(dirPath) {
   });
 }
 
+const SKIPPED_BROWSE_DIR_NAMES = new Set([
+  'node_modules',
+  'bower_components',
+  'Library',
+  'AppData',
+  '$Recycle.Bin',
+  'System Volume Information',
+  '__pycache__',
+]);
+
+/**
+ * Safely lists visible subdirectories inside `dirPath` (never reading `.env` or file contents)
+ * so non-technical users can visually browse and pick an existing project folder or a parent
+ * folder for a brand-new project without typing terminal paths.
+ *
+ * @param {string | null | undefined} dirPath
+ * @param {{ persistedState?: Record<string, any> | null, limit?: number }} [options]
+ */
+export function browseDirectoryEntries(dirPath, { persistedState = null, limit = 80 } = {}) {
+  const expanded = expandUserPath(dirPath);
+  let baseDir = '';
+  if (expanded && isValidDirectory(expanded)) {
+    baseDir = canonicalizePath(expanded);
+  } else if (expanded) {
+    const parentCand = path.dirname(path.resolve(expanded));
+    if (isValidDirectory(parentCand)) {
+      baseDir = canonicalizePath(parentCand);
+    }
+  }
+  if (!baseDir) {
+    baseDir =
+      detectSafeProjectsParentDir(persistedState) || canonicalizePath(os.homedir());
+  }
+
+  const rootPath = path.parse(baseDir).root;
+  const parentDir = baseDir !== rootPath ? path.dirname(baseDir) : null;
+  const canSelectAsProject =
+    !isUnboundWorkspaceDir(baseDir) &&
+    !isInstalledPluginCachePath(baseDir) &&
+    !isAntigravityPluginRepo(baseDir);
+
+  let rawEntries = [];
+  try {
+    rawEntries = fs.readdirSync(baseDir, { withFileTypes: true });
+  } catch {
+    rawEntries = [];
+  }
+
+  const subdirs = [];
+  for (const dirent of rawEntries) {
+    if (!dirent.isDirectory()) continue;
+    const name = dirent.name;
+    if (!name || name.startsWith('.') || SKIPPED_BROWSE_DIR_NAMES.has(name)) continue;
+    const fullPath = path.join(baseDir, name);
+    if (isInstalledPluginCachePath(fullPath)) continue;
+    const pluginRepo = isAntigravityPluginRepo(fullPath);
+    const isProject = !pluginRepo && looksLikeWebOrCodeProject(fullPath);
+    let framework = '';
+    if (isProject) {
+      try {
+        framework = detectWorkspaceStack(fullPath).framework;
+      } catch {
+        framework = 'project';
+      }
+    } else if (pluginRepo) {
+      framework = 'plugin';
+    }
+    subdirs.push({
+      name,
+      path: canonicalizePath(fullPath),
+      isProject,
+      isPluginRepo: pluginRepo,
+      framework,
+    });
+  }
+
+  subdirs.sort((a, b) => {
+    if (a.isProject !== b.isProject) return a.isProject ? -1 : 1;
+    if (a.isPluginRepo !== b.isPluginRepo) return a.isPluginRepo ? 1 : -1;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+  });
+
+  return {
+    currentDir: baseDir,
+    parentDir,
+    canSelectAsProject,
+    isCurrentDirProject: canSelectAsProject && looksLikeWebOrCodeProject(baseDir),
+    entries: subdirs.slice(0, Math.max(1, Number(limit) || 80)),
+  };
+}
+
 function migrateWorkspaceStateKeys(persistedState, oldKeys, newPath, stateFilePath) {
   if (!persistedState || typeof persistedState !== 'object') return;
   let mutated = false;
@@ -544,13 +635,20 @@ export function resolveActiveWorkspace({
     if (healedExplicit) return healedExplicit;
   }
 
+  const resolvedRoots = [];
   for (const root of mcpRoots) {
     if (isValidDirectory(root)) {
-      return path.resolve(root);
+      resolvedRoots.push(path.resolve(root));
+      continue;
     }
     const healedRoot = healRenamedWorkspacePath(root, persistedState, stateFilePath);
-    if (healedRoot) return healedRoot;
+    if (healedRoot) resolvedRoots.push(healedRoot);
   }
+  const nonPluginRoot = resolvedRoots.find(
+    (r) => !isInstalledPluginCachePath(r) && !isAntigravityPluginRepo(r),
+  );
+  if (nonPluginRoot) return nonPluginRoot;
+  if (resolvedRoots.length > 0) return resolvedRoots[0];
 
   const ancestor = detectAncestorWorkspace(pluginRoot);
   if (ancestor) return ancestor;

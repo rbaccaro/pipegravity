@@ -728,15 +728,150 @@ describe('MCP Stdio Server End-to-End Integration', () => {
       'Civic Center Renamed Live',
     );
 
-    // 6. Verify UI bundle exposes `app_create_project`, centered `pg-preview-cluster`, and NO cross-project `data-switch-ws` or `tab-btn-ship`
+    // 6. Verify UI bundle exposes `app_create_project`, `app_browse_folders`, `pop-btn-change-folder`, centered `pg-preview-cluster`, and NO cross-project `data-switch-ws` or `tab-btn-ship`
     const uiRes = await client.request('resources/read', { uri: 'ui://pipegravity/app.html' });
     const uiHtml = (
       uiRes.result as { contents: Array<{ text: string }> }
     ).contents[0].text;
     expect(uiHtml).toContain('app_create_project');
+    expect(uiHtml).toContain('app_browse_folders');
+    expect(uiHtml).toContain('pop-btn-change-folder');
+    expect(uiHtml).toContain('pop-btn-new-project');
     expect(uiHtml).toContain('set-workspace');
     expect(uiHtml).toContain('pg-preview-cluster');
     expect(uiHtml).not.toContain('data-switch-ws');
     expect(uiHtml).not.toContain('tab-btn-ship');
+  });
+
+  it('skips PipeGravity plugin repo in mcpRoots to auto-detect Civic.Center-OS, asks confirmation on 2+ open apps, and supports app_browse_folders', async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-roots-filter-state-'));
+    const appsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-roots-filter-apps-'));
+    tempDirs.push(stateDir, appsDir);
+
+    const pluginRepoDir = path.join(appsDir, 'PipeGravity');
+    const civicAppDir = path.join(appsDir, 'Civic.Center-OS');
+    const secondAppDir = path.join(appsDir, 'Second-App');
+
+    fs.mkdirSync(pluginRepoDir, { recursive: true });
+    fs.writeFileSync(path.join(pluginRepoDir, 'plugin.json'), JSON.stringify({ name: 'pipegravity' }));
+    fs.writeFileSync(path.join(pluginRepoDir, 'mcp_config.json'), JSON.stringify({ mcpServers: {} }));
+    fs.writeFileSync(
+      path.join(pluginRepoDir, 'package.json'),
+      JSON.stringify({ name: 'pipegravity', scripts: { build: 'node build.mjs' } }),
+    );
+
+    fs.mkdirSync(civicAppDir, { recursive: true });
+    fs.writeFileSync(path.join(civicAppDir, 'index.html'), '<!doctype html><h1>Civic Center App</h1>');
+
+    fs.mkdirSync(secondAppDir, { recursive: true });
+    fs.writeFileSync(path.join(secondAppDir, 'index.html'), '<!doctype html><h1>Second App</h1>');
+
+    let currentRoots = [
+      { uri: pathToFileURL(pluginRepoDir).href, name: 'PipeGravity' },
+      { uri: pathToFileURL(civicAppDir).href, name: 'Civic.Center-OS' },
+    ];
+
+    const client = new StdioMcpClient({ PLUGIN_DATA: stateDir });
+    clients.push(client);
+
+    await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: { roots: { listChanged: true } },
+      clientInfo: { name: 'antigravity-multi-root-test', version: '1.0.0' },
+    });
+
+    client.notify('notifications/initialized', {});
+    const initRootsReq = await client.waitForServerRequest('roots/list');
+    client.respond(initRootsReq.id, { roots: currentRoots });
+    await new Promise((r) => setTimeout(r, 50));
+
+    // 1. Clicking `+ PipeGravity` (`open_pipegravity({})`) skips `PipeGravity` plugin repo and detects `Civic.Center-OS`!
+    const openPromise1 = client.request('tools/call', {
+      name: 'open_pipegravity',
+      arguments: {},
+    });
+    const refreshReq1 = await client.waitForServerRequest('roots/list');
+    client.respond(refreshReq1.id, { roots: currentRoots });
+    const openResp1 = await openPromise1;
+    const snap1 = (
+      openResp1.result as {
+        structuredContent: {
+          workspace: string;
+          workspaceState: string;
+          preview: { running: boolean };
+        };
+      }
+    ).structuredContent;
+    expect(snap1.workspaceState).toBe('bound');
+    expect(snap1.workspace).toBe(fs.realpathSync(civicAppDir));
+    expect(snap1.preview.running).toBe(true);
+
+    // 2. When ONLY `PipeGravity` plugin repo is in mcpRoots (e.g. brand-new chat with no app folder yet),
+    // `open_pipegravity({})` enters `needs_project_folder` instead of hijacking `PipeGravity` or `lastFallbackWorkspace`!
+    currentRoots = [{ uri: pathToFileURL(pluginRepoDir).href, name: 'PipeGravity' }];
+    const openPromise2 = client.request('tools/call', {
+      name: 'open_pipegravity',
+      arguments: {},
+    });
+    const refreshReq2 = await client.waitForServerRequest('roots/list');
+    client.respond(refreshReq2.id, { roots: currentRoots });
+    const openResp2 = await openPromise2;
+    const snap2 = (
+      openResp2.result as {
+        structuredContent: {
+          workspace: string;
+          workspaceState: string;
+          openIdeProjects: Array<{ workspace: string }>;
+        };
+      }
+    ).structuredContent;
+    expect(snap2.workspaceState).toBe('needs_project_folder');
+    expect(snap2.workspace).toBe('');
+    expect(snap2.openIdeProjects).toEqual([]);
+
+    // 3. When 2+ real web apps are open simultaneously across windows, `open_pipegravity({})` asks user to confirm in 1 click!
+    currentRoots = [
+      { uri: pathToFileURL(civicAppDir).href, name: 'Civic.Center-OS' },
+      { uri: pathToFileURL(secondAppDir).href, name: 'Second-App' },
+    ];
+    const openPromise3 = client.request('tools/call', {
+      name: 'open_pipegravity',
+      arguments: {},
+    });
+    const refreshReq3 = await client.waitForServerRequest('roots/list');
+    client.respond(refreshReq3.id, { roots: currentRoots });
+    const openResp3 = await openPromise3;
+    const snap3 = (
+      openResp3.result as {
+        structuredContent: {
+          workspaceState: string;
+          openIdeProjects: Array<{ workspace: string; projectName: string }>;
+        };
+      }
+    ).structuredContent;
+    expect(snap3.workspaceState).toBe('needs_project_folder');
+    expect(snap3.openIdeProjects.map((p) => p.workspace)).toEqual([
+      fs.realpathSync(civicAppDir),
+      fs.realpathSync(secondAppDir),
+    ]);
+
+    // 4. Visual folder browser (`app_browse_folders`) returns clickable project entries cleanly
+    const browseResp = await client.request('tools/call', {
+      name: 'app_browse_folders',
+      arguments: { dirPath: appsDir },
+    });
+    const browseData = (
+      browseResp.result as {
+        isError: boolean;
+        structuredContent: {
+          currentDir: string;
+          entries: Array<{ name: string; isProject: boolean; isPluginRepo: boolean }>;
+        };
+      }
+    ).structuredContent;
+    expect((browseResp.result as { isError: boolean }).isError).toBe(false);
+    expect(browseData.currentDir).toBe(fs.realpathSync(appsDir));
+    expect(browseData.entries.some((e) => e.name === 'Civic.Center-OS' && e.isProject)).toBe(true);
+    expect(browseData.entries.some((e) => e.name === 'PipeGravity' && e.isPluginRepo)).toBe(true);
   });
 });

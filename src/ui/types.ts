@@ -175,10 +175,27 @@ export interface CandidateProjectItem {
   framework: string;
 }
 
+export interface BrowseDirectoryEntry {
+  name: string;
+  path: string;
+  isProject: boolean;
+  isPluginRepo: boolean;
+  framework: string;
+}
+
+export interface BrowseFoldersResult {
+  currentDir: string;
+  parentDir: string | null;
+  canSelectAsProject: boolean;
+  isCurrentDirProject: boolean;
+  entries: BrowseDirectoryEntry[];
+}
+
 export interface PipeGravitySnapshot {
   workspace: string;
   workspaceState?: 'bound' | 'needs_project_folder';
   suggestedParentDir?: string | null;
+  openIdeProjects?: CandidateProjectItem[];
   workspaceEpoch?: number;
   activeWorkspace?: string;
   isPluginRepo?: boolean;
