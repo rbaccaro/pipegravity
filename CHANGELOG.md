@@ -4,6 +4,12 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.9] - 2026-12-17
+
+### Fixed
+
+- **Responsive Topbar & Icon Layout (`src/ui/styles.css`):** Prevented header controls from overlapping in narrow Antigravity Side Panes (`<= 680px`) by wrapping the browser bar (`viewport`, `reload / route`, `select`, `pop-out`) cleanly onto row 2 while keeping the project cluster (`PipeGravity | History | Settings`) and `● Publish` button neatly aligned on row 1 with extra-narrow (`<= 380px`) sizing rules.
+
 ## [0.2.8] - 2026-12-17
 
 ### Added & Polished
