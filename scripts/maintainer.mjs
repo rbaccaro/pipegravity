@@ -119,6 +119,11 @@ function cmdRelease(versionArg) {
     `const SERVER_VERSION = '${ver}';`,
   );
   replaceRegexInFile(
+    path.join(ROOT, 'src', 'server', 'upstream-contribute.mjs'),
+    /version = '\d+\.\d+\.\d+[^']*'/g,
+    `version = '${ver}'`,
+  );
+  replaceRegexInFile(
     path.join(ROOT, 'src', 'ui', 'app.ts'),
     /new App\(\{ name: 'PipeGravity', version: '[^']+' \}/,
     `new App({ name: 'PipeGravity', version: '${ver}' }`,

@@ -14,7 +14,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.2.0' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.2.1' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -1721,7 +1721,7 @@ function renderSettingsDrawer() {
           <div style="display:flex;align-items:center;gap:8px;">
             <span class="pg-logo-dot" style="width:14px;height:14px;border-radius:4px;"></span>
             <strong style="font-size:14px;">PipeGravity</strong>
-            <span class="pg-badge">v0.2.0</span>
+            <span class="pg-badge">v0.2.1</span>
           </div>
           <span class="pg-badge success">AGPL-3.0-only</span>
         </div>

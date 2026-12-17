@@ -4,6 +4,15 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-16
+
+### Added & Fixed
+
+- **Cold-Boot `PLUGIN_ROOT` Workspace Isolation (`src/server/detector.mjs`, `src/server/server.mjs`):** Prevents `PLUGIN_ROOT` from overwriting `lastWorkspace` when MCP resource queries arrive before `roots/list` or `open_pipegravity({ workspacePath })`.
+- **Document-Scoped Standby HTML (`src/proxy/bridge-proxy.mjs`):** Serves `200 text/html` onboarding HTML strictly on top-level/iframe document navigations and returns `503` JSON (`x-pipegravity-standby: 1`) on HMR module/API requests while suppressing false-positive standby `http-5xx` captures.
+- **1-Click `↻ Restart` + Cross-Platform Port Reclaim (`src/server/platform.mjs`, `src/ui/`):** Added explicit **`↻`** restart control in the Preview sub-bar and safe loopback listener termination (`>= 1024`) on POSIX & Windows.
+- **Faster Cross-OS CI Matrix (`.github/workflows/ci.yml`):** Streamlined PR verification from `6 → 4` jobs (`ubuntu-latest` Node 20/22 + `macos-latest` Node 22 + `windows-latest` Node 22) to halve macOS runner queue wait times.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added
