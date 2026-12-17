@@ -16,7 +16,7 @@ PipeGravity (`pipegravity_pipegravity`) embeds a streamlined visual **`Preview`*
 
 ## 1. Opening & Configuring PipeGravity via Chat
 
-1. **Always pass `workspacePath` (1 Window = 1 Isolated Project):** Always call `open_pipegravity` (`mcp_pipegravity_pipegravity_open_pipegravity`) and `configure_pipegravity` with the **current conversation's active workspace absolute path** (`workspacePath`). PipeGravity pins each window's UI pane and dedicated loopback HMR proxy strictly to its own project in memory so multiple open Antigravity windows never interfere with one another:
+1. **Always pass `workspacePath` (Zero-Touch Auto-Start & Self-Healing):** Always call `open_pipegravity` (`mcp_pipegravity_pipegravity_open_pipegravity`) and `configure_pipegravity` with the **current conversation's active workspace absolute path** (`workspacePath`). PipeGravity automatically starts the detected preview server, self-heals renamed project folders on disk, syncs open Side Panes via `workspaceEpoch`, and allocates a dedicated loopback HMR proxy port per workspace:
    ```json
    {
      "workspacePath": "/absolute/path/to/active/workspace",

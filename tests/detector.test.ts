@@ -7,6 +7,9 @@ import {
   detectAncestorWorkspace,
   detectWorkspaceStack,
   getStateFilePath,
+  healRenamedWorkspacePath,
+  isAntigravityPluginRepo,
+  loadPersistedState,
   resolveActiveWorkspace,
   writeProjectConfigFile,
 } from '../src/server/detector.mjs';
@@ -225,5 +228,93 @@ describe('Framework & Stack Auto-Detection (100% Agnostic)', () => {
         pluginRoot: globalPluginDir,
       }),
     ).toBe(path.resolve(globalPluginDir));
+  });
+
+  it('self-heals renamed sibling folders (Civic Center -> Civic.Center-OS), migrates overrides, and skips isAntigravityPluginRepo on fallback', () => {
+    const parentAppsDir = makeTempDir('apps-parent');
+    const stateDir = makeTempDir('rename-state');
+    const stateFile = path.join(stateDir, 'pipegravity-state.json');
+
+    const oldFolderPath = path.join(parentAppsDir, 'Civic Center');
+    const renamedFolderPath = path.join(parentAppsDir, 'Civic.Center-OS');
+    const pluginRepoSibling = path.join(parentAppsDir, 'PipeGravity');
+
+    // 1. Sibling non-web Antigravity plugin source repo (plugin.json + mcp_config.json, no dev script or index.html)
+    fs.mkdirSync(pluginRepoSibling, { recursive: true });
+    fs.writeFileSync(path.join(pluginRepoSibling, 'plugin.json'), JSON.stringify({ name: 'pipegravity' }));
+    fs.writeFileSync(path.join(pluginRepoSibling, 'mcp_config.json'), JSON.stringify({ mcpServers: {} }));
+    fs.writeFileSync(
+      path.join(pluginRepoSibling, 'package.json'),
+      JSON.stringify({ name: 'pipegravity', scripts: { build: 'node build.mjs', test: 'vitest run' } }),
+    );
+    expect(isAntigravityPluginRepo(pluginRepoSibling)).toBe(true);
+
+    // 2. Renamed sibling web project (`Civic Center` renamed on disk to `Civic.Center-OS`)
+    fs.mkdirSync(renamedFolderPath, { recursive: true });
+    fs.writeFileSync(
+      path.join(renamedFolderPath, 'package.json'),
+      JSON.stringify({
+        name: 'civic-center-os',
+        scripts: { dev: 'vite --port 8080' },
+        devDependencies: { vite: '^6.0.0' },
+      }),
+    );
+    expect(isAntigravityPluginRepo(renamedFolderPath)).toBe(false);
+
+    const persistedState: {
+      lastWorkspace: string | null;
+      recentWorkspaces: string[];
+      autoHeal: boolean;
+      workspaceOverrides: Record<string, Record<string, unknown>>;
+      stepHistory: Record<string, Record<string, unknown>>;
+    } = {
+      lastWorkspace: oldFolderPath,
+      recentWorkspaces: [oldFolderPath, pluginRepoSibling],
+      autoHeal: false,
+      workspaceOverrides: {
+        [oldFolderPath]: {
+          projectName: 'Civic Center',
+          devPort: 8080,
+          stageUrl: 'https://stage.example.org',
+        },
+      },
+      stepHistory: {
+        [oldFolderPath]: {
+          fast_check: { status: 'passed', durationMs: 420 },
+        },
+      },
+    };
+
+    const canonicalRenamed = fs.realpathSync(renamedFolderPath);
+    const healed = healRenamedWorkspacePath(oldFolderPath, persistedState, stateFile);
+    expect(healed).toBe(canonicalRenamed);
+
+    // Overrides, stepHistory, lastWorkspace, and recentWorkspaces migrated & persisted cleanly
+    expect(persistedState.workspaceOverrides[oldFolderPath]).toBeUndefined();
+    expect(persistedState.workspaceOverrides[canonicalRenamed]).toMatchObject({
+      projectName: 'Civic Center',
+      devPort: 8080,
+      stageUrl: 'https://stage.example.org',
+    });
+    expect(persistedState.stepHistory[canonicalRenamed]).toMatchObject({
+      fast_check: { status: 'passed', durationMs: 420 },
+    });
+    expect(persistedState.lastWorkspace).toBe(canonicalRenamed);
+    expect(persistedState.recentWorkspaces).toContain(canonicalRenamed);
+
+    const savedOnDisk = loadPersistedState(stateFile);
+    expect(savedOnDisk.lastWorkspace).toBe(canonicalRenamed);
+    expect(savedOnDisk.workspaceOverrides[canonicalRenamed]).toBeDefined();
+
+    // Implicit fallback skips `isAntigravityPluginRepo(pluginRepoSibling)` even if listed in lastWorkspace/cwd
+    const fallbackResolved = resolveActiveWorkspace({
+      persistedState: {
+        lastWorkspace: pluginRepoSibling,
+        recentWorkspaces: [pluginRepoSibling, canonicalRenamed],
+      },
+      cwd: pluginRepoSibling,
+      stateFilePath: false,
+    });
+    expect(fs.realpathSync(fallbackResolved)).toBe(canonicalRenamed);
   });
 });

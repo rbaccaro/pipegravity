@@ -11,7 +11,7 @@
       <!-- Single Unified Top Command Bar -->
       <header class="pg-topbar">
         <div class="pg-topbar-left">
-          <button id="btn-project-menu" class="pg-project-pill" type="button" title="Git branch for this project">
+          <button id="btn-project-menu" class="pg-project-pill" type="button" title="Switch project or Git branch">
             <span class="pg-logo-dot" aria-hidden="true"></span>
             <span id="hdr-project" class="pg-project-name">project</span>
             <span class="pg-sep">·</span>
@@ -41,8 +41,8 @@
         </div>
       </header>
 
-      <!-- Floating Git Branch Popover (Strictly scoped to this window's project) -->
-      <div id="project-popover" class="pg-popover" role="dialog" aria-label="Git Branch Switcher"></div>
+      <!-- Floating Project & Git Branch Popover -->
+      <div id="project-popover" class="pg-popover" role="dialog" aria-label="Project &amp; Branch Switcher"></div>
 
       <main id="main-content" class="pg-main">
         <!-- MODE 1: CLEAN LIVE PREVIEW (Persistent iframe container — never destroyed across mode switches) -->

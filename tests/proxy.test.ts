@@ -131,6 +131,17 @@ describe('Local HMR Bridge Reverse Proxy', () => {
     expect(html).toContain('data-starter-prompt=');
     expect(html).toContain('50%+');
     expect(html).toContain('window.__pipegravity_bridge__');
+    expect(html).toContain('/__pipegravity_status__');
+
+    // Existing app (`framework !== 'starter'`) shows minimal "Starting <projectName>…" loader and omits starter cards
+    const existingBootHtml = buildStandbyHtml(8080, {
+      projectName: 'Civic.Center-OS',
+      framework: 'vite',
+    });
+    expect(existingBootHtml).toContain('Starting Civic.Center-OS…');
+    expect(existingBootHtml).not.toContain('Visual Builder &amp; Release Workspace');
+    expect(existingBootHtml).not.toContain('data-starter-prompt=');
+    expect(existingBootHtml).toContain('/__pipegravity_status__');
   });
 
   it('serves Standby HTML only on document navigations and returns 503 JSON for HMR modules and /api/* when upstream is offline', async () => {
@@ -150,14 +161,32 @@ describe('Local HMR Bridge Reverse Proxy', () => {
     });
     cleanups.push(() => proxy.close());
 
-    // 1. Top-level / iframe document navigation -> 200 text/html Standby screen
+    // 1. Top-level / iframe document navigation -> 200 text/html Boot Loader screen (no starter cards!)
     const docRes = await fetch(`${proxy.url}/`, {
       headers: { Accept: 'text/html,application/xhtml+xml' },
     });
     expect(docRes.status).toBe(200);
     expect(docRes.headers.get('content-type')).toContain('text/html');
     expect(docRes.headers.get('x-pipegravity-standby')).toBe('1');
-    expect(await docRes.text()).toContain('offline-demo is ready to preview');
+    const docHtml = await docRes.text();
+    expect(docHtml).toContain('Starting offline-demo…');
+    expect(docHtml).not.toContain('data-starter-prompt=');
+
+    // 1b. Readiness JSON endpoint `/__pipegravity_status__` reports `{ ready: false }` while offline
+    const offlineStatusRes = await fetch(`${proxy.url}/__pipegravity_status__`);
+    expect(offlineStatusRes.status).toBe(200);
+    const offlineStatus = (await offlineStatusRes.json()) as {
+      ready: boolean;
+      targetPort: number;
+      projectName: string;
+      framework: string;
+    };
+    expect(offlineStatus).toEqual({
+      ready: false,
+      targetPort: closedPort,
+      projectName: 'offline-demo',
+      framework: 'vite',
+    });
 
     // 2. Vite HMR ES module dynamic import -> 503 JSON (never HTML that breaks module MIME check!)
     const modRes = await fetch(`${proxy.url}/src/components/HeroVideo.tsx?t=1700000000`, {
@@ -175,5 +204,23 @@ describe('Local HMR Bridge Reverse Proxy', () => {
     });
     expect(apiRes.status).toBe(503);
     expect(apiRes.headers.get('x-pipegravity-standby')).toBe('1');
+
+    // 4. Once upstream server binds `closedPort`, `/__pipegravity_status__` immediately flips to `{ ready: true }`
+    const lateUpstream = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<h1>Now Live!</h1>');
+    });
+    await new Promise<void>((resolve) => lateUpstream.listen(closedPort, '127.0.0.1', () => resolve()));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          lateUpstream.closeAllConnections?.();
+          lateUpstream.close(() => resolve());
+        }),
+    );
+
+    const liveStatusRes = await fetch(`${proxy.url}/__pipegravity_status__`);
+    const liveStatus = (await liveStatusRes.json()) as { ready: boolean };
+    expect(liveStatus.ready).toBe(true);
   });
 });

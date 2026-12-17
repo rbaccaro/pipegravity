@@ -82,7 +82,7 @@ irm https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/install.
 
 ## Streamlined Interface (`Preview` + `Publish` + Clean Subtabs)
 
-- **Top Command Bar (Strict Per-Window Project Isolation):** Each Antigravity window stays strictly pinned in memory to its own project and dedicated loopback HMR proxy port — click **`project · branch`** on the left to switch or create safe Git branches, use the unified **`Preview · ↺ History · ⚙ Settings`** cluster in the center, or click **`Publish`** on the right.
+- **Top Command Bar (Zero-Touch Preview, Self-Healing & Project Switcher):** Auto-starts your preview on open, self-heals renamed folders on disk, and isolates each project on its own loopback HMR proxy port — click **`project · branch`** on the left to switch projects or Git branches in 1 click, use the unified **`Preview · ↺ History · ⚙ Settings`** cluster in the center, or click **`Publish`** on the right.
 - **`⚙` Drawer with Clean Subtabs (Zero Clutter):**
   - **`Settings`** → **`General` | `Checks` | `Cloud` | `Env`** subtabs (100% manually editable or chat-configurable via `configure_pipegravity`, exportable to `.pipegravity.json`).
   - **`Support`** → **`Report / Idea (Issue)` | `Submit Fix (PR)`** subtabs — always routed cleanly to GitHub (`Discussions`, `Issues`, or `Draft PRs`).

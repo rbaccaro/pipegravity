@@ -340,14 +340,121 @@ function escapeStandbyHtml(str) {
 
 export function buildStandbyHtml(targetPort, context = {}) {
   const projName = escapeStandbyHtml(context?.projectName || 'Your Project');
-  const isStarter = context?.framework === 'starter';
-  const headline = isStarter
-    ? `Welcome! Let's build ${projName}`
-    : `${projName} is ready to preview`;
-  const leadCopy = isStarter
-    ? 'No coding or setup needed. Click Launch Live Preview below or pick a starter idea to tell Antigravity what to create first.'
-    : 'See your app live alongside chat, click any element on screen to customize it in plain English, and save safe checkpoints anytime.';
+  const framework = String(context?.framework || 'custom');
+  const isStarter = framework === 'starter';
+  const isPaused = Boolean(context?.userStopped);
+  const portNum = Number(targetPort) || 0;
 
+  const commonScripts = `
+  ${buildBridgeClientScript()}
+  <script>
+    (function () {
+      var btn = document.getElementById('pg-standby-start');
+      if (btn) {
+        btn.addEventListener('click', function () {
+          btn.textContent = 'Starting Preview…';
+          btn.disabled = true;
+          try {
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage({ source: '__pipegravity_bridge__', type: 'request-start-preview' }, '*');
+            }
+          } catch (_) {}
+        });
+      }
+      document.querySelectorAll('[data-starter-prompt]').forEach(function (card) {
+        card.addEventListener('click', function () {
+          var prompt = card.getAttribute('data-starter-prompt') || '';
+          try {
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage({ source: '__pipegravity_bridge__', type: 'starter-prompt', prompt: prompt }, '*');
+            }
+          } catch (_) {}
+        });
+      });
+      var pollBusy = false;
+      setInterval(function () {
+        if (pollBusy) return;
+        pollBusy = true;
+        fetch('/__pipegravity_status__', { cache: 'no-store' })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (st) {
+            pollBusy = false;
+            if (st && st.ready === true) {
+              window.location.reload();
+            }
+          })
+          .catch(function () { pollBusy = false; });
+      }, 900);
+    })();
+  </script>`;
+
+  if (!isStarter) {
+    // State A: Existing App Booting / Paused — clean minimal loader (never shows starter cards!)
+    const heading = isPaused ? `${projName} preview is paused` : `Starting ${projName}…`;
+    const subCopy = isPaused
+      ? `Click Start Preview below whenever you're ready to resume on port ${portNum}.`
+      : `Connecting to local server${portNum ? ` on port ${portNum}` : ''} — your live app will appear automatically as soon as it's ready.`;
+
+    return `<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Starting ${projName}</title>
+  <style>
+    :root {
+      --bg: #0b1120; --card: #131c2e; --muted: #1b263b;
+      --text: #f8fafc; --sub: #94a3b8; --border: rgba(148, 163, 184, 0.2);
+      --accent: #2563eb; --accent-hover: #1d4ed8;
+    }
+    html[data-theme="light"] {
+      --bg: #f8fafc; --card: #ffffff; --muted: #f1f5f9;
+      --text: #0f172a; --sub: #475569; --border: rgba(15, 23, 42, 0.12);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+      background: var(--bg); color: var(--text); padding: 20px;
+    }
+    .boot-card {
+      width: 100%; max-width: 420px; padding: 28px 24px; border-radius: 16px;
+      background: var(--card); border: 1px solid var(--border);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22); text-align: center;
+      display: flex; flex-direction: column; align-items: center; gap: 12px;
+    }
+    .spinner {
+      width: 28px; height: 28px; border-radius: 50%;
+      border: 2.5px solid var(--border); border-top-color: var(--accent);
+      animation: pgspin 0.8s linear infinite;
+    }
+    @keyframes pgspin { to { transform: rotate(360deg); } }
+    h2 { margin: 2px 0 0; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
+    p { margin: 0; font-size: 13px; color: var(--sub); line-height: 1.5; }
+    .start-btn {
+      margin-top: 6px; appearance: none; border: 1px solid ${isPaused ? 'transparent' : 'var(--border)'};
+      border-radius: 9px; padding: 8px 15px;
+      background: ${isPaused ? 'var(--accent)' : 'var(--muted)'};
+      color: ${isPaused ? '#fff' : 'var(--text)'}; font: 600 12.5px/1.2 inherit;
+      cursor: pointer; transition: background 120ms ease, border-color 120ms ease;
+    }
+    .start-btn:hover { border-color: var(--accent); }
+    .start-btn:disabled { opacity: 0.65; cursor: wait; }
+  </style>
+</head>
+<body>
+  <div class="boot-card" data-target-port="${portNum}">
+    ${isPaused ? '' : '<div class="spinner" aria-hidden="true"></div>'}
+    <h2>${heading}</h2>
+    <p>${subCopy}</p>
+    <button id="pg-standby-start" class="start-btn" type="button">▶ Start Preview</button>
+  </div>
+  ${commonScripts}
+</body>
+</html>`;
+  }
+
+  // State B: Empty / Brand-New Folder (`framework === 'starter'`)
   return `<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
@@ -419,10 +526,10 @@ export function buildStandbyHtml(targetPort, context = {}) {
   </style>
 </head>
 <body>
-  <div class="card" data-target-port="${Number(targetPort) || 0}">
+  <div class="card" data-target-port="${portNum}">
     <div class="badge">✨ Visual Builder &amp; Release Workspace</div>
-    <h2>${headline}</h2>
-    <p class="lead">${leadCopy}</p>
+    <h2>Welcome! Let's build ${projName}</h2>
+    <p class="lead">No coding or setup needed. Click Launch Live Preview below or pick a starter idea to tell Antigravity what to create first.</p>
 
     <div class="hero-actions">
       <button id="pg-standby-start" class="start-btn" type="button">▶ Launch Live Preview</button>
@@ -460,33 +567,7 @@ export function buildStandbyHtml(targetPort, context = {}) {
       </div>
     </div>
   </div>
-  ${buildBridgeClientScript()}
-  <script>
-    (function () {
-      var btn = document.getElementById('pg-standby-start');
-      if (btn) {
-        btn.addEventListener('click', function () {
-          btn.textContent = 'Starting Live Preview…';
-          btn.disabled = true;
-          try {
-            if (window.parent && window.parent !== window) {
-              window.parent.postMessage({ source: '__pipegravity_bridge__', type: 'request-start-preview' }, '*');
-            }
-          } catch (_) {}
-        });
-      }
-      document.querySelectorAll('[data-starter-prompt]').forEach(function (card) {
-        card.addEventListener('click', function () {
-          var prompt = card.getAttribute('data-starter-prompt') || '';
-          try {
-            if (window.parent && window.parent !== window) {
-              window.parent.postMessage({ source: '__pipegravity_bridge__', type: 'starter-prompt', prompt: prompt }, '*');
-            }
-          } catch (_) {}
-        });
-      });
-    })();
-  </script>
+  ${commonScripts}
 </body>
 </html>`;
 }
@@ -529,6 +610,7 @@ export function isDocumentNavigationRequest(req) {
   const rawUrl = String(req.url || '/');
   const pathname = rawUrl.split('?')[0] || '/';
   if (
+    pathname === '/__pipegravity_status__' ||
     pathname === '/api' ||
     pathname.startsWith('/api/') ||
     pathname.startsWith('/@vite/') ||
@@ -608,7 +690,31 @@ export async function createBridgeProxy({
   const bridgePort = await findAvailablePort(preferredPorts);
 
   const server = http.createServer(async (req, res) => {
+    const rawUrl = String(req.url || '/');
+    const pathname = rawUrl.split('?')[0] || '/';
     const targetPort = Number(getTargetPort?.() || 0);
+
+    if (pathname === '/__pipegravity_status__') {
+      const upstreamHost = await probeLocalPort(targetPort, 250);
+      const ctx = getProjectContext?.() || {};
+      const payload = Buffer.from(
+        JSON.stringify({
+          ready: Boolean(upstreamHost),
+          targetPort,
+          projectName: ctx.projectName || '',
+          framework: ctx.framework || 'custom',
+        }),
+        'utf8',
+      );
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': String(payload.length),
+        'cache-control': 'no-store',
+      });
+      res.end(payload);
+      return;
+    }
+
     const upstreamHost = await probeLocalPort(targetPort, 300);
 
     if (!upstreamHost) {

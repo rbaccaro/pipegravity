@@ -32,6 +32,8 @@ const BgMessageResponseSchema = z
 let snapshot: PipeGravitySnapshot | null = null;
 let pinnedWorkspace = '';
 let loadedWorkspace = '';
+let lastSeenWorkspaceEpoch = 0;
+let epochSwitchInFlight = false;
 let checkpoints: CheckpointCommit[] = [];
 let activeMode: 'preview' | 'publish' = 'preview';
 let activeDrawer: 'history' | 'settings' | null = null;
@@ -500,6 +502,12 @@ function renderTopBarAndPreviewState() {
     srvBtn.classList.remove('primary');
     srvBtn.classList.add('live-state');
     restartBtn.style.display = 'inline-flex';
+  } else if (snapshot.preview.starting) {
+    srvBtn.textContent = 'Starting…';
+    srvBtn.title = 'Preview server is starting automatically';
+    srvBtn.classList.add('primary');
+    srvBtn.classList.remove('live-state');
+    restartBtn.style.display = 'inline-flex';
   } else {
     srvBtn.innerHTML = `${ICONS.play} <span>Start</span>`;
     srvBtn.title = 'Start preview server';
@@ -530,6 +538,36 @@ function renderTopBarAndPreviewState() {
   $('env-warn-dot').style.display = !snapshot.envDoctor.healthy ? 'inline-block' : 'none';
 }
 
+function formatShortFolderPath(fullPath: string): string {
+  const normalized = String(fullPath || '').replace(/\\/g, '/');
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length <= 2) return normalized;
+  return `…/${parts.slice(-2).join('/')}`;
+}
+
+async function switchWorkspaceFromUi(targetWorkspace: string) {
+  const trimmed = String(targetWorkspace || '').trim();
+  if (!trimmed) return;
+  const res = await app.callServerTool({
+    name: 'app_set_workspace',
+    arguments: { workspacePath: trimmed },
+  });
+  if (res.isError) {
+    const errText =
+      (res.content?.[0] as { text?: string } | undefined)?.text ||
+      'Could not open that project folder.';
+    showToast(errText);
+    return;
+  }
+  if (res.structuredContent) {
+    const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot;
+    projectPopoverOpen = false;
+    applySnapshot(nextSnap, { allowWorkspaceSwitch: true });
+    ensureSettingsDraft(true);
+    showToast(`Switched to ${nextSnap.stack.projectName}`);
+  }
+}
+
 function renderProjectPopover() {
   if (!snapshot) return;
   const pop = $('project-popover');
@@ -538,6 +576,15 @@ function renderProjectPopover() {
   if (!projectPopoverOpen) return;
 
   const g = snapshot.git;
+  const projects =
+    snapshot.candidateProjects && snapshot.candidateProjects.length > 0
+      ? snapshot.candidateProjects
+      : (snapshot.candidateWorkspaces || [snapshot.workspace]).map((ws) => ({
+          workspace: ws,
+          projectName: ws.replace(/\\/g, '/').split('/').filter(Boolean).pop() || ws,
+          framework: ws === snapshot?.workspace ? snapshot.stack.framework : 'project',
+        }));
+
   pop.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
       <div style="display:flex;align-items:center;gap:6px;min-width:0;">
@@ -545,6 +592,29 @@ function renderProjectPopover() {
         <strong style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(snapshot.stack.projectName)}</strong>
       </div>
       <span class="pg-badge">${escapeHtml(snapshot.stack.framework)}</span>
+    </div>
+
+    <div style="border-top:1px solid var(--pg-border);padding-top:9px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <span style="font-weight:600;font-size:12px;">Switch Project</span>
+        <button id="pop-btn-edit-folder" class="pg-file-chip" type="button">Folder Path…</button>
+      </div>
+      <div class="pg-project-list">
+        ${projects
+          .map((item) => {
+            const isCurrent = item.workspace === snapshot?.workspace;
+            return `
+              <button class="pg-project-item ${isCurrent ? 'active' : ''}" data-switch-ws="${escapeHtml(item.workspace)}" type="button" title="${escapeHtml(item.workspace)}">
+                <span class="pg-project-item-meta">
+                  <span class="pg-project-item-name">${escapeHtml(item.projectName)}</span>
+                  <span class="pg-project-item-path">${escapeHtml(formatShortFolderPath(item.workspace))}</span>
+                </span>
+                <span class="pg-badge ${isCurrent ? 'success' : ''}">${isCurrent ? 'Active' : escapeHtml(item.framework)}</span>
+              </button>
+            `;
+          })
+          .join('')}
+      </div>
     </div>
 
     <div style="border-top:1px solid var(--pg-border);padding-top:9px;">
@@ -576,6 +646,27 @@ function renderProjectPopover() {
       }
     </div>
   `;
+
+  pop.querySelectorAll('[data-switch-ws]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetWs = (btn as HTMLElement).dataset.switchWs || '';
+      if (!targetWs) return;
+      if (targetWs === snapshot?.workspace) {
+        projectPopoverOpen = false;
+        renderProjectPopover();
+        return;
+      }
+      void switchWorkspaceFromUi(targetWs);
+    });
+  });
+
+  document.getElementById('pop-btn-edit-folder')?.addEventListener('click', () => {
+    projectPopoverOpen = false;
+    renderProjectPopover();
+    configSubtab = 'general';
+    setSettingsTab('config');
+    openDrawer('settings');
+  });
 
   document.getElementById('pop-btn-go-git')?.addEventListener('click', () => {
     projectPopoverOpen = false;
@@ -1641,6 +1732,8 @@ function captureCurrentConfigSubtabInputs() {
     const el = document.getElementById(id) as HTMLInputElement | null;
     return el ? el.value.trim() : null;
   };
+  const wsInp = readInput('set-workspace');
+  if (wsInp !== null && wsInp.length > 0) settingsDraft.workspace = wsInp;
   const proj = readInput('set-project');
   if (proj !== null) settingsDraft.projectName = proj;
   const cmd = readInput('set-dev-cmd');
@@ -2033,6 +2126,9 @@ function renderSettingsDrawer() {
         ? `
       <div class="pg-subcard">
         <div class="pg-field-grid">
+          <label class="pg-field-label">Project Folder Path
+            <input id="set-workspace" class="pg-input mono" type="text" value="${escapeHtml(draft.workspace)}" />
+          </label>
           <label class="pg-field-label">Project Name
             <input id="set-project" class="pg-input" type="text" value="${escapeHtml(draft.projectName)}" />
           </label>
@@ -2219,31 +2315,49 @@ function renderSettingsDrawer() {
   const saveSettings = async (exportToRepo: boolean) => {
     captureCurrentConfigSubtabInputs();
     const d = ensureSettingsDraft()!;
+    const workspaceChanged = Boolean(d.workspace && d.workspace !== snapshot?.workspace);
     const res = await callAppTool('app_save_settings', {
-      projectName: d.projectName,
-      devCommand: d.devCommand,
-      devPort: Number(d.devPort) || 5173,
-      baseBranch: d.baseBranch || 'main',
-      stageUrl: d.stageUrl,
-      prodUrl: d.prodUrl,
-      gates: {
-        fastCheck: d.fastCheck,
-        fullVerify: d.fullVerify,
-        e2eTest: d.e2eTest,
-        deployStage: d.deployStage,
-        deployStageFast: d.deployStageFast,
-        stageE2e: d.stageE2e,
-        gitSync: d.gitSync,
-        deployProd: d.deployProd,
-        rollbackProd: d.rollbackProd,
-      },
+      ...(workspaceChanged ? { newWorkspacePath: d.workspace } : {}),
+      projectName: workspaceChanged ? undefined : d.projectName,
+      devCommand: workspaceChanged ? undefined : d.devCommand,
+      devPort: workspaceChanged ? undefined : Number(d.devPort) || 5173,
+      baseBranch: workspaceChanged ? undefined : d.baseBranch || 'main',
+      stageUrl: workspaceChanged ? undefined : d.stageUrl,
+      prodUrl: workspaceChanged ? undefined : d.prodUrl,
+      gates: workspaceChanged
+        ? undefined
+        : {
+            fastCheck: d.fastCheck,
+            fullVerify: d.fullVerify,
+            e2eTest: d.e2eTest,
+            deployStage: d.deployStage,
+            deployStageFast: d.deployStageFast,
+            stageE2e: d.stageE2e,
+            gitSync: d.gitSync,
+            deployProd: d.deployProd,
+            rollbackProd: d.rollbackProd,
+          },
       exportToRepo,
     });
+    if (res.isError) {
+      const errMsg =
+        (res.content?.[0] as { text?: string } | undefined)?.text || 'Could not save settings.';
+      showToast(errMsg);
+      return;
+    }
     if (res.structuredContent) {
-      applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+      applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot, {
+        allowWorkspaceSwitch: true,
+      });
       ensureSettingsDraft(true);
       renderSettingsDrawer();
-      showToast(exportToRepo ? 'Saved & exported .pipegravity.json.' : 'Saved settings.');
+      showToast(
+        workspaceChanged
+          ? `Switched project folder to ${snapshot?.stack.projectName || d.workspace}`
+          : exportToRepo
+            ? 'Saved & exported .pipegravity.json.'
+            : 'Saved settings.',
+      );
     }
   };
 
@@ -2278,12 +2392,73 @@ function renderSettingsDrawer() {
   });
 }
 
-function applySnapshot(next: PipeGravitySnapshot) {
+function resetPreviewStateForWorkspaceSwitch(nextWs: string) {
+  pinnedWorkspace = nextWs;
+  loadedBridgeOrigin = '';
+  loadedWorkspace = '';
+  capturedErrors = [];
+  selectedElement = null;
+  currentRoute = '/';
+  const routeInp = document.getElementById('route-input') as HTMLInputElement | null;
+  if (routeInp) routeInp.value = '/';
+  $('selection-bar').classList.remove('visible');
+  renderErrorsUI();
+}
+
+function applySnapshot(
+  next: PipeGravitySnapshot,
+  opts: { allowWorkspaceSwitch?: boolean } = {},
+) {
+  const nextEpoch = next.workspaceEpoch ?? 0;
+  const epochAdvanced = snapshot !== null && nextEpoch > lastSeenWorkspaceEpoch;
+
+  // Detect chat-driven `open_pipegravity` / `configure_pipegravity` workspace switches
+  // while this Side Pane is already open, and smoothly adopt the newly requested workspace!
+  if (
+    !opts.allowWorkspaceSwitch &&
+    epochAdvanced &&
+    next.activeWorkspace &&
+    next.activeWorkspace !== next.workspace &&
+    !epochSwitchInFlight
+  ) {
+    lastSeenWorkspaceEpoch = nextEpoch;
+    epochSwitchInFlight = true;
+    void app
+      .callServerTool({
+        name: 'app_get_status',
+        arguments: { workspacePath: next.activeWorkspace, passive: false },
+      })
+      .then((res) => {
+        if (res.structuredContent) {
+          applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot, {
+            allowWorkspaceSwitch: true,
+          });
+        }
+      })
+      .finally(() => {
+        epochSwitchInFlight = false;
+      });
+    return;
+  }
+
+  if (nextEpoch > lastSeenWorkspaceEpoch) {
+    lastSeenWorkspaceEpoch = nextEpoch;
+  }
+
+  const canSwitchWorkspace =
+    opts.allowWorkspaceSwitch === true ||
+    epochAdvanced ||
+    Boolean(next.healedFrom && next.healedFrom === pinnedWorkspace);
+
   if (!pinnedWorkspace && next.workspace) {
     pinnedWorkspace = next.workspace;
-  }
-  if (pinnedWorkspace && next.workspace && next.workspace !== pinnedWorkspace) {
-    return;
+  } else if (next.workspace && next.workspace !== pinnedWorkspace) {
+    if (!canSwitchWorkspace) {
+      return;
+    }
+    resetPreviewStateForWorkspaceSwitch(next.workspace);
+  } else if (snapshot && next.workspace && snapshot.workspace !== next.workspace) {
+    resetPreviewStateForWorkspaceSwitch(next.workspace);
   }
 
   const wasRunning = snapshot?.preview.running ?? false;
@@ -2348,11 +2523,12 @@ function ensurePollingMode() {
   }
 
   const running = snapshot?.currentRun?.status === 'running';
-  const intervalMs = running ? 900 : 6000;
+  const startingPreview = Boolean(snapshot?.preview.starting && !snapshot?.preview.running);
+  const intervalMs = running ? 900 : startingPreview ? 1500 : 6000;
 
   pollTimer = window.setInterval(async () => {
     try {
-      const res = await callAppTool('app_get_status');
+      const res = await callAppTool('app_get_status', { passive: true });
       if (res.structuredContent) {
         applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
       }
@@ -2677,10 +2853,7 @@ async function boot() {
   app.ontoolresult = (result) => {
     if (result?.structuredContent) {
       const incoming = result.structuredContent as unknown as PipeGravitySnapshot;
-      if (incoming.workspace) {
-        pinnedWorkspace = incoming.workspace;
-      }
-      applySnapshot(incoming);
+      applySnapshot(incoming, { allowWorkspaceSwitch: true });
     }
   };
 

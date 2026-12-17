@@ -116,17 +116,321 @@ export function isSameDirectory(dirA, dirB) {
   }
 }
 
+function canonicalizePath(dirPath) {
+  try {
+    return fs.realpathSync(path.resolve(dirPath));
+  } catch {
+    return path.resolve(dirPath);
+  }
+}
+
+/**
+ * Returns true if `dirPath` points inside an installed plugin cache directory
+ * (e.g. `~/.gemini/config/plugins/*` or `<repo>/.agents/plugins/*`).
+ */
+export function isInstalledPluginCachePath(dirPath) {
+  if (!dirPath || typeof dirPath !== 'string') return false;
+  const normalized = path.resolve(dirPath).replace(/\\/g, '/');
+  return /\/(?:\.gemini\/config\/plugins|\.antigravity\/plugins|\.agents\/plugins|_agents\/plugins|\.agent\/plugins|_agent\/plugins)(?:\/|$)/i.test(
+    normalized,
+  );
+}
+
+/**
+ * Returns true when `dir` is an Antigravity MCP plugin source/bundle directory
+ * (`plugin.json` + `mcp_config.json`) with NO web app dev script (`dev`, `dev:preview`,
+ * `start`, `serve`) and NO `index.html`.
+ */
+export function isAntigravityPluginRepo(dir) {
+  if (!isValidDirectory(dir)) return false;
+  try {
+    const hasPluginJson =
+      fs.existsSync(path.join(dir, 'plugin.json')) &&
+      fs.statSync(path.join(dir, 'plugin.json')).isFile();
+    const hasMcpConfig =
+      fs.existsSync(path.join(dir, 'mcp_config.json')) &&
+      fs.statSync(path.join(dir, 'mcp_config.json')).isFile();
+    if (!hasPluginJson || !hasMcpConfig) return false;
+
+    if (
+      (fs.existsSync(path.join(dir, 'index.html')) &&
+        fs.statSync(path.join(dir, 'index.html')).isFile()) ||
+      (fs.existsSync(path.join(dir, 'public', 'index.html')) &&
+        fs.statSync(path.join(dir, 'public', 'index.html')).isFile())
+    ) {
+      return false;
+    }
+
+    const pkgPath = path.join(dir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const scripts = pkg?.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
+      for (const key of ['dev', 'dev:preview', 'start', 'serve']) {
+        if (typeof scripts[key] === 'string' && scripts[key].trim()) {
+          return false;
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeProjectSlug(raw) {
+  return String(raw || '')
+    .replace(/^@[^/]+\//, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+function tokenizeProjectSlug(raw) {
+  return String(raw || '')
+    .replace(/^@[^/]+\//, '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((tok) => tok.length >= 2);
+}
+
+function looksLikeWebOrCodeProject(dirPath) {
+  const markers = [
+    'package.json',
+    'index.html',
+    path.join('public', 'index.html'),
+    '.pipegravity.json',
+    'pyproject.toml',
+    'requirements.txt',
+    'go.mod',
+    'Cargo.toml',
+    'hugo.toml',
+    'index.php',
+  ];
+  return markers.some((rel) => {
+    try {
+      return fs.existsSync(path.join(dirPath, rel));
+    } catch {
+      return false;
+    }
+  });
+}
+
+function migrateWorkspaceStateKeys(persistedState, oldKeys, newPath, stateFilePath) {
+  if (!persistedState || typeof persistedState !== 'object') return;
+  let mutated = false;
+
+  if (!persistedState.workspaceOverrides || typeof persistedState.workspaceOverrides !== 'object') {
+    persistedState.workspaceOverrides = {};
+  }
+  if (!persistedState.stepHistory || typeof persistedState.stepHistory !== 'object') {
+    persistedState.stepHistory = {};
+  }
+
+  for (const oldKey of oldKeys) {
+    if (!oldKey || oldKey === newPath) continue;
+    if (persistedState.workspaceOverrides[oldKey]) {
+      persistedState.workspaceOverrides[newPath] = {
+        ...persistedState.workspaceOverrides[oldKey],
+        ...(persistedState.workspaceOverrides[newPath] || {}),
+      };
+      delete persistedState.workspaceOverrides[oldKey];
+      mutated = true;
+    }
+    if (persistedState.stepHistory[oldKey]) {
+      persistedState.stepHistory[newPath] = {
+        ...persistedState.stepHistory[oldKey],
+        ...(persistedState.stepHistory[newPath] || {}),
+      };
+      delete persistedState.stepHistory[oldKey];
+      mutated = true;
+    }
+    if (persistedState.lastWorkspace === oldKey) {
+      persistedState.lastWorkspace = newPath;
+      mutated = true;
+    }
+  }
+
+  if (Array.isArray(persistedState.recentWorkspaces)) {
+    const oldSet = new Set(oldKeys.filter(Boolean));
+    const hadOld = persistedState.recentWorkspaces.some((w) => oldSet.has(w));
+    if (hadOld) {
+      const seen = new Set();
+      const updated = [];
+      for (const item of persistedState.recentWorkspaces) {
+        const mapped = oldSet.has(item) ? newPath : item;
+        if (!seen.has(mapped)) {
+          seen.add(mapped);
+          updated.push(mapped);
+        }
+      }
+      persistedState.recentWorkspaces = updated;
+      mutated = true;
+    }
+  }
+
+  if (mutated && stateFilePath !== false) {
+    savePersistedState(persistedState, stateFilePath || getStateFilePath());
+  }
+}
+
+/**
+ * Self-heals a missing workspace folder when the user renamed or normalized a project folder
+ * inside the same parent directory (e.g. `Civic Center` -> `Civic.Center-OS`).
+ * Automatically migrates `workspaceOverrides`, `stepHistory`, `lastWorkspace`, and `recentWorkspaces`.
+ *
+ * @param {string} missingPath
+ * @param {Record<string, any> | null} [persistedState]
+ * @param {string | false} [stateFilePath]
+ * @returns {string | null}
+ */
+export function healRenamedWorkspacePath(missingPath, persistedState = null, stateFilePath = undefined) {
+  if (!missingPath || typeof missingPath !== 'string') return null;
+  if (isValidDirectory(missingPath)) return canonicalizePath(missingPath);
+
+  const absMissing = path.resolve(missingPath);
+  const parentDir = path.dirname(absMissing);
+  if (!parentDir || parentDir === absMissing || !isValidDirectory(parentDir)) {
+    return null;
+  }
+
+  const oldBase = path.basename(absMissing);
+  const oldSlug = normalizeProjectSlug(oldBase);
+  const oldTokens = tokenizeProjectSlug(oldBase);
+
+  const prevOverride =
+    persistedState?.workspaceOverrides?.[absMissing] ||
+    persistedState?.workspaceOverrides?.[missingPath] ||
+    null;
+  const overrideName = String(prevOverride?.projectName || '').trim();
+  const overrideSlug = normalizeProjectSlug(overrideName);
+  const overrideTokens = tokenizeProjectSlug(overrideName);
+
+  const now = Date.now();
+  const RENAME_WINDOW_MS = 15 * 60 * 1000;
+  let bestCandidate = null;
+  let bestScore = 0;
+  let bestMtime = 0;
+
+  let entries = [];
+  try {
+    entries = fs.readdirSync(parentDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  for (const ent of entries) {
+    if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name === 'node_modules') {
+      continue;
+    }
+    const sibPath = path.join(parentDir, ent.name);
+    if (isInstalledPluginCachePath(sibPath) || isAntigravityPluginRepo(sibPath)) {
+      continue;
+    }
+
+    let sibPkgName = '';
+    const pkgPath = path.join(sibPath, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        if (typeof pkg?.name === 'string') sibPkgName = pkg.name;
+      } catch {
+        // ignore invalid json
+      }
+    }
+
+    const sibCfg = readProjectConfigFile(sibPath);
+    const sibCfgName = typeof sibCfg?.projectName === 'string' ? sibCfg.projectName : '';
+
+    const sibFolderSlug = normalizeProjectSlug(ent.name);
+    const sibFolderTokens = tokenizeProjectSlug(ent.name);
+    const sibPkgSlug = normalizeProjectSlug(sibPkgName);
+    const sibPkgTokens = tokenizeProjectSlug(sibPkgName);
+    const sibCfgSlug = normalizeProjectSlug(sibCfgName);
+
+    let score = 0;
+    if (
+      (overrideSlug &&
+        (sibPkgSlug === overrideSlug ||
+          sibFolderSlug === overrideSlug ||
+          sibCfgSlug === overrideSlug)) ||
+      (oldSlug &&
+        (sibFolderSlug === oldSlug || sibPkgSlug === oldSlug || sibCfgSlug === oldSlug))
+    ) {
+      score = 100;
+    } else if (
+      (oldSlug.length >= 4 &&
+        (sibFolderSlug.startsWith(oldSlug) ||
+          (sibFolderSlug.length >= 4 && oldSlug.startsWith(sibFolderSlug)) ||
+          (sibPkgSlug.length >= 4 &&
+            (sibPkgSlug.startsWith(oldSlug) || oldSlug.startsWith(sibPkgSlug))))) ||
+      (oldTokens.length >= 2 &&
+        (oldTokens.every((t) => sibFolderTokens.includes(t)) ||
+          oldTokens.every((t) => sibPkgTokens.includes(t)))) ||
+      (overrideTokens.length >= 2 &&
+        (overrideTokens.every((t) => sibFolderTokens.includes(t)) ||
+          overrideTokens.every((t) => sibPkgTokens.includes(t))))
+    ) {
+      score = 80;
+    } else if (looksLikeWebOrCodeProject(sibPath)) {
+      try {
+        const st = fs.statSync(sibPath);
+        const ts = Math.max(st.ctimeMs || 0, st.mtimeMs || 0);
+        if (now - ts <= RENAME_WINDOW_MS) {
+          score = 50;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (score > 0) {
+      let mtime = 0;
+      try {
+        const st = fs.statSync(sibPath);
+        mtime = Math.max(st.ctimeMs || 0, st.mtimeMs || 0);
+      } catch {
+        mtime = 0;
+      }
+      if (score > bestScore || (score === bestScore && mtime > bestMtime)) {
+        bestScore = score;
+        bestMtime = mtime;
+        bestCandidate = sibPath;
+      }
+    }
+  }
+
+  if (!bestCandidate) return null;
+
+  const newPath = canonicalizePath(bestCandidate);
+  migrateWorkspaceStateKeys(
+    persistedState,
+    [missingPath, absMissing, canonicalizePath(absMissing)],
+    newPath,
+    stateFilePath,
+  );
+  return newPath;
+}
+
+function isAllowedImplicitWorkspace(candidate, pluginRoot) {
+  if (!candidate || !isValidDirectory(candidate)) return false;
+  if (pluginRoot && isSameDirectory(candidate, pluginRoot)) return false;
+  if (isInstalledPluginCachePath(candidate)) return false;
+  if (isAntigravityPluginRepo(candidate)) return false;
+  return true;
+}
+
 /**
  * Resolves the active workspace directory dynamically with zero hardcoded paths.
- * Never falls back to `pluginRoot` (PipeGravity's own installed plugin folder) unless
- * explicitly requested via `explicitWorkspace` or IDE `mcpRoots`.
+ * Automatically self-heals renamed project folders and never falls back onto `pluginRoot`
+ * or any non-web Antigravity plugin source repo unless explicitly requested via
+ * `explicitWorkspace` or live IDE `mcpRoots`.
  *
  * @param {{
  *   explicitWorkspace?: string | null,
  *   mcpRoots?: string[],
  *   pluginRoot?: string | null,
- *   persistedState?: { lastWorkspace?: string | null, recentWorkspaces?: string[] } | null,
- *   cwd?: string
+ *   persistedState?: { lastWorkspace?: string | null, recentWorkspaces?: string[], workspaceOverrides?: Record<string, any>, stepHistory?: Record<string, any> } | null,
+ *   cwd?: string,
+ *   stateFilePath?: string | false
  * }} [options]
  */
 export function resolveActiveWorkspace({
@@ -135,37 +439,50 @@ export function resolveActiveWorkspace({
   pluginRoot = null,
   persistedState = null,
   cwd = process.cwd(),
+  stateFilePath = undefined,
 } = {}) {
-  if (explicitWorkspace && isValidDirectory(explicitWorkspace)) {
-    return path.resolve(explicitWorkspace);
+  if (explicitWorkspace) {
+    if (isValidDirectory(explicitWorkspace)) {
+      return path.resolve(explicitWorkspace);
+    }
+    const healedExplicit = healRenamedWorkspacePath(explicitWorkspace, persistedState, stateFilePath);
+    if (healedExplicit) return healedExplicit;
   }
 
   for (const root of mcpRoots) {
     if (isValidDirectory(root)) {
       return path.resolve(root);
     }
+    const healedRoot = healRenamedWorkspacePath(root, persistedState, stateFilePath);
+    if (healedRoot) return healedRoot;
   }
 
   const ancestor = detectAncestorWorkspace(pluginRoot);
   if (ancestor) return ancestor;
 
-  if (
-    persistedState?.lastWorkspace &&
-    isValidDirectory(persistedState.lastWorkspace) &&
-    !isSameDirectory(persistedState.lastWorkspace, pluginRoot)
-  ) {
-    return path.resolve(persistedState.lastWorkspace);
+  if (persistedState?.lastWorkspace) {
+    let lw = persistedState.lastWorkspace;
+    if (!isValidDirectory(lw)) {
+      lw = healRenamedWorkspacePath(lw, persistedState, stateFilePath);
+    }
+    if (lw && isAllowedImplicitWorkspace(lw, pluginRoot)) {
+      return path.resolve(lw);
+    }
   }
 
   if (Array.isArray(persistedState?.recentWorkspaces)) {
-    for (const candidate of persistedState.recentWorkspaces) {
-      if (isValidDirectory(candidate) && !isSameDirectory(candidate, pluginRoot)) {
-        return path.resolve(candidate);
+    for (const candidate of [...persistedState.recentWorkspaces]) {
+      let resolvedCand = candidate;
+      if (resolvedCand && !isValidDirectory(resolvedCand)) {
+        resolvedCand = healRenamedWorkspacePath(resolvedCand, persistedState, stateFilePath);
+      }
+      if (resolvedCand && isAllowedImplicitWorkspace(resolvedCand, pluginRoot)) {
+        return path.resolve(resolvedCand);
       }
     }
   }
 
-  if (cwd && isValidDirectory(cwd) && !isSameDirectory(cwd, pluginRoot)) {
+  if (cwd && isAllowedImplicitWorkspace(cwd, pluginRoot)) {
     return path.resolve(cwd);
   }
 

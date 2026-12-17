@@ -105,6 +105,8 @@ export interface GitSnapshot {
 
 export interface PreviewInfo {
   running: boolean;
+  starting?: boolean;
+  userStopped?: boolean;
   managedByPlugin: boolean;
   builtinStatic: boolean;
   devPort: number;
@@ -165,9 +167,20 @@ export interface DiagnosticsReport {
   entries: DiagnosticEntry[];
 }
 
+export interface CandidateProjectItem {
+  workspace: string;
+  projectName: string;
+  framework: string;
+}
+
 export interface PipeGravitySnapshot {
   workspace: string;
+  workspaceEpoch?: number;
+  activeWorkspace?: string;
+  isPluginRepo?: boolean;
+  healedFrom?: string;
   candidateWorkspaces: string[];
+  candidateProjects?: CandidateProjectItem[];
   hasLocalOverrides?: boolean;
   autoHeal?: boolean;
   pluginRoot?: string;

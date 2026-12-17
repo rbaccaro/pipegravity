@@ -130,9 +130,17 @@ body {
   white-space: nowrap;
 }
 
-.pg-icon-inline {
+.pg-icon-inline,
+#settings-icon-slot,
+#icon-restart-slot,
+#icon-select-slot {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  line-height: 0;
+}
+
+.pg-icon-inline {
   color: var(--pg-text-tertiary);
 }
 
@@ -182,12 +190,23 @@ body {
   color: var(--pg-text-secondary);
   width: 28px;
   height: 28px;
+  padding: 0;
+  margin: 0;
+  line-height: 0;
   border-radius: 7px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.pg-preview-cluster svg,
+.pg-icon-pill svg,
+.pg-seg-btn svg,
+.pg-url-reload svg {
+  display: block;
+  flex-shrink: 0;
 }
 
 .pg-icon-pill:hover {
@@ -274,6 +293,63 @@ body {
   display: flex;
 }
 
+.pg-project-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 196px;
+  overflow-y: auto;
+}
+
+.pg-project-item {
+  appearance: none;
+  width: 100%;
+  border: 1px solid var(--pg-border);
+  background: var(--pg-bg);
+  color: var(--pg-text);
+  border-radius: 8px;
+  padding: 7px 9px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.pg-project-item:hover {
+  border-color: var(--pg-accent);
+  background: var(--pg-bg-muted);
+}
+
+.pg-project-item.active {
+  border-color: var(--pg-accent);
+  background: var(--pg-accent-soft);
+}
+
+.pg-project-item-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pg-project-item-name {
+  font: 600 12px/1.2 var(--pg-font);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pg-project-item-path {
+  font: 400 10.5px/1.2 var(--pg-mono);
+  color: var(--pg-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Main Panels */
 .pg-main {
   flex: 1;
@@ -352,6 +428,8 @@ body {
   color: var(--pg-text-secondary);
   width: 22px;
   height: 22px;
+  padding: 0;
+  line-height: 0;
   border-radius: 5px;
   cursor: pointer;
   display: inline-flex;
@@ -392,6 +470,8 @@ body {
   color: var(--pg-text-secondary);
   width: 26px;
   height: 24px;
+  padding: 0;
+  line-height: 0;
   border-radius: 5px;
   cursor: pointer;
   display: inline-flex;

@@ -10,6 +10,9 @@ import {
 } from '../proxy/bridge-proxy.mjs';
 import {
   detectWorkspaceStack,
+  healRenamedWorkspacePath,
+  isAntigravityPluginRepo,
+  isInstalledPluginCachePath,
   isSameDirectory,
   isValidDirectory,
   loadPersistedState,
@@ -81,6 +84,8 @@ const envDefaultWorkspace =
     ? path.resolve(process.env.PIPEGRAVITY_WORKSPACE)
     : null;
 let lastFallbackWorkspace = envDefaultWorkspace;
+let workspaceEpoch = 0;
+let activeWorkspace = envDefaultWorkspace ? path.resolve(envDefaultWorkspace) : '';
 let mcpRoots = [];
 let clientSupportsRoots = false;
 let rpcReqSeq = 1;
@@ -126,6 +131,8 @@ function getOrCreateWorkspaceSession(ws) {
       staticPreviewServer: null,
       staticPreviewPort: 0,
       previewStartupError: '',
+      userStoppedPreview: false,
+      previewStarting: false,
       activeChild: null,
       currentRun: null,
     };
@@ -134,44 +141,83 @@ function getOrCreateWorkspaceSession(ws) {
   return session;
 }
 
+function bumpActiveWorkspace(ws) {
+  workspaceEpoch += 1;
+  activeWorkspace = ws;
+  lastFallbackWorkspace = ws;
+  return workspaceEpoch;
+}
+
 function isExplicitPluginWorkspace(targetPath, explicitArg = null) {
-  if (!isSameDirectory(targetPath, PLUGIN_ROOT)) return false;
-  if (explicitArg && isSameDirectory(explicitArg, PLUGIN_ROOT)) return true;
-  if (envDefaultWorkspace && isSameDirectory(envDefaultWorkspace, PLUGIN_ROOT)) return true;
-  return mcpRoots.some((r) => isSameDirectory(r, PLUGIN_ROOT));
+  if (!isSameDirectory(targetPath, PLUGIN_ROOT) && !isAntigravityPluginRepo(targetPath)) {
+    return false;
+  }
+  if (explicitArg && isSameDirectory(explicitArg, targetPath)) return true;
+  if (envDefaultWorkspace && isSameDirectory(envDefaultWorkspace, targetPath)) return true;
+  return mcpRoots.some((r) => isSameDirectory(r, targetPath));
+}
+
+function isExcludedCandidateWorkspace(dirPath, activeWs) {
+  if (!dirPath || !isValidDirectory(dirPath)) return true;
+  if (activeWs && isSameDirectory(dirPath, activeWs)) return false;
+  if (isInstalledPluginCachePath(dirPath)) return true;
+  if (isSameDirectory(dirPath, PLUGIN_ROOT)) return true;
+  if (isAntigravityPluginRepo(dirPath)) return true;
+  return false;
 }
 
 function recordWorkspaceVisit(ws, explicitArg = null) {
   if (!ws || !isValidDirectory(ws)) return;
-  const resolved = path.resolve(ws);
-  if (isSameDirectory(resolved, PLUGIN_ROOT) && !isExplicitPluginWorkspace(resolved, explicitArg)) {
+  const resolved = canonicalWorkspacePath(ws);
+  if (
+    isInstalledPluginCachePath(resolved) ||
+    (isSameDirectory(resolved, PLUGIN_ROOT) && !isExplicitPluginWorkspace(resolved, explicitArg)) ||
+    (isAntigravityPluginRepo(resolved) && !isExplicitPluginWorkspace(resolved, explicitArg))
+  ) {
     return;
   }
   persistedState.lastWorkspace = resolved;
   const nextRecent = [
     resolved,
-    ...persistedState.recentWorkspaces.filter(
-      (item) =>
-        item !== resolved &&
-        (!isSameDirectory(item, PLUGIN_ROOT) || isExplicitPluginWorkspace(item, explicitArg)),
-    ),
+    ...persistedState.recentWorkspaces.filter((item) => {
+      const canonItem = isValidDirectory(item) ? canonicalWorkspacePath(item) : item;
+      return (
+        canonItem !== resolved &&
+        !isInstalledPluginCachePath(canonItem) &&
+        !isAntigravityPluginRepo(canonItem) &&
+        (!isSameDirectory(canonItem, PLUGIN_ROOT) ||
+          isExplicitPluginWorkspace(canonItem, explicitArg))
+      );
+    }),
   ].slice(0, 10);
   persistedState.recentWorkspaces = nextRecent;
 }
 
 /**
- * Resolves the target workspace for a single RPC request without mutating global state
- * across unrelated Antigravity windows:
- * 1. Explicit `args.workspacePath` always wins and stays scoped to that request/window.
- * 2. When `args.workspacePath` is omitted, prefers fresh host `mcpRoots` (when supported),
- *    then `envDefaultWorkspace`, `lastFallbackWorkspace`, or `persistedState.lastWorkspace`.
+ * Resolves the target workspace for a single RPC request.
+ * When `passive: true` (background UI polls, host resource reads, diagnostic logs),
+ * reads/heals the requested workspace WITHOUT mutating `lastFallbackWorkspace` or `persistedState`.
  */
-function resolveRequestWorkspace(args = {}) {
-  if (typeof args?.workspacePath === 'string' && isValidDirectory(args.workspacePath)) {
-    const resolved = canonicalWorkspacePath(args.workspacePath);
-    lastFallbackWorkspace = resolved;
-    recordWorkspaceVisit(resolved, resolved);
-    return resolved;
+function resolveRequestWorkspaceInfo(args = {}, { passive = false } = {}) {
+  const rawArg = typeof args?.workspacePath === 'string' ? args.workspacePath.trim() : '';
+  if (rawArg) {
+    if (isValidDirectory(rawArg)) {
+      const resolved = canonicalWorkspacePath(rawArg);
+      if (!passive) {
+        lastFallbackWorkspace = resolved;
+        recordWorkspaceVisit(resolved, resolved);
+      }
+      return { ws: resolved, healedFrom: null };
+    }
+    const healed = healRenamedWorkspacePath(rawArg, persistedState);
+    if (healed && isValidDirectory(healed)) {
+      const resolved = canonicalWorkspacePath(healed);
+      if (!passive) {
+        lastFallbackWorkspace = resolved;
+        recordWorkspaceVisit(resolved, resolved);
+      }
+      return { ws: resolved, healedFrom: rawArg };
+    }
   }
 
   // If the MCP client provides workspace roots, prefer those before any stale fallback
@@ -184,8 +230,46 @@ function resolveRequestWorkspace(args = {}) {
       persistedState,
     }),
   );
-  recordWorkspaceVisit(ws);
-  return ws;
+  if (!passive) {
+    recordWorkspaceVisit(ws);
+  }
+  return { ws, healedFrom: null };
+}
+
+function resolveRequestWorkspace(args = {}, options = {}) {
+  return resolveRequestWorkspaceInfo(args, options).ws;
+}
+
+function buildCandidateWorkspacesList(activeWs) {
+  const rawList = [activeWs, ...mcpRoots, ...persistedState.recentWorkspaces];
+  const seen = new Set();
+  const candidates = [];
+
+  for (const rawItem of rawList) {
+    if (!rawItem || typeof rawItem !== 'string') continue;
+    let target = rawItem;
+    if (!isValidDirectory(target)) {
+      const healed = healRenamedWorkspacePath(target, persistedState);
+      if (healed) target = healed;
+    }
+    if (!isValidDirectory(target)) continue;
+    const canon = canonicalWorkspacePath(target);
+    if (seen.has(canon)) continue;
+    if (canon !== activeWs && isExcludedCandidateWorkspace(canon, activeWs)) continue;
+    seen.add(canon);
+    candidates.push(canon);
+  }
+
+  const candidateProjects = candidates.slice(0, 10).map((dir) => {
+    const st = detectWorkspaceStack(dir, getWorkspaceOverrides(dir));
+    return {
+      workspace: dir,
+      projectName: st.projectName,
+      framework: st.framework,
+    };
+  });
+
+  return { candidateWorkspaces: candidates.slice(0, 10), candidateProjects };
 }
 
 function getWorkspaceOverrides(ws) {
@@ -245,6 +329,8 @@ async function ensureSessionBridgeProxy(ws) {
       return {
         projectName: stack.projectName,
         framework: stack.framework,
+        userStopped: Boolean(session.userStoppedPreview),
+        starting: Boolean(session.previewStarting || session.previewChild),
       };
     },
   }).then((proxy) => {
@@ -474,6 +560,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         workspacePath: { type: 'string' },
+        passive: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -708,6 +795,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         workspacePath: { type: 'string' },
+        newWorkspacePath: { type: 'string' },
         projectName: { type: 'string' },
         devCommand: { type: 'string' },
         devPort: { type: 'number' },
@@ -802,10 +890,15 @@ async function buildSnapshot(ws, extra = {}) {
   const envSummary = runEnvDoctor(ws);
 
   const managed = Boolean(session.previewChild || session.staticPreviewServer);
+  const { candidateWorkspaces, candidateProjects } = buildCandidateWorkspacesList(ws);
 
   return {
     workspace: ws,
-    candidateWorkspaces: [ws],
+    workspaceEpoch,
+    activeWorkspace: activeWorkspace || ws,
+    isPluginRepo: isAntigravityPluginRepo(ws),
+    candidateWorkspaces,
+    candidateProjects,
     hasLocalOverrides: hasWorkspaceOverrides(ws),
     autoHeal: Boolean(persistedState.autoHeal),
     pluginRoot: PLUGIN_ROOT,
@@ -826,6 +919,8 @@ async function buildSnapshot(ws, extra = {}) {
     },
     preview: {
       running: devListening,
+      starting: Boolean((session.previewStarting || session.previewChild) && !devListening),
+      userStopped: Boolean(session.userStoppedPreview),
       managedByPlugin: managed,
       builtinStatic: stack.devCommand === BUILTIN_STATIC_CMD,
       devPort: effectivePort,
@@ -848,6 +943,12 @@ async function handleTogglePreview(ws, action) {
   session.previewStartupError = '';
 
   if (action === 'stop' || action === 'restart') {
+    session.previewStarting = false;
+    if (action === 'stop') {
+      session.userStoppedPreview = true;
+    } else {
+      session.userStoppedPreview = false;
+    }
     await stopManagedPreview(session);
     await new Promise((r) => setTimeout(r, 250));
     if (await isPortListening(stack.devPort, 250)) {
@@ -858,6 +959,16 @@ async function handleTogglePreview(ws, action) {
       return {
         isError: false,
         content: [{ type: 'text', text: 'Stopped preview server.' }],
+        structuredContent: snap,
+      };
+    }
+  } else {
+    session.userStoppedPreview = false;
+    if (session.previewStarting) {
+      const snap = await buildSnapshot(ws);
+      return {
+        isError: false,
+        content: [{ type: 'text', text: 'Preview server is starting…' }],
         structuredContent: snap,
       };
     }
@@ -895,40 +1006,46 @@ async function handleTogglePreview(ws, action) {
       };
     }
 
-    let capturedBootLog = '';
-    const child = spawnShellCommand(stack.devCommand, {
-      cwd: ws,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    session.previewChild = child;
+    session.previewStarting = true;
+    try {
+      let capturedBootLog = '';
+      const child = spawnShellCommand(stack.devCommand, {
+        cwd: ws,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      session.previewChild = child;
 
-    const collectBoot = (chunk) => {
-      capturedBootLog = (capturedBootLog + stripAnsi(chunk)).slice(-2000);
-    };
-    child.stdout?.on('data', collectBoot);
-    child.stderr?.on('data', collectBoot);
+      const collectBoot = (chunk) => {
+        capturedBootLog = (capturedBootLog + stripAnsi(chunk)).slice(-2000);
+      };
+      child.stdout?.on('data', collectBoot);
+      child.stderr?.on('data', collectBoot);
 
-    child.on('exit', (code) => {
-      if (session.previewChild === child) {
-        session.previewChild = null;
-        if (code && code !== 0) {
-          session.previewStartupError =
-            capturedBootLog.trim() ||
-            `Preview command "${stack.devCommand}" exited with code ${code}.`;
+      child.on('exit', (code) => {
+        if (session.previewChild === child) {
+          session.previewChild = null;
+          if (code && code !== 0) {
+            session.previewStartupError =
+              capturedBootLog.trim() ||
+              `Preview command "${stack.devCommand}" exited with code ${code}.`;
+          }
         }
-      }
-    });
+      });
 
-    const ready = await waitForPort(stack.devPort, 7500);
-    if (!ready && !session.previewChild) {
-      session.previewStartupError =
-        session.previewStartupError ||
-        capturedBootLog.trim() ||
-        `Preview server exited before port ${stack.devPort} opened.`;
-    } else if (!ready) {
-      session.previewStartupError =
-        capturedBootLog.trim() ||
-        `Command "${stack.devCommand}" started, but port ${stack.devPort} has not answered yet.`;
+      const exitedEarly = new Promise((resolve) => {
+        child.once('exit', () => setTimeout(() => resolve(false), 120));
+      });
+      const ready =
+        (await Promise.race([waitForPort(stack.devPort, 7500), exitedEarly])) ||
+        (await isPortListening(stack.devPort, 200));
+      if (!ready && !session.previewChild) {
+        session.previewStartupError =
+          session.previewStartupError ||
+          capturedBootLog.trim() ||
+          `Preview server exited before port ${stack.devPort} opened.`;
+      }
+    } finally {
+      session.previewStarting = false;
     }
   }
 
@@ -956,9 +1073,62 @@ async function handleTogglePreview(ws, action) {
   };
 }
 
-async function handleSaveOrConfigureSettings(args = {}) {
-  const ws = resolveRequestWorkspace(args);
+async function maybeAutoStartPreview(ws, { forceResetStop = false } = {}) {
+  if (!ws || !isValidDirectory(ws)) return;
   const session = getOrCreateWorkspaceSession(ws);
+  if (forceResetStop) {
+    session.userStoppedPreview = false;
+    session.previewStartupError = '';
+  }
+  if (
+    session.userStoppedPreview ||
+    session.previewStarting ||
+    session.previewChild ||
+    session.staticPreviewServer
+  ) {
+    return;
+  }
+
+  const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+  if (!stack.devCommand) return;
+
+  if (stack.devCommand === BUILTIN_STATIC_CMD) {
+    await handleTogglePreview(ws, 'start');
+    return;
+  }
+
+  const effectivePort = getEffectiveDevPort(session, stack);
+  if (await isPortListening(effectivePort, 200)) return;
+
+  void handleTogglePreview(ws, 'start').catch(() => {});
+  await new Promise((r) => setTimeout(r, 120));
+}
+
+async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {}) {
+  let targetWsArg = args;
+  let switchedWorkspace = false;
+  if (typeof args.newWorkspacePath === 'string' && args.newWorkspacePath.trim()) {
+    const rawNew = args.newWorkspacePath.trim();
+    const validNew = isValidDirectory(rawNew)
+      ? canonicalWorkspacePath(rawNew)
+      : healRenamedWorkspacePath(rawNew, persistedState);
+    if (!validNew || !isValidDirectory(validNew)) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `Directory does not exist: ${rawNew}` }],
+      };
+    }
+    const canonNew = canonicalWorkspacePath(validNew);
+    switchedWorkspace = !args.workspacePath || !isSameDirectory(args.workspacePath, canonNew);
+    targetWsArg = { ...args, workspacePath: canonNew };
+  }
+
+  const ws = resolveRequestWorkspace(targetWsArg, { passive: false });
+  const session = getOrCreateWorkspaceSession(ws);
+  if (fromChat || switchedWorkspace) {
+    bumpActiveWorkspace(ws);
+    recordWorkspaceVisit(ws, ws);
+  }
 
   if (typeof args.autoHeal === 'boolean') {
     persistedState.autoHeal = args.autoHeal;
@@ -1025,6 +1195,15 @@ async function handleSaveOrConfigureSettings(args = {}) {
       }
     }
     await handleTogglePreview(ws, 'restart');
+  } else if (
+    args.restartPreview !== false &&
+    (switchedWorkspace || args.devCommand !== undefined || args.devPort !== undefined) &&
+    mergedStack.devCommand
+  ) {
+    const effectivePort = getEffectiveDevPort(session, mergedStack);
+    if (!(await isPortListening(effectivePort, 250))) {
+      await maybeAutoStartPreview(ws, { forceResetStop: true });
+    }
   }
 
   const snap = await buildSnapshot(ws, { exportedConfigPath: exportedPath });
@@ -1318,10 +1497,13 @@ async function handleToolCall(name, args = {}) {
     if (!args.workspacePath && clientSupportsRoots) {
       await refreshClientRootsNow(400);
     }
-    const ws = resolveRequestWorkspace(args);
+    const { ws, healedFrom } = resolveRequestWorkspaceInfo(args, { passive: false });
+    bumpActiveWorkspace(ws);
     savePersistedState(persistedState);
+    await maybeAutoStartPreview(ws, { forceResetStop: true });
     const snap = await buildSnapshot(ws, {
       initialTab: typeof args.initialTab === 'string' ? args.initialTab : undefined,
+      ...(healedFrom ? { healedFrom } : {}),
     });
     return {
       isError: false,
@@ -1337,7 +1519,9 @@ async function handleToolCall(name, args = {}) {
           }, preview ${
             snap.preview.running
               ? `live on ${snap.preview.bridgeUrl}`
-              : `target port ${snap.preview.devPort}`
+              : snap.preview.starting
+                ? `starting on ${snap.preview.bridgeUrl} (-> port ${snap.preview.devPort})`
+                : `target port ${snap.preview.devPort}`
           }).`,
         },
       ],
@@ -1346,12 +1530,17 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'configure_pipegravity' || name === 'app_save_settings') {
-    return handleSaveOrConfigureSettings(args);
+    return handleSaveOrConfigureSettings(args, { fromChat: name === 'configure_pipegravity' });
   }
 
   if (name === 'app_get_status') {
-    const ws = resolveRequestWorkspace(args);
-    const snap = await buildSnapshot(ws);
+    const isPassive = Boolean(args.passive);
+    const { ws, healedFrom } = resolveRequestWorkspaceInfo(args, { passive: isPassive });
+    const session = getOrCreateWorkspaceSession(ws);
+    if (!isPassive && !session.userStoppedPreview && !session.previewStartupError) {
+      await maybeAutoStartPreview(ws, { forceResetStop: false });
+    }
+    const snap = await buildSnapshot(ws, healedFrom ? { healedFrom } : {});
     return {
       isError: false,
       content: [{ type: 'text', text: `Status for ${snap.workspace}` }],
@@ -1361,17 +1550,23 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'app_set_workspace') {
     const candidate = String(args.workspacePath || '').trim();
-    if (!isValidDirectory(candidate)) {
+    const validTarget = isValidDirectory(candidate)
+      ? canonicalWorkspacePath(candidate)
+      : healRenamedWorkspacePath(candidate, persistedState);
+    if (!validTarget || !isValidDirectory(validTarget)) {
       return {
         isError: true,
         content: [{ type: 'text', text: `Directory does not exist: ${candidate}` }],
       };
     }
-    const resolved = path.resolve(candidate);
-    lastFallbackWorkspace = resolved;
+    const resolved = canonicalWorkspacePath(validTarget);
+    bumpActiveWorkspace(resolved);
     recordWorkspaceVisit(resolved, resolved);
     savePersistedState(persistedState);
-    const snap = await buildSnapshot(resolved);
+    await maybeAutoStartPreview(resolved, { forceResetStop: true });
+    const snap = await buildSnapshot(resolved, {
+      ...(resolved !== candidate ? { healedFrom: candidate } : {}),
+    });
     return {
       isError: false,
       content: [{ type: 'text', text: `Switched workspace to ${resolved}` }],
@@ -1490,7 +1685,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_list_checkpoints') {
-    const ws = resolveRequestWorkspace(args);
+    const ws = resolveRequestWorkspace(args, { passive: true });
     const rawList = listCheckpoints(ws, args.limit ?? 15);
     const checkpoints = rawList.map((cp) => ({
       ...cp,
@@ -1537,7 +1732,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_env_doctor') {
-    const ws = resolveRequestWorkspace(args);
+    const ws = resolveRequestWorkspace(args, { passive: true });
     const report = runEnvDoctor(ws);
     return {
       isError: false,
@@ -1566,7 +1761,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_log_diagnostic') {
-    const ws = resolveRequestWorkspace(args);
+    const ws = resolveRequestWorkspace(args, { passive: true });
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
     const entry = recordDiagnostic({
       category: String(args.category || 'ui_error'),
@@ -1771,7 +1966,7 @@ async function onJsonRpcLine(rawLine) {
     }
 
     if (method === 'resources/list') {
-      const ws = resolveRequestWorkspace({});
+      const ws = resolveRequestWorkspace({}, { passive: true });
       const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
       sendJsonRpc({
         jsonrpc: '2.0',
@@ -1802,7 +1997,7 @@ async function onJsonRpcLine(rawLine) {
         });
         return;
       }
-      const ws = resolveRequestWorkspace({});
+      const ws = resolveRequestWorkspace({}, { passive: true });
       const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
       const htmlPath = resolveUiHtmlPath();
       const html = fs.readFileSync(htmlPath, 'utf8');
