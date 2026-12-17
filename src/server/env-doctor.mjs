@@ -3,8 +3,49 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileUri } from './platform.mjs';
 
-const EXAMPLE_CANDIDATES = ['.env.example', '.env.sample', '.env.template'];
-const ENV_CANDIDATES = ['.env', '.env.local', '.env.development.local'];
+const EXAMPLE_CANDIDATES = ['.env.example', '.env.sample', '.env.template', '.env.defaults'];
+const ENV_CANDIDATES = ['.env', '.env.local', '.env.development.local', '.env.development'];
+const MONOREPO_SUBDIR_HINTS = ['apps', 'packages', 'frontend', 'web', 'client', 'server', 'backend', 'api'];
+
+function resolveEnvScanDir(workspaceDir) {
+  const hasAnyAt = (dir) => {
+    for (const c of [...EXAMPLE_CANDIDATES, ...ENV_CANDIDATES]) {
+      const full = path.join(dir, c);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return true;
+    }
+    return false;
+  };
+
+  if (hasAnyAt(workspaceDir)) {
+    return { scanDir: workspaceDir, relativePrefix: '' };
+  }
+
+  for (const hint of MONOREPO_SUBDIR_HINTS) {
+    const sub = path.join(workspaceDir, hint);
+    if (!fs.existsSync(sub) || !fs.statSync(sub).isDirectory()) continue;
+    if (hasAnyAt(sub)) {
+      return { scanDir: sub, relativePrefix: hint };
+    }
+    if (hint === 'apps' || hint === 'packages') {
+      try {
+        const children = fs.readdirSync(sub, { withFileTypes: true });
+        for (const child of children) {
+          if (!child.isDirectory() || child.name.startsWith('.') || child.name === 'node_modules') {
+            continue;
+          }
+          const nested = path.join(sub, child.name);
+          if (hasAnyAt(nested)) {
+            return { scanDir: nested, relativePrefix: path.posix.join(hint, child.name) };
+          }
+        }
+      } catch {
+        // ignore unreadable dir
+      }
+    }
+  }
+
+  return { scanDir: workspaceDir, relativePrefix: '' };
+}
 
 function parseKeyAndValuePresence(trimmed) {
   const withoutExport = trimmed.startsWith('export ')
@@ -115,25 +156,32 @@ export function parseEnvTemplateMetadata(content) {
  * are recognized as valid optional blank keys rather than false-positive errors.
  */
 export function runEnvDoctor(workspaceDir) {
+  const { scanDir, relativePrefix } = resolveEnvScanDir(workspaceDir);
+  const displayRel = (name) => (relativePrefix ? path.posix.join(relativePrefix, name) : name);
+
   let exampleFile = null;
+  let exampleFullPath = null;
   let exampleMeta = new Map();
 
   for (const candidate of EXAMPLE_CANDIDATES) {
-    const full = path.join(workspaceDir, candidate);
+    const full = path.join(scanDir, candidate);
     if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-      exampleFile = candidate;
+      exampleFile = displayRel(candidate);
+      exampleFullPath = full;
       exampleMeta = parseEnvTemplateMetadata(fs.readFileSync(full, 'utf8'));
       break;
     }
   }
 
   const envFilesFound = [];
+  let primaryEnvPath = null;
   const combinedEnv = new Map();
 
   for (const candidate of ENV_CANDIDATES) {
-    const full = path.join(workspaceDir, candidate);
+    const full = path.join(scanDir, candidate);
     if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-      envFilesFound.push(candidate);
+      envFilesFound.push(displayRel(candidate));
+      if (!primaryEnvPath) primaryEnvPath = full;
       const parsed = parseEnvKeysOnly(fs.readFileSync(full, 'utf8'));
       for (const [key, hasValue] of parsed.entries()) {
         combinedEnv.set(key, Boolean(combinedEnv.get(key) || hasValue));
@@ -146,18 +194,28 @@ export function runEnvDoctor(workspaceDir) {
   const optionalEmptyKeys = [];
   let setCount = 0;
 
-  for (const [key, meta] of exampleMeta.entries()) {
-    if (!combinedEnv.has(key)) {
-      missingKeys.push(key);
-    } else if (combinedEnv.get(key)) {
-      setCount += 1;
-    } else {
-      const requiresNonEmpty =
-        (meta.hasTemplateDefault && !meta.markedOptional) || meta.markedRequired;
-      if (requiresNonEmpty) {
-        emptyKeys.push(key);
+  if (exampleFile) {
+    for (const [key, meta] of exampleMeta.entries()) {
+      if (!combinedEnv.has(key)) {
+        missingKeys.push(key);
+      } else if (combinedEnv.get(key)) {
+        setCount += 1;
       } else {
-        optionalEmptyKeys.push(key);
+        const requiresNonEmpty =
+          (meta.hasTemplateDefault && !meta.markedOptional) || meta.markedRequired;
+        if (requiresNonEmpty) {
+          emptyKeys.push(key);
+        } else {
+          optionalEmptyKeys.push(key);
+        }
+      }
+    }
+  } else {
+    for (const [key, hasValue] of combinedEnv.entries()) {
+      if (hasValue) {
+        setCount += 1;
+      } else {
+        emptyKeys.push(key);
       }
     }
   }
@@ -169,15 +227,12 @@ export function runEnvDoctor(workspaceDir) {
     }
   }
 
-  const requiredCount = exampleMeta.size;
-  const configuredCount = setCount + optionalEmptyKeys.length;
-  const healthy = Boolean(
-    exampleFile ? missingKeys.length === 0 && emptyKeys.length === 0 : true,
-  );
-
-  const primaryEnvPath =
-    envFilesFound.length > 0 ? path.join(workspaceDir, envFilesFound[0]) : null;
-  const exampleFullPath = exampleFile ? path.join(workspaceDir, exampleFile) : null;
+  const detectedKeyCount = combinedEnv.size;
+  const requiredCount = exampleFile ? exampleMeta.size : detectedKeyCount;
+  const configuredCount = exampleFile ? setCount + optionalEmptyKeys.length : setCount;
+  const healthy = exampleFile
+    ? missingKeys.length === 0 && emptyKeys.length === 0
+    : emptyKeys.length === 0;
 
   return {
     hasExample: Boolean(exampleFile),
@@ -185,6 +240,8 @@ export function runEnvDoctor(workspaceDir) {
     exampleFileUri: exampleFullPath ? pathToFileUri(exampleFullPath) : null,
     envFilesFound,
     primaryEnvFileUri: primaryEnvPath ? pathToFileUri(primaryEnvPath) : null,
+    scanSubdir: relativePrefix,
+    detectedKeyCount,
     requiredCount,
     configuredCount,
     setCount,
@@ -202,10 +259,11 @@ export function runEnvDoctor(workspaceDir) {
  * modifying, logging, or exposing any existing `.env` secret values.
  */
 export function initEnvFromExample(workspaceDir) {
+  const { scanDir } = resolveEnvScanDir(workspaceDir);
   let sourceExample = null;
   let exampleName = null;
   for (const candidate of EXAMPLE_CANDIDATES) {
-    const full = path.join(workspaceDir, candidate);
+    const full = path.join(scanDir, candidate);
     if (fs.existsSync(full) && fs.statSync(full).isFile()) {
       sourceExample = full;
       exampleName = candidate;
@@ -213,18 +271,69 @@ export function initEnvFromExample(workspaceDir) {
     }
   }
 
+  const targetEnv = path.join(scanDir, '.env');
   if (!sourceExample) {
+    // If `.env` already exists without `.env.example`, generate a safe names-only `.env.example` template
+    const existingKeys = new Set();
+    for (const candidate of ENV_CANDIDATES) {
+      const full = path.join(scanDir, candidate);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        for (const key of parseEnvKeysOnly(fs.readFileSync(full, 'utf8')).keys()) {
+          existingKeys.add(key);
+        }
+      }
+    }
+    if (existingKeys.size > 0) {
+      const exampleTarget = path.join(scanDir, '.env.example');
+      const lines = [
+        '# Environment variable names (generated by PipeGravity — zero secret values)',
+        ...[...existingKeys].map((k) => `${k}=`),
+        '',
+      ];
+      fs.writeFileSync(exampleTarget, lines.join('\n'), 'utf8');
+      const report = runEnvDoctor(workspaceDir);
+      return {
+        ok: true,
+        created: true,
+        syncedCount: existingKeys.size,
+        envFileUri: pathToFileUri(exampleTarget),
+        message: `Generated .env.example with ${existingKeys.size} variable name(s) (zero values copied).`,
+        envDoctor: report,
+      };
+    }
+
+    // Neither `.env.example` nor `.env` exists — create a starter `.env` (mode 0600)
+    if (!fs.existsSync(targetEnv)) {
+      fs.writeFileSync(
+        targetEnv,
+        '# Local environment variables (gitignored — never commit secrets)\n# Example:\n# PORT=3000\n',
+        'utf8',
+      );
+      try {
+        fs.chmodSync(targetEnv, 0o600);
+      } catch {
+        // ignore on non-POSIX
+      }
+      const report = runEnvDoctor(workspaceDir);
+      return {
+        ok: true,
+        created: true,
+        syncedCount: 0,
+        envFileUri: pathToFileUri(targetEnv),
+        message: 'Created starter .env file (mode 0600).',
+        envDoctor: report,
+      };
+    }
+
     return {
       ok: false,
       created: false,
       syncedCount: 0,
-      envFileUri: null,
+      envFileUri: pathToFileUri(targetEnv),
       error: 'No .env.example file found in this project.',
       envDoctor: runEnvDoctor(workspaceDir),
     };
   }
-
-  const targetEnv = path.join(workspaceDir, '.env');
   if (!fs.existsSync(targetEnv)) {
     fs.copyFileSync(sourceExample, targetEnv);
     try {

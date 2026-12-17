@@ -4,6 +4,17 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-17
+
+### Added & Improved (Public-Ready Milestone)
+
+- **Git Remote Connect, Update & Disconnect in Settings (`src/server/git-ops.mjs`, `src/server/server.mjs`, `src/ui/app.ts`):**
+  - Added `manageGitRemote` + `app_github_collab` actions (`connect_remote`, `disconnect_remote`) so builders can connect an existing Git remote URL (`https://`, `git@`, `ssh://`, or `owner/repo` shorthand), update `origin`, or safely disconnect `origin` (with 2-step confirmation while preserving all local files & commits).
+- **Complete Zero-Knowledge Env Doctor (`src/server/env-doctor.mjs`, `src/ui/app.ts`):**
+  - Detects `.env` / `.env.local` / `.env.development` keys even when no `.env.example` exists, scans common monorepo subdirectories (`apps/*`, `packages/*`, `frontend`, `web`, `server`, `api`) when root has no env files, offers 1-click names-only `.env.example` generation (zero secret values copied), and displays a calm `None needed` badge + `+ Create .env` button for zero-env repositories.
+- **Zero-Friction Workspace Detection & Recent Projects (`src/server/server.mjs`, `src/ui/app.ts`):**
+  - Safely auto-binds `process.cwd()` on workspace-scoped launches when it is a real project directory (never homedir, `/`, or plugin cache), and renders 1-click **Recent Projects** pills on the Welcome card for instant reopening when launched unbound from `+ PipeGravity`.
+
 ## [0.2.9] - 2026-12-17
 
 ### Fixed

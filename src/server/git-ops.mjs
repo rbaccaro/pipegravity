@@ -1107,3 +1107,61 @@ export function cloneGitRepository(rawRepoUrl, parentDir, customFolderName = '')
     message: `Cloned ${slug} into ${targetDir}.`,
   };
 }
+
+/**
+ * Connects, updates, or disconnects the Git remote (`origin` by default) for a workspace
+ * without modifying any local files or commits.
+ */
+export function manageGitRemote(workspaceDir, { action = 'connect', remoteUrl = '', remoteName = 'origin' } = {}) {
+  const safeRemote = /^[A-Za-z0-9._-]+$/.test(String(remoteName || '').trim())
+    ? String(remoteName).trim()
+    : 'origin';
+
+  if (action === 'disconnect') {
+    const existing = runGit(workspaceDir, ['remote', 'get-url', safeRemote]);
+    if (existing.status !== 0) {
+      return { ok: true, remoteUrl: '', message: `Remote "${safeRemote}" is already disconnected.` };
+    }
+    const rmRes = runGit(workspaceDir, ['remote', 'remove', safeRemote]);
+    if (rmRes.status !== 0) {
+      return {
+        ok: false,
+        remoteUrl: existing.stdout.trim(),
+        error: (rmRes.stderr || rmRes.stdout || 'Failed to disconnect Git remote.').trim().slice(0, 260),
+      };
+    }
+    return {
+      ok: true,
+      remoteUrl: '',
+      message: `Disconnected Git remote "${safeRemote}". Local files & commits are untouched.`,
+    };
+  }
+
+  const parsed = normalizeCloneRepoUrl(remoteUrl);
+  if (!parsed.ok) {
+    return { ok: false, remoteUrl: '', error: parsed.error };
+  }
+
+  const existing = runGit(workspaceDir, ['remote', 'get-url', safeRemote]);
+  const res =
+    existing.status === 0
+      ? runGit(workspaceDir, ['remote', 'set-url', safeRemote, parsed.url])
+      : runGit(workspaceDir, ['remote', 'add', safeRemote, parsed.url]);
+
+  if (res.status !== 0) {
+    return {
+      ok: false,
+      remoteUrl: '',
+      error: (res.stderr || res.stdout || 'Failed to connect Git remote.').trim().slice(0, 260),
+    };
+  }
+
+  return {
+    ok: true,
+    remoteUrl: parsed.url,
+    message:
+      existing.status === 0
+        ? `Updated "${safeRemote}" remote to ${parsed.url}.`
+        : `Connected "${safeRemote}" remote to ${parsed.url}.`,
+  };
+}

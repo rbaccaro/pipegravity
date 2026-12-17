@@ -123,6 +123,8 @@ export interface EnvDoctorReport {
   exampleFileUri?: string | null;
   envFilesFound: string[];
   primaryEnvFileUri?: string | null;
+  scanSubdir?: string;
+  detectedKeyCount?: number;
   requiredCount: number;
   configuredCount: number;
   setCount?: number;
@@ -196,6 +198,7 @@ export interface PipeGravitySnapshot {
   workspaceState?: 'bound' | 'needs_project_folder';
   suggestedParentDir?: string | null;
   openIdeProjects?: CandidateProjectItem[];
+  recentProjects?: CandidateProjectItem[];
   workspaceEpoch?: number;
   activeWorkspace?: string;
   isPluginRepo?: boolean;

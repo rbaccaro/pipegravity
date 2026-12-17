@@ -15,7 +15,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.2.9' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.0' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -78,6 +78,9 @@ let newBranchDraft = '';
 let showPublishForm = false;
 let publishRepoNameDraft = '';
 let publishVisibilityDraft: 'private' | 'public' = 'private';
+let showRemoteForm = false;
+let remoteUrlDraft = '';
+let confirmDisconnectRemote = false;
 let showPrForm = false;
 let prBranchDraft = '';
 let prTitleDraft = '';
@@ -721,6 +724,23 @@ function renderUnboundProjectOverlay() {
             ? `<button id="btn-ask-chat-folder" class="pg-btn" style="width:100%;height:34px;border-color:rgba(37,99,235,0.35);background:var(--pg-accent-soft);" type="button">
                  ${ICONS.sparkles} Connect This Chat's Project Folder
                </button>`
+            : ''
+        }
+
+        ${
+          isUnbound && openIdeProjects.length === 0 && (snapshot.recentProjects?.length || 0) > 0
+            ? `<div style="display:flex;flex-direction:column;gap:5px;">
+                 <div class="pg-subtitle" style="font-size:11px;font-weight:600;">Recent Projects</div>
+                 <div class="pg-actions-row">
+                   ${(snapshot.recentProjects || [])
+                     .slice(0, 4)
+                     .map(
+                       (rp) =>
+                         `<button class="pg-file-chip" data-open-folder="${escapeHtml(rp.workspace)}" title="${escapeHtml(rp.workspace)}" type="button">${ICONS.folder}<span>${escapeHtml(formatDisplayProjectName(rp.projectName))}</span></button>`,
+                     )
+                     .join('')}
+                 </div>
+               </div>`
             : ''
         }
 
@@ -1906,15 +1926,27 @@ function renderSettingsDrawer() {
         <div class="pg-card-head">
           <strong style="font-size:12.5px;">Environment (.env)</strong>
           <span class="pg-badge ${ed.healthy ? 'success' : 'warning'}">
-            ${ed.hasExample ? `${ed.configuredCount}/${ed.requiredCount} Ready` : 'No .env.example'}
+            ${
+              ed.hasExample
+                ? `${ed.configuredCount}/${ed.requiredCount} Ready`
+                : ed.envFilesFound.length > 0
+                  ? `${ed.detectedKeyCount ?? ed.setCount ?? 0} Key${(ed.detectedKeyCount ?? ed.setCount ?? 0) === 1 ? '' : 's'} in .env`
+                  : 'None needed'
+            }
           </span>
         </div>
         <div class="pg-subtitle">
-          Names-only check (zero secret reads)${
-            (ed.optionalEmptyKeys?.length || 0) > 0
-              ? ` · ${ed.setCount ?? 0} set, ${ed.optionalEmptyKeys!.length} optional blank`
-              : ''
-          }.
+          ${
+            ed.hasExample
+              ? `Names-only check (${escapeHtml(ed.exampleFile || '.env.example')}${ed.envFilesFound.length > 0 ? ` vs ${escapeHtml(ed.envFilesFound.join(', '))}` : ''})${
+                  (ed.optionalEmptyKeys?.length || 0) > 0
+                    ? ` · ${ed.setCount ?? 0} set, ${ed.optionalEmptyKeys!.length} optional blank`
+                    : ''
+                }.`
+              : ed.envFilesFound.length > 0
+                ? `Found ${escapeHtml(ed.envFilesFound.join(', '))} (names only — zero secret reads).`
+                : 'No .env or .env.example in this project (zero secret reads).'
+          }
         </div>
         ${
           ed.missingKeys.length > 0
@@ -1938,10 +1970,15 @@ function renderSettingsDrawer() {
               ? `<button id="btn-init-env" class="pg-btn primary" type="button">Create .env</button>`
               : ed.hasExample && ed.missingKeys.length > 0
                 ? `<button id="btn-init-env" class="pg-btn primary" type="button">Sync ${ed.missingKeys.length} Key(s)</button>`
-                : ''
+                : !ed.hasExample && ed.envFilesFound.length > 0
+                  ? `<button id="btn-init-env" class="pg-btn" type="button">Generate .env.example</button>`
+                  : !ed.hasExample && ed.envFilesFound.length === 0
+                    ? `<button id="btn-init-env" class="pg-btn" type="button">+ Create .env</button>`
+                    : ''
           }
           <button id="btn-refresh-env" class="pg-btn" type="button">Re-Scan</button>
           ${ed.primaryEnvFileUri ? `<button id="btn-open-env-file" class="pg-file-chip" type="button">.env ↗</button>` : ''}
+          ${ed.exampleFileUri ? `<button id="btn-open-env-example" class="pg-file-chip" type="button">.env.example ↗</button>` : ''}
           ${s.hasConfigFile && s.configFileUri ? `<button id="btn-open-config-file" class="pg-file-chip" type="button">.pipegravity.json ↗</button>` : ''}
         </div>
       </div>
@@ -2016,6 +2053,9 @@ function renderSettingsDrawer() {
 
     document.getElementById('btn-open-env-file')?.addEventListener('click', () => {
       if (ed.primaryEnvFileUri) void openWorkspaceFile(ed.primaryEnvFileUri);
+    });
+    document.getElementById('btn-open-env-example')?.addEventListener('click', () => {
+      if (ed.exampleFileUri) void openWorkspaceFile(ed.exampleFileUri);
     });
     document.getElementById('btn-open-config-file')?.addEventListener('click', () => {
       if (s.configFileUri) void openWorkspaceFile(s.configFileUri);
@@ -2105,20 +2145,37 @@ function renderSettingsDrawer() {
 
         <div class="pg-subcard">
           <div class="pg-card-head">
-            <strong style="font-size:12.5px;">GitHub Collaboration</strong>
-            ${g.ghAuthenticated ? `<span class="pg-badge success">@${escapeHtml(g.ghLogin || 'connected')}</span>` : ''}
+            <strong style="font-size:12.5px;">Git Remote &amp; GitHub</strong>
+            ${
+              g.ghAuthenticated
+                ? `<span class="pg-badge success">@${escapeHtml(g.ghLogin || 'connected')}</span>`
+                : `<span class="pg-badge">${g.remoteUrl ? 'Remote linked' : 'Local only'}</span>`
+            }
           </div>
+          ${
+            g.remoteUrl
+              ? `<div class="pg-kv-row">
+                   <span>Origin</span>
+                   <strong class="mono" title="${escapeHtml(g.remoteUrl)}">${escapeHtml(formatDisplayHost(g.remoteUrl).replace(/\.git$/i, ''))}</strong>
+                 </div>`
+              : `<div class="pg-subtitle">Not connected to a remote repository yet.</div>`
+          }
           <div class="pg-actions-row">
             ${
               !g.remoteUrl
-                ? `<button id="btn-toggle-publish" class="pg-btn primary" type="button">${ICONS.github} Connect &amp; Publish Repo</button>`
+                ? `
+                  <button id="btn-toggle-remote-url" class="pg-btn primary" type="button">${ICONS.branch} Connect Git URL</button>
+                  <button id="btn-toggle-publish" class="pg-btn" type="button">${ICONS.github} Create GitHub Repo</button>
+                `
                 : `
-                  <button id="btn-toggle-pr" class="pg-btn" type="button">${ICONS.branch} Pull Request</button>
+                  <button id="btn-toggle-pr" class="pg-btn primary" type="button">${ICONS.branch} Pull Request</button>
                   ${
                     g.isFork
                       ? `<button id="btn-sync-upstream" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button">Sync Upstream</button>`
                       : `<button id="btn-fork-repo" class="pg-btn" type="button">Fork</button>`
                   }
+                  <button id="btn-toggle-remote-url" class="pg-btn" type="button">Change URL</button>
+                  <button id="btn-req-disconnect-remote" class="pg-btn" type="button">Disconnect</button>
                 `
             }
             ${
@@ -2132,6 +2189,33 @@ function renderSettingsDrawer() {
                 : ''
             }
           </div>
+
+          ${
+            confirmDisconnectRemote && g.remoteUrl
+              ? `<div class="pg-confirm-box">
+                   <span>Disconnect <strong>origin</strong> remote? Local files &amp; commits stay safe.</span>
+                   <div class="pg-actions-row">
+                     <button id="btn-confirm-disconnect-remote" class="pg-btn danger" type="button">Disconnect</button>
+                     <button id="btn-cancel-disconnect-remote" class="pg-btn" type="button">Cancel</button>
+                   </div>
+                 </div>`
+              : ''
+          }
+
+          ${
+            showRemoteForm
+              ? `
+            <div class="pg-field-grid" style="padding-top:4px;">
+              <label class="pg-field-label">Git Remote URL (origin)
+                <input id="remote-url-input" class="pg-input mono" type="text" placeholder="https://github.com/owner/repo or owner/repo" value="${escapeHtml(remoteUrlDraft || g.remoteUrl)}" />
+              </label>
+              <div class="pg-actions-row">
+                <button id="btn-save-remote-url" class="pg-btn primary" ${isRunning ? 'disabled' : ''} type="button">${g.remoteUrl ? 'Update Remote' : 'Connect Remote'}</button>
+                <button id="btn-cancel-remote-url" class="pg-btn" type="button">Cancel</button>
+              </div>
+            </div>`
+              : ''
+          }
 
           ${
             showPublishForm && !g.remoteUrl
@@ -2228,8 +2312,70 @@ function renderSettingsDrawer() {
       void triggerStep('git_sync', false, commitMessageDraft);
     });
 
+    document.getElementById('btn-toggle-remote-url')?.addEventListener('click', () => {
+      showRemoteForm = !showRemoteForm;
+      confirmDisconnectRemote = false;
+      if (showRemoteForm) {
+        remoteUrlDraft = g.remoteUrl || '';
+        showPublishForm = false;
+      }
+      renderSettingsDrawer();
+    });
+    const remoteInp = document.getElementById('remote-url-input') as HTMLInputElement | null;
+    remoteInp?.addEventListener('input', () => {
+      remoteUrlDraft = remoteInp.value;
+    });
+    document.getElementById('btn-cancel-remote-url')?.addEventListener('click', () => {
+      showRemoteForm = false;
+      renderSettingsDrawer();
+    });
+    document.getElementById('btn-save-remote-url')?.addEventListener('click', async () => {
+      const targetUrl = (remoteInp?.value || remoteUrlDraft || '').trim();
+      if (!targetUrl) {
+        showToast('Enter a Git repository URL first.');
+        return;
+      }
+      const res = await callAppTool('app_github_collab', {
+        action: 'connect_remote',
+        remoteUrl: targetUrl,
+      });
+      const snap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
+      if (snap) {
+        showRemoteForm = false;
+        remoteUrlDraft = '';
+        applySnapshot(snap);
+        renderSettingsDrawer();
+      }
+      const cr = snap?.collabResult;
+      showToast(cr?.ok ? cr.message || 'Connected Git remote.' : cr?.error || 'Could not connect remote.');
+    });
+
+    document.getElementById('btn-req-disconnect-remote')?.addEventListener('click', () => {
+      confirmDisconnectRemote = true;
+      showRemoteForm = false;
+      renderSettingsDrawer();
+    });
+    document.getElementById('btn-cancel-disconnect-remote')?.addEventListener('click', () => {
+      confirmDisconnectRemote = false;
+      renderSettingsDrawer();
+    });
+    document.getElementById('btn-confirm-disconnect-remote')?.addEventListener('click', async () => {
+      confirmDisconnectRemote = false;
+      const res = await callAppTool('app_github_collab', {
+        action: 'disconnect_remote',
+      });
+      const snap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
+      if (snap) {
+        applySnapshot(snap);
+        renderSettingsDrawer();
+      }
+      const cr = snap?.collabResult;
+      showToast(cr?.ok ? cr.message || 'Disconnected Git remote.' : cr?.error || 'Could not disconnect remote.');
+    });
+
     document.getElementById('btn-toggle-publish')?.addEventListener('click', () => {
       showPublishForm = !showPublishForm;
+      if (showPublishForm) showRemoteForm = false;
       renderSettingsDrawer();
     });
     const pubNameInp = document.getElementById('pub-repo-name') as HTMLInputElement | null;
@@ -2539,7 +2685,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:13px;height:13px;"></span>
           <strong style="font-size:13.5px;">PipeGravity</strong>
-          <span class="pg-badge">v0.2.9</span>
+          <span class="pg-badge">v0.3.0</span>
         </div>
         <span class="pg-badge success">AGPL-3.0-only</span>
       </div>
