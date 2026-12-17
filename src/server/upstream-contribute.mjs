@@ -2,7 +2,7 @@
 import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { checkGhStatus } from './git-ops.mjs';
+import { checkGhStatus, runProcessAsync } from './git-ops.mjs';
 import { buildChildEnv } from './platform.mjs';
 import {
   formatUpstreamProposalMarkdown,
@@ -33,7 +33,7 @@ export function buildAgnosticProposalPreview({
   description = '',
   projectName = '',
   includeDiagnostics = true,
-  version = '0.3.7',
+  version = '0.3.8',
   diagFilePath = '',
 } = {}) {
   const diagReport = includeDiagnostics
@@ -81,7 +81,7 @@ export function submitUpstreamProposal({
   description = '',
   projectName = '',
   includeDiagnostics = true,
-  version = '0.3.7',
+  version = '0.3.8',
   diagFilePath = '',
 } = {}) {
   const preview = buildAgnosticProposalPreview({
@@ -156,6 +156,102 @@ export function submitUpstreamProposal({
   }
 
   // Fallback for users without `gh` CLI: pre-filled GitHub Issue URL (capped safely at ~6KB)
+  const urlBody = preview.body.slice(0, 5500);
+  const prefilledUrl = `${UPSTREAM_REPO_URL}/issues/new?title=${encodeURIComponent(
+    preview.title,
+  )}&body=${encodeURIComponent(urlBody)}`;
+
+  return {
+    ok: true,
+    submittedVia: 'web_url',
+    url: prefilledUrl,
+    title: preview.title,
+    body: preview.body,
+    message: 'Prepared pre-filled GitHub proposal — opening in browser so you can review and submit.',
+  };
+}
+
+/**
+ * Non-blocking async variant of `submitUpstreamProposal` so `gh issue create` never
+ * blocks the MCP stdio event loop.
+ */
+export async function submitUpstreamProposalAsync({
+  kind = 'feature',
+  title = '',
+  description = '',
+  projectName = '',
+  includeDiagnostics = true,
+  version = '0.3.8',
+  diagFilePath = undefined,
+}) {
+  const preview = buildAgnosticProposalPreview({
+    kind,
+    title,
+    description,
+    projectName,
+    includeDiagnostics,
+    version,
+    diagFilePath,
+  });
+
+  const gh = checkGhStatus(false);
+  if (gh.installed && gh.authenticated) {
+    const labelArgs =
+      kind === 'bug'
+        ? ['--label', 'bug', '--label', 'triage']
+        : ['--label', 'enhancement', '--label', 'triage'];
+    let res = await runProcessAsync(
+      'gh',
+      [
+        'issue',
+        'create',
+        '--repo',
+        UPSTREAM_REPO_SLUG,
+        '--title',
+        preview.title,
+        '--body',
+        preview.body,
+        ...labelArgs,
+      ],
+      {
+        env: buildChildEnv(),
+        timeoutMs: 25000,
+      },
+    );
+
+    if (res.status !== 0 && /label/i.test(String(res.stderr || ''))) {
+      res = await runProcessAsync(
+        'gh',
+        [
+          'issue',
+          'create',
+          '--repo',
+          UPSTREAM_REPO_SLUG,
+          '--title',
+          preview.title,
+          '--body',
+          preview.body,
+        ],
+        {
+          env: buildChildEnv(),
+          timeoutMs: 25000,
+        },
+      );
+    }
+
+    if (res.status === 0 && res.stdout.trim()) {
+      const issueUrl = res.stdout.trim().split(/\r?\n/).pop() || '';
+      return {
+        ok: true,
+        submittedVia: 'gh',
+        url: issueUrl,
+        title: preview.title,
+        body: preview.body,
+        message: 'Submitted upstream proposal to rbaccaro/pipegravity via GitHub CLI!',
+      };
+    }
+  }
+
   const urlBody = preview.body.slice(0, 5500);
   const prefilledUrl = `${UPSTREAM_REPO_URL}/issues/new?title=${encodeURIComponent(
     preview.title,

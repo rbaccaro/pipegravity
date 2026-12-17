@@ -170,10 +170,18 @@ export async function installLatestPluginUpdate(
   const sumsUrl = `${baseDownload}/SHA256SUMS.txt`;
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-update-'));
+  const downloadController = new AbortController();
+  const downloadTimer = setTimeout(() => downloadController.abort(), 45000);
   try {
     const [zipRes, sumsRes] = await Promise.all([
-      fetchImpl(zipUrl, { headers: { 'User-Agent': `PipeGravity/${currentVersion}` } }),
-      fetchImpl(sumsUrl, { headers: { 'User-Agent': `PipeGravity/${currentVersion}` } }),
+      fetchImpl(zipUrl, {
+        headers: { 'User-Agent': `PipeGravity/${currentVersion}` },
+        signal: downloadController.signal,
+      }),
+      fetchImpl(sumsUrl, {
+        headers: { 'User-Agent': `PipeGravity/${currentVersion}` },
+        signal: downloadController.signal,
+      }),
     ]);
 
     if (!zipRes.ok) {
@@ -267,13 +275,19 @@ export async function installLatestPluginUpdate(
       updateInfo: updatedInfo,
     };
   } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
     return {
       ok: false,
       updated: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: isAbort
+        ? 'Timed out downloading the release archive after 45s. Please retry.'
+        : err instanceof Error
+          ? err.message
+          : String(err),
       updateInfo: info,
     };
   } finally {
+    clearTimeout(downloadTimer);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }

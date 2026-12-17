@@ -1,14 +1,48 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { buildChildEnv, IS_WINDOWS, pathToFileUri } from './platform.mjs';
 
 let openspecCliCache = { checkedAt: 0, globalAvailable: false };
+let openspecRefreshInFlight = false;
+
+function refreshOpenspecCliAsync() {
+  if (openspecRefreshInFlight) return;
+  openspecRefreshInFlight = true;
+  try {
+    const child = spawn('openspec', ['--version'], {
+      env: buildChildEnv(),
+      stdio: 'ignore',
+    });
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }, 2000);
+    const finish = (available) => {
+      clearTimeout(timer);
+      openspecCliCache = { checkedAt: Date.now(), globalAvailable: available };
+      openspecRefreshInFlight = false;
+    };
+    child.on('error', () => finish(false));
+    child.on('close', (code) => finish(code === 0));
+  } catch {
+    openspecCliCache = { checkedAt: Date.now(), globalAvailable: false };
+    openspecRefreshInFlight = false;
+  }
+}
 
 function checkGlobalOpenspecCli() {
   const now = Date.now();
-  if (now - openspecCliCache.checkedAt < 30000) {
+  if (openspecCliCache.checkedAt > 0) {
+    if (now - openspecCliCache.checkedAt < 30000) {
+      return openspecCliCache.globalAvailable;
+    }
+    // Stale-while-revalidate: never block passive polls on cache expiry
+    refreshOpenspecCliAsync();
     return openspecCliCache.globalAvailable;
   }
   let available = false;

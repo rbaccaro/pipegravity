@@ -84,6 +84,7 @@ export interface CloudAuthResult {
   projects?: CloudProjectItem[];
   account?: string;
   signedInAccount?: string;
+  createdProjectId?: string;
   reauthRequired?: boolean;
   projectsError?: string;
   message?: string;

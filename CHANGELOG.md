@@ -4,6 +4,21 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.8] - 2026-12-17
+
+### Fixed & Streamlined
+
+- **Eliminated `McpError: MCP error -32001: Request timed out` & Blocking Server Operations (`src/ui/mcp-resilience.ts`, `src/ui/app.ts`, `src/server/*.mjs`):**
+  - Added per-tool JSON-RPC timeout budgets (`210s` for `app_cloud_auth` browser OAuth login, `180s` for `ui/message` and network Git/PR/update tools, `90s` default, `15s` passive polls) and safe wrappers around `callServerTool`, `sendMessage`, `updateModelContext`, and `connect` (with retry).
+  - Prevented duplicate foreground fallback on background `ui/message` (`target: "new"`) timeout, suppressed false crash banners on transient `-32001`/`-32000`/`AbortError` transport events (logging silent `mcp_timeout` + calm toast), and added single-flight + `visibilitychange`-aware polling.
+  - Made built-in `git_sync` run upfront secret scanning and execute asynchronously in the background, added stale-while-revalidate async refreshes for `gh`/`gcloud`/`openspec` CLI probes, added async `submitUpstreamProposalAsync`, and added a `45s` `AbortController` timeout on release archive downloads.
+- **Google Cloud Connect → Auto-Save → Create Project UX (`src/server/cloud-integrations.mjs`, `src/server/server.mjs`, `src/ui/app.ts`):**
+  - Auto-persists newly connected Google accounts immediately after browser sign-in so reloads never lose the connected account, and adds inline **`+ New` / Create GCP Project** (`app_cloud_auth` `create_project`) when an account has `0` projects.
+- **Unified Settings Subtabs & Publish Popover Hierarchy (`src/ui/app.ts`):**
+  - Removed redundant Cloud identity form duplication in the `Publish` popover (replaced with a 1-row summary + `Connect / Change →` link to `Settings → Cloud`).
+  - Streamlined `Settings → Cloud` into a single auto-saving Account/Project/Region card (removing duplicate manual inputs and redundant Save buttons) + `Hosting Provider` + collapsed `URLs & Deploy Commands (Advanced)`.
+  - Reordered `Settings → GitHub` to connection-first (`GitHub Account & Remote` with auto-saving account selector → `Git Branch` → `Save & Sync`), moved `.pipegravity.json ↗` to the `Project` card, and synced `About`'s GitHub badge with the workspace's active account.
+
 ## [0.3.7] - 2026-12-17
 
 ### Added & Hardened
