@@ -4,6 +4,18 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.5] - 2026-12-17
+
+### Added & Fixed
+
+- **Single-Row Unified Pill Header (`src/ui/index.html`, `src/ui/styles.css`, `src/ui/app.ts`):**
+  - Removed the redundant second sub-toolbar and `Preview` button, grouping the normalized project label (`PipeGravity`) with History (`↺`) and Settings (`⚙`) on the left, viewport/route/select/popout in the center, and a solid pill `● Publish` button on the right.
+- **Focused Floating Publish Popover (`#publish-popover`):**
+  - Clicking `● Publish` opens a calm top-right popover directly over the live preview containing only what is needed to publish (Website URL with 1-click Copy & Open, live check/publish status, and `Publish changes` with inline confirmation).
+- **Reorganized 5-Scope Settings Drawer (`Project · GitHub · Checks · Cloud · About`):**
+  - Moved folder controls (`Change Folder…`, `New Project`, server controls, `.env`) into `Project`, Git branches/sync/PRs/forks into `GitHub`, OpenSpec/Lint/Playwright into `Checks`, URLs/deploy commands into `Cloud`, and merged Support & About into `About` with single-line taglines.
+- **Collapsible History Snapshots:** Converted History commits and uncommitted file lists into compact collapsible `<details>` rows for effortless scanning.
+
 ## [0.2.4] - 2026-12-16
 
 ### Added & Fixed

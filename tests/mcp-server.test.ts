@@ -739,8 +739,12 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(uiHtml).toContain('pop-btn-new-project');
     expect(uiHtml).toContain('set-workspace');
     expect(uiHtml).toContain('pg-preview-cluster');
+    expect(uiHtml).toContain('publish-popover');
+    expect(uiHtml).toContain('pg-history-item');
+    expect(uiHtml).toContain('scope-tab-about');
     expect(uiHtml).not.toContain('data-switch-ws');
     expect(uiHtml).not.toContain('tab-btn-ship');
+    expect(uiHtml).not.toContain('panel-publish');
   });
 
   it('skips PipeGravity plugin repo in mcpRoots to auto-detect Civic.Center-OS, asks confirmation on 2+ open apps, and supports app_browse_folders', async () => {
