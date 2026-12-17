@@ -12,18 +12,20 @@ description: >-
 
 # PipeGravity Workflow & Ecosystem Guide
 
-PipeGravity (`pipegravity_pipegravity`) embeds a streamlined 2-mode (`Preview | Ship`) visual iteration and release workspace inside Antigravity's Side Pane (`aux_pane`) and Left Sidebar (`global`), with slide-over **History (`↺`)** and **Settings (`⚙`)** drawers.
+PipeGravity (`pipegravity_pipegravity`) embeds a streamlined visual **`Preview`** and **`Publish`** workspace inside Antigravity's Side Pane (`aux_pane`) and Left Sidebar (`global`), with **`History (↺)`** and **`Settings (⚙)`** grouped right next to **`Preview`**.
 
 ## 1. Opening & Configuring PipeGravity via Chat
 
-1. **Always pass `workspacePath` (1 Window = 1 Isolated Project):** Always call `open_pipegravity` (`mcp_pipegravity_pipegravity_open_pipegravity`) and `configure_pipegravity` with the **current conversation's active workspace absolute path** (`workspacePath`). PipeGravity pins each window's UI pane and dedicated loopback HMR proxy strictly to its own project in memory so multiple open Antigravity windows never interfere with one another:
+1. **Always pass `workspacePath` (1 Window = 1 Isolated Project + New Folderless Chat Flow):**
+   - When the current conversation has an active workspace folder, always pass its absolute path in `workspacePath` to `open_pipegravity` and `configure_pipegravity`. PipeGravity pins each window strictly to its own project (never listing other open projects), auto-starts the preview server, and self-heals renamed folders on disk.
+   - **If the conversation is brand-new and has NO project folder yet** (or only `$HOME`): do **not** guess a random path—check if a dedicated apps folder (like `~/Documents/Apps`) is safe and ask the user to confirm or point to the folder path they want before creating/opening it (or let them create it in 1 click inside PipeGravity's *Start a Brand-New Project* screen).
    ```json
    {
      "workspacePath": "/absolute/path/to/active/workspace",
      "initialTab": "preview"
    }
    ```
-   Supported `initialTab` values: `"preview"`, `"ship"`, `"history"`, `"settings"`, `"support"`, or `"about"`.
+   Supported `initialTab` values: `"preview"`, `"publish"`, `"history"`, `"settings"`, `"support"`, or `"about"`.
    - **Friendly Side-by-Side Onboarding Tip:** When opening PipeGravity for a non-technical user or a brand-new project, encourage them to drag the Side Pane divider to **50%+ width** (or click **Maximize `⤢`** on the Side Pane header to use full-screen preview with the floating chat bar).
 2. **Chat-Driven Configuration (`configure_pipegravity`) + Manual Editability:**
    - Call `configure_pipegravity` whenever the user asks in chat to change preview commands/ports, default base branches, Lint/Playwright/Deploy commands (`gates.fastCheck`, `gates.fullVerify`, `gates.e2eTest`, `gates.deployStage`, `gates.stageE2e`, `gates.deployProd`, `gates.rollbackProd`), or Stage/Prod URLs—or to export `.pipegravity.json`.

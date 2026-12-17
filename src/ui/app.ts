@@ -32,8 +32,13 @@ const BgMessageResponseSchema = z
 let snapshot: PipeGravitySnapshot | null = null;
 let pinnedWorkspace = '';
 let loadedWorkspace = '';
+let lastSeenWorkspaceEpoch = 0;
+let epochSwitchInFlight = false;
+let newProjectNameDraft = '';
+let newProjectParentDraft = '';
+let existingFolderDraft = '';
 let checkpoints: CheckpointCommit[] = [];
-let activeMode: 'preview' | 'ship' = 'preview';
+let activeMode: 'preview' | 'publish' = 'preview';
 let activeDrawer: 'history' | 'settings' | null = null;
 let projectPopoverOpen = false;
 let forceExpandConsole = false;
@@ -249,16 +254,27 @@ function postToPreviewBridge(payload: Record<string, unknown>) {
   }
 }
 
-function setMode(mode: 'preview' | 'ship') {
+function syncNavHighlights() {
+  const isPreviewActive = activeMode === 'preview' && activeDrawer === null;
+  const isPublishActive = activeMode === 'publish' && activeDrawer === null;
+
+  const previewBtn = $('tab-btn-preview');
+  previewBtn.classList.toggle('active', isPreviewActive);
+  previewBtn.setAttribute('aria-pressed', String(activeMode === 'preview'));
+
+  const publishBtn = $('btn-publish-cta');
+  publishBtn.classList.toggle('active', isPublishActive);
+  publishBtn.setAttribute('aria-pressed', String(activeMode === 'publish'));
+
+  $('btn-open-history').classList.toggle('active', activeDrawer === 'history');
+  $('btn-open-settings').classList.toggle('active', activeDrawer === 'settings');
+}
+
+function setMode(mode: 'preview' | 'publish') {
   activeMode = mode;
-  (['preview', 'ship'] as const).forEach((m) => {
-    const btn = $(`tab-btn-${m}`);
-    const panel = $(`panel-${m}`);
-    const isActive = m === mode;
-    btn.classList.toggle('active', isActive);
-    btn.setAttribute('aria-selected', String(isActive));
-    panel.classList.toggle('active', isActive);
-  });
+  $('panel-preview').classList.toggle('active', mode === 'preview');
+  $('panel-publish').classList.toggle('active', mode === 'publish');
+  syncNavHighlights();
   if (mode === 'preview') {
     window.requestAnimationFrame(updateViewportLayout);
   }
@@ -273,6 +289,7 @@ function openDrawer(drawer: 'history' | 'settings' | null) {
   $('drawer-backdrop').classList.toggle('open', drawer !== null);
   $('drawer-history').classList.toggle('open', drawer === 'history');
   $('drawer-settings').classList.toggle('open', drawer === 'settings');
+  syncNavHighlights();
 
   if (drawer === 'history') {
     renderHistoryDrawer();
@@ -314,9 +331,9 @@ function applyInitialTabParam(rawTab?: string) {
   if (rawTab === 'preview') {
     openDrawer(null);
     setMode('preview');
-  } else if (rawTab === 'ship' || rawTab === 'pipeline') {
+  } else if (rawTab === 'publish' || rawTab === 'ship' || rawTab === 'pipeline') {
     openDrawer(null);
-    setMode('ship');
+    setMode('publish');
   } else if (rawTab === 'history') {
     openDrawer('history');
   } else if (rawTab === 'support') {
@@ -434,7 +451,13 @@ async function startOrTogglePreview(explicitAction?: 'start' | 'stop' | 'restart
 function renderPreviewStartupBanner() {
   const banner = $('preview-startup-banner');
   const errText = snapshot?.preview.startupError || '';
-  if (!snapshot || snapshot.preview.running || !errText) {
+  if (
+    !snapshot ||
+    snapshot.workspaceState === 'needs_project_folder' ||
+    snapshot.isPluginRepo ||
+    snapshot.preview.running ||
+    !errText
+  ) {
     banner.classList.remove('visible');
     banner.innerHTML = '';
     return;
@@ -473,22 +496,178 @@ function renderPreviewStartupBanner() {
   });
 }
 
+function renderUnboundProjectOverlay() {
+  const overlay = $('unbound-project-overlay');
+  const subbar = document.querySelector('#panel-preview .pg-subbar') as HTMLElement | null;
+  const isUnbound = snapshot?.workspaceState === 'needs_project_folder';
+
+  overlay.classList.toggle('visible', Boolean(isUnbound));
+  if (subbar) {
+    subbar.style.display = isUnbound ? 'none' : 'flex';
+  }
+  if (!isUnbound || !snapshot) {
+    overlay.innerHTML = '';
+    return;
+  }
+
+  const suggestedParent = snapshot.suggestedParentDir || '';
+  if (!newProjectParentDraft && suggestedParent) {
+    newProjectParentDraft = suggestedParent;
+  }
+  const allowMsg = canSendMessage();
+
+  overlay.innerHTML = `
+    <div class="pg-unbound-box">
+      <div class="pg-card">
+        <div class="pg-card-head">
+          <strong style="font-size:14px;">Start a Brand-New Project</strong>
+          <span class="pg-badge">No Folder Open Yet</span>
+        </div>
+        <div class="pg-subtitle">
+          This chat isn't linked to a project folder yet. Create a clean folder for your new app below${
+            suggestedParent
+              ? ''
+              : ' — since no default projects folder was found automatically, please enter where you would like to save it'
+          }.
+        </div>
+        <div class="pg-field-grid">
+          <label class="pg-field-label">New Project Name
+            <input id="unbound-proj-name" class="pg-input" type="text" placeholder="e.g. cozy-bakery" value="${escapeHtml(newProjectNameDraft)}" />
+          </label>
+          <label class="pg-field-label">${suggestedParent ? 'Save Inside Folder' : 'Save Inside Folder (Required)'}
+            <input id="unbound-parent-dir" class="pg-input mono" type="text" placeholder="e.g. ~/Documents/Projects" value="${escapeHtml(newProjectParentDraft)}" />
+          </label>
+        </div>
+        <div class="pg-actions-row">
+          <button id="btn-create-unbound-proj" class="pg-btn primary" type="button">${ICONS.sparkles} Create Folder &amp; Launch Preview</button>
+          ${
+            allowMsg
+              ? `<button id="btn-ask-chat-folder" class="pg-btn" type="button">Ask Chat to Help Pick Folder</button>`
+              : ''
+          }
+        </div>
+      </div>
+
+      <div class="pg-card">
+        <strong style="font-size:13px;">Already Have a Project Folder?</strong>
+        <div class="pg-subtitle">Point this window directly to your existing project folder:</div>
+        <div class="pg-actions-row">
+          <input id="unbound-existing-dir" class="pg-input mono" style="flex:1;" type="text" placeholder="e.g. ~/Documents/Apps/my-existing-app" value="${escapeHtml(existingFolderDraft)}" />
+          <button id="btn-open-existing-dir" class="pg-btn" type="button">Open Folder</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const nameInp = document.getElementById('unbound-proj-name') as HTMLInputElement | null;
+  const parentInp = document.getElementById('unbound-parent-dir') as HTMLInputElement | null;
+  const existInp = document.getElementById('unbound-existing-dir') as HTMLInputElement | null;
+
+  nameInp?.addEventListener('input', () => {
+    newProjectNameDraft = nameInp.value;
+  });
+  parentInp?.addEventListener('input', () => {
+    newProjectParentDraft = parentInp.value;
+  });
+  existInp?.addEventListener('input', () => {
+    existingFolderDraft = existInp.value;
+  });
+
+  document.getElementById('btn-create-unbound-proj')?.addEventListener('click', async () => {
+    const projName = (nameInp?.value || newProjectNameDraft).trim();
+    const parentDir = (parentInp?.value || newProjectParentDraft).trim();
+    if (!projName) {
+      showToast('Enter a project name first (e.g. my-new-app).');
+      return;
+    }
+    if (!parentDir) {
+      showToast('Please enter the parent folder path where your project should be saved.');
+      return;
+    }
+    const res = await app.callServerTool({
+      name: 'app_create_project',
+      arguments: { projectName: projName, parentDir },
+    });
+    if (res.isError) {
+      const msg =
+        (res.content?.[0] as { text?: string } | undefined)?.text ||
+        'Could not create project folder.';
+      showToast(msg);
+      return;
+    }
+    if (res.structuredContent) {
+      const createdSnap = res.structuredContent as unknown as PipeGravitySnapshot;
+      newProjectNameDraft = '';
+      applySnapshot(createdSnap, { allowWorkspaceSwitch: true });
+      ensureSettingsDraft(true);
+      showToast(`Created ${createdSnap.stack.projectName}!`);
+      if (canUpdateContext() && createdSnap.workspace) {
+        await app.updateModelContext({
+          content: [
+            {
+              type: 'text',
+              text: `Active PipeGravity project folder created for this conversation: \`${createdSnap.workspace}\`. Write all project files inside \`${createdSnap.workspace}\`.`,
+            },
+          ],
+        });
+      }
+    }
+  });
+
+  document.getElementById('btn-open-existing-dir')?.addEventListener('click', async () => {
+    const target = (existInp?.value || existingFolderDraft).trim();
+    if (!target) {
+      showToast('Enter the path to your existing project folder.');
+      return;
+    }
+    await switchWorkspaceFromUi(target);
+  });
+
+  document.getElementById('btn-ask-chat-folder')?.addEventListener('click', () => {
+    void sendPromptToAgent(
+      'I want to start a new project (or open an existing folder) with PipeGravity, and this chat has no workspace folder bound yet. Please ask me where I want my project folder located, then pass that `workspacePath` to `open_pipegravity`.',
+      'Asked chat to help choose your project folder.',
+    );
+  });
+}
+
 function renderTopBarAndPreviewState() {
   if (!snapshot) return;
-  $('hdr-project').textContent = snapshot.stack.projectName;
-  $('hdr-branch').textContent = snapshot.git.isRepo ? snapshot.git.branch : 'local';
+  const isUnbound = snapshot.workspaceState === 'needs_project_folder';
+  $('hdr-project').textContent = isUnbound ? 'New Project' : snapshot.stack.projectName;
+  $('hdr-branch').textContent = isUnbound
+    ? 'choose folder'
+    : snapshot.git.isRepo
+      ? snapshot.git.branch
+      : 'local';
 
   $('preview-live-dot').classList.toggle('live', snapshot.preview.running);
+  renderUnboundProjectOverlay();
 
-  const srvBtn = $('btn-toggle-server');
+  const srvBtn = $('btn-toggle-server') as HTMLButtonElement;
   const restartBtn = $('btn-restart-server');
-  if (snapshot.preview.running) {
+  if (snapshot.isPluginRepo && !snapshot.preview.devCommand) {
+    srvBtn.textContent = 'Plugin Repo';
+    srvBtn.title = 'MCP Plugin / CLI repository (no web preview server needed)';
+    srvBtn.disabled = true;
+    srvBtn.classList.remove('primary', 'live-state');
+    restartBtn.style.display = 'none';
+  } else if (snapshot.preview.running) {
+    srvBtn.disabled = false;
     srvBtn.textContent = snapshot.preview.managedByPlugin ? '● Live' : '● External';
     srvBtn.title = 'Click to stop preview server';
     srvBtn.classList.remove('primary');
     srvBtn.classList.add('live-state');
     restartBtn.style.display = 'inline-flex';
+  } else if (snapshot.preview.starting) {
+    srvBtn.disabled = false;
+    srvBtn.textContent = 'Starting…';
+    srvBtn.title = 'Preview server is starting automatically';
+    srvBtn.classList.add('primary');
+    srvBtn.classList.remove('live-state');
+    restartBtn.style.display = 'inline-flex';
   } else {
+    srvBtn.disabled = false;
     srvBtn.innerHTML = `${ICONS.play} <span>Start</span>`;
     srvBtn.title = 'Start preview server';
     srvBtn.classList.add('primary');
@@ -508,11 +687,44 @@ function renderTopBarAndPreviewState() {
 
   renderPreviewStartupBanner();
 
-  $('ship-run-dot').style.display =
+  $('publish-run-dot').style.display =
     snapshot.currentRun?.status === 'running' ? 'inline-block' : 'none';
   $('publish-live-dot').style.display =
-    snapshot.stack.prodUrl || snapshot.stack.stageUrl ? 'inline-block' : 'none';
+    snapshot.currentRun?.status !== 'running' &&
+    Boolean(snapshot.stack.prodUrl || snapshot.stack.stageUrl)
+      ? 'inline-block'
+      : 'none';
   $('env-warn-dot').style.display = !snapshot.envDoctor.healthy ? 'inline-block' : 'none';
+}
+
+function formatShortFolderPath(fullPath: string): string {
+  const normalized = String(fullPath || '').replace(/\\/g, '/');
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length <= 2) return normalized;
+  return `…/${parts.slice(-2).join('/')}`;
+}
+
+async function switchWorkspaceFromUi(targetWorkspace: string) {
+  const trimmed = String(targetWorkspace || '').trim();
+  if (!trimmed) return;
+  const res = await app.callServerTool({
+    name: 'app_set_workspace',
+    arguments: { workspacePath: trimmed },
+  });
+  if (res.isError) {
+    const errText =
+      (res.content?.[0] as { text?: string } | undefined)?.text ||
+      'Could not open that project folder.';
+    showToast(errText);
+    return;
+  }
+  if (res.structuredContent) {
+    const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot;
+    projectPopoverOpen = false;
+    applySnapshot(nextSnap, { allowWorkspaceSwitch: true });
+    ensureSettingsDraft(true);
+    showToast(`Switched to ${nextSnap.stack.projectName}`);
+  }
 }
 
 function renderProjectPopover() {
@@ -522,12 +734,23 @@ function renderProjectPopover() {
   $('btn-project-menu').classList.toggle('open', projectPopoverOpen);
   if (!projectPopoverOpen) return;
 
+  if (snapshot.workspaceState === 'needs_project_folder') {
+    pop.innerHTML = `
+      <div style="font-weight:600;font-size:12.5px;">No Project Folder Selected Yet</div>
+      <div class="pg-subtitle">Create a new project folder or open an existing folder in the Preview pane below.</div>
+    `;
+    return;
+  }
+
   const g = snapshot.git;
   pop.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-      <div style="display:flex;align-items:center;gap:6px;min-width:0;">
-        <span class="pg-logo-dot"></span>
-        <strong style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(snapshot.stack.projectName)}</strong>
+      <div style="min-width:0;">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+          <span class="pg-logo-dot"></span>
+          <strong style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(snapshot.stack.projectName)}</strong>
+        </div>
+        <div class="pg-subtitle" style="font-family:var(--pg-mono);font-size:10.5px;margin-top:2px;">${escapeHtml(formatShortFolderPath(snapshot.workspace))}</div>
       </div>
       <span class="pg-badge">${escapeHtml(snapshot.stack.framework)}</span>
     </div>
@@ -565,7 +788,7 @@ function renderProjectPopover() {
   document.getElementById('pop-btn-go-git')?.addEventListener('click', () => {
     projectPopoverOpen = false;
     renderProjectPopover();
-    setMode('ship');
+    setMode('publish');
   });
 
   const brSel = document.getElementById('pop-branch-select') as HTMLSelectElement | null;
@@ -784,6 +1007,14 @@ function renderShipFlow() {
     (run?.status === 'running' || run?.status === 'failed' || forceExpandConsole);
 
   container.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <div>
+        <strong style="font-size:13.5px;">Publish &amp; Quality Pipeline</strong>
+        <div class="pg-subtitle">Plan specs, run checks, sync GitHub, and deploy your app live.</div>
+      </div>
+      <button id="btn-back-to-preview" class="pg-btn" type="button">← Back to Preview</button>
+    </div>
+
     <!-- STEP 1: OPENSPEC (SPEC-DRIVEN ALIGNMENT) -->
     <div class="pg-card">
       <div class="pg-card-head">
@@ -1180,6 +1411,11 @@ function renderShipFlow() {
   `;
 
   bindGitInitBlock('ship');
+
+  document.getElementById('btn-back-to-preview')?.addEventListener('click', () => {
+    openDrawer(null);
+    setMode('preview');
+  });
 
   // File chips
   container.querySelectorAll('[data-file-uri]').forEach((btn) => {
@@ -1613,6 +1849,8 @@ function captureCurrentConfigSubtabInputs() {
     const el = document.getElementById(id) as HTMLInputElement | null;
     return el ? el.value.trim() : null;
   };
+  const wsInp = readInput('set-workspace');
+  if (wsInp !== null && wsInp.length > 0) settingsDraft.workspace = wsInp;
   const proj = readInput('set-project');
   if (proj !== null) settingsDraft.projectName = proj;
   const cmd = readInput('set-dev-cmd');
@@ -2005,6 +2243,9 @@ function renderSettingsDrawer() {
         ? `
       <div class="pg-subcard">
         <div class="pg-field-grid">
+          <label class="pg-field-label">Project Folder Path
+            <input id="set-workspace" class="pg-input mono" type="text" value="${escapeHtml(draft.workspace)}" />
+          </label>
           <label class="pg-field-label">Project Name
             <input id="set-project" class="pg-input" type="text" value="${escapeHtml(draft.projectName)}" />
           </label>
@@ -2083,6 +2324,11 @@ function renderSettingsDrawer() {
         <div class="pg-subtitle">
           Compares variable <strong>names only</strong> in <code>${escapeHtml(ed.exampleFile || '.env.example')}</code> vs <code>${escapeHtml(ed.envFilesFound.join(', ') || '(no .env yet)')}</code>. Secret values are never read or logged.
           ${ed.hasExample && ed.envFilesFound.length === 0 ? '<br/><em>Optional for static/preview mode — needed if your app uses a local database or API keys.</em>' : ''}
+          ${
+            (ed.optionalEmptyKeys?.length || 0) > 0
+              ? `<br/><span>✓ <strong>${ed.setCount ?? 0}</strong> set · <strong>${ed.optionalEmptyKeys!.length}</strong> optional left blank (matching <code>${escapeHtml(ed.exampleFile || '.env.example')}</code>).</span>`
+              : ''
+          }
         </div>
         ${
           ed.missingKeys.length > 0
@@ -2095,7 +2341,7 @@ function renderSettingsDrawer() {
         ${
           ed.emptyKeys.length > 0
             ? `<div class="pg-actions-row">
-                <span class="pg-subtitle">Empty:</span>
+                <span class="pg-subtitle">Needs value:</span>
                 ${ed.emptyKeys.map((k) => `<span class="pg-badge warning">${escapeHtml(k)}</span>`).join('')}
               </div>`
             : ''
@@ -2105,7 +2351,10 @@ function renderSettingsDrawer() {
             ed.hasExample && ed.envFilesFound.length === 0
               ? `<button id="btn-init-env" class="pg-btn primary" type="button">Create .env from ${escapeHtml(ed.exampleFile || '.env.example')}</button>
                  <button id="btn-refresh-env" class="pg-btn" type="button">Re-Scan</button>`
-              : `<button id="btn-refresh-env" class="pg-btn primary" type="button">Re-Scan .env Keys</button>`
+              : ed.hasExample && ed.missingKeys.length > 0
+                ? `<button id="btn-init-env" class="pg-btn primary" type="button">Sync ${ed.missingKeys.length} Missing Key(s) to .env</button>
+                   <button id="btn-refresh-env" class="pg-btn" type="button">Re-Scan</button>`
+                : `<button id="btn-refresh-env" class="pg-btn primary" type="button">Re-Scan .env Keys</button>`
           }
           ${
             ed.primaryEnvFileUri
@@ -2191,31 +2440,49 @@ function renderSettingsDrawer() {
   const saveSettings = async (exportToRepo: boolean) => {
     captureCurrentConfigSubtabInputs();
     const d = ensureSettingsDraft()!;
+    const workspaceChanged = Boolean(d.workspace && d.workspace !== snapshot?.workspace);
     const res = await callAppTool('app_save_settings', {
-      projectName: d.projectName,
-      devCommand: d.devCommand,
-      devPort: Number(d.devPort) || 5173,
-      baseBranch: d.baseBranch || 'main',
-      stageUrl: d.stageUrl,
-      prodUrl: d.prodUrl,
-      gates: {
-        fastCheck: d.fastCheck,
-        fullVerify: d.fullVerify,
-        e2eTest: d.e2eTest,
-        deployStage: d.deployStage,
-        deployStageFast: d.deployStageFast,
-        stageE2e: d.stageE2e,
-        gitSync: d.gitSync,
-        deployProd: d.deployProd,
-        rollbackProd: d.rollbackProd,
-      },
+      ...(workspaceChanged ? { newWorkspacePath: d.workspace } : {}),
+      projectName: workspaceChanged ? undefined : d.projectName,
+      devCommand: workspaceChanged ? undefined : d.devCommand,
+      devPort: workspaceChanged ? undefined : Number(d.devPort) || 5173,
+      baseBranch: workspaceChanged ? undefined : d.baseBranch || 'main',
+      stageUrl: workspaceChanged ? undefined : d.stageUrl,
+      prodUrl: workspaceChanged ? undefined : d.prodUrl,
+      gates: workspaceChanged
+        ? undefined
+        : {
+            fastCheck: d.fastCheck,
+            fullVerify: d.fullVerify,
+            e2eTest: d.e2eTest,
+            deployStage: d.deployStage,
+            deployStageFast: d.deployStageFast,
+            stageE2e: d.stageE2e,
+            gitSync: d.gitSync,
+            deployProd: d.deployProd,
+            rollbackProd: d.rollbackProd,
+          },
       exportToRepo,
     });
+    if (res.isError) {
+      const errMsg =
+        (res.content?.[0] as { text?: string } | undefined)?.text || 'Could not save settings.';
+      showToast(errMsg);
+      return;
+    }
     if (res.structuredContent) {
-      applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+      applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot, {
+        allowWorkspaceSwitch: true,
+      });
       ensureSettingsDraft(true);
       renderSettingsDrawer();
-      showToast(exportToRepo ? 'Saved & exported .pipegravity.json.' : 'Saved settings.');
+      showToast(
+        workspaceChanged
+          ? `Switched project folder to ${snapshot?.stack.projectName || d.workspace}`
+          : exportToRepo
+            ? 'Saved & exported .pipegravity.json.'
+            : 'Saved settings.',
+      );
     }
   };
 
@@ -2250,12 +2517,75 @@ function renderSettingsDrawer() {
   });
 }
 
-function applySnapshot(next: PipeGravitySnapshot) {
+function resetPreviewStateForWorkspaceSwitch(nextWs: string) {
+  pinnedWorkspace = nextWs;
+  loadedBridgeOrigin = '';
+  loadedWorkspace = '';
+  capturedErrors = [];
+  selectedElement = null;
+  currentRoute = '/';
+  const routeInp = document.getElementById('route-input') as HTMLInputElement | null;
+  if (routeInp) routeInp.value = '/';
+  $('selection-bar').classList.remove('visible');
+  renderErrorsUI();
+}
+
+function applySnapshot(
+  next: PipeGravitySnapshot,
+  opts: { allowWorkspaceSwitch?: boolean } = {},
+) {
+  const nextEpoch = next.workspaceEpoch ?? 0;
+  const epochAdvanced = snapshot !== null && nextEpoch > lastSeenWorkspaceEpoch;
+  const currentlyUnbound = !pinnedWorkspace || snapshot?.workspaceState === 'needs_project_folder';
+
+  // Only an UNBOUND (folderless) pane adopts a newly created/configured workspace from background epoch bumps.
+  // Any window already bound to its own project stays 100% locked to its own project unless switched via
+  // direct `ontoolresult` for this conversation, `app_set_workspace`, or sibling folder-rename self-healing!
+  if (
+    !opts.allowWorkspaceSwitch &&
+    currentlyUnbound &&
+    epochAdvanced &&
+    next.activeWorkspace &&
+    !epochSwitchInFlight
+  ) {
+    lastSeenWorkspaceEpoch = nextEpoch;
+    epochSwitchInFlight = true;
+    void app
+      .callServerTool({
+        name: 'app_get_status',
+        arguments: { workspacePath: next.activeWorkspace, passive: false },
+      })
+      .then((res) => {
+        if (res.structuredContent) {
+          applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot, {
+            allowWorkspaceSwitch: true,
+          });
+        }
+      })
+      .finally(() => {
+        epochSwitchInFlight = false;
+      });
+    return;
+  }
+
+  if (nextEpoch > lastSeenWorkspaceEpoch) {
+    lastSeenWorkspaceEpoch = nextEpoch;
+  }
+
+  const canSwitchWorkspace =
+    opts.allowWorkspaceSwitch === true ||
+    currentlyUnbound ||
+    Boolean(next.healedFrom && next.healedFrom === pinnedWorkspace);
+
   if (!pinnedWorkspace && next.workspace) {
     pinnedWorkspace = next.workspace;
-  }
-  if (pinnedWorkspace && next.workspace && next.workspace !== pinnedWorkspace) {
-    return;
+  } else if (next.workspace && next.workspace !== pinnedWorkspace) {
+    if (!canSwitchWorkspace) {
+      return;
+    }
+    resetPreviewStateForWorkspaceSwitch(next.workspace);
+  } else if (snapshot && next.workspace && snapshot.workspace !== next.workspace) {
+    resetPreviewStateForWorkspaceSwitch(next.workspace);
   }
 
   const wasRunning = snapshot?.preview.running ?? false;
@@ -2320,11 +2650,12 @@ function ensurePollingMode() {
   }
 
   const running = snapshot?.currentRun?.status === 'running';
-  const intervalMs = running ? 900 : 6000;
+  const startingPreview = Boolean(snapshot?.preview.starting && !snapshot?.preview.running);
+  const intervalMs = running ? 900 : startingPreview ? 1500 : 6000;
 
   pollTimer = window.setInterval(async () => {
     try {
-      const res = await callAppTool('app_get_status');
+      const res = await callAppTool('app_get_status', { passive: true });
       if (res.structuredContent) {
         applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
       }
@@ -2364,13 +2695,10 @@ function mountStaticIcons() {
 function setupDomListeners() {
   mountStaticIcons();
 
-  // Topbar Mode Switcher
-  document.querySelectorAll('[data-mode]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const m = (btn as HTMLElement).dataset.mode as 'preview' | 'ship';
-      openDrawer(null);
-      if (m) setMode(m);
-    });
+  // Topbar Preview button
+  $('tab-btn-preview').addEventListener('click', () => {
+    openDrawer(null);
+    setMode('preview');
   });
 
   // Topbar Project/Branch Popover
@@ -2415,11 +2743,9 @@ function setupDomListeners() {
   });
 
   $('btn-publish-cta').addEventListener('click', () => {
+    const wasViewingPublish = activeMode === 'publish' && activeDrawer === null;
     openDrawer(null);
-    setMode('ship');
-    window.requestAnimationFrame(() => {
-      document.getElementById('ship-publish-card')?.scrollIntoView({ behavior: 'smooth' });
-    });
+    setMode(wasViewingPublish ? 'preview' : 'publish');
   });
 
   window.addEventListener('keydown', (e) => {
@@ -2654,10 +2980,7 @@ async function boot() {
   app.ontoolresult = (result) => {
     if (result?.structuredContent) {
       const incoming = result.structuredContent as unknown as PipeGravitySnapshot;
-      if (incoming.workspace) {
-        pinnedWorkspace = incoming.workspace;
-      }
-      applySnapshot(incoming);
+      applySnapshot(incoming, { allowWorkspaceSwitch: true });
     }
   };
 

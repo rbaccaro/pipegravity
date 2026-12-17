@@ -1,0 +1,35 @@
+name: Auto-Merge Safe PRs
+
+# Automatically enables squash auto-merge once "Gate / Deterministic Verify" passes:
+# - Immediately for non-draft PRs opened by maintainer @rbaccaro (zero manual review friction!)
+# - For community PRs when @rbaccaro applies the `automerge` label
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  enable-automerge:
+    name: Enable Squash Auto-Merge
+    runs-on: ubuntu-latest
+    if: >
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (
+        github.event.pull_request.user.login == 'rbaccaro' ||
+        contains(github.event.pull_request.labels.*.name, 'automerge')
+      )
+    steps:
+      - name: Enable GitHub Auto-Merge (Squash + Delete Branch)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr merge "${PR_NUMBER}" \
+            --repo "${{ github.repository }}" \
+            --auto \
+            --squash \
+            --delete-branch

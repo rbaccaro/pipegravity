@@ -1,9 +1,20 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: AGPL-3.0-only
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  getStateFilePath,
+  isAntigravityPluginRepo,
+  isInstalledPluginCachePath,
+  isUnboundWorkspaceDir,
+  isValidDirectory,
+  loadPersistedState,
+  savePersistedState,
+} from '../src/server/detector.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -20,14 +31,154 @@ function run(cmd, args, opts = {}) {
   }
 }
 
+function capture(cmd, args) {
+  const res = spawnSync(cmd, args, { cwd: ROOT, encoding: 'utf8' });
+  return {
+    ok: res.status === 0,
+    stdout: String(res.stdout || '').trim(),
+    stderr: String(res.stderr || '').trim(),
+  };
+}
+
+function sha256(filePath) {
+  if (!fs.existsSync(filePath)) return '';
+  const h = crypto.createHash('sha256');
+  h.update(fs.readFileSync(filePath));
+  return h.digest('hex');
+}
+
 function printUsage() {
-  console.log(`PipeGravity Maintainer CLI (Human-in-the-Loop Collaborative Workflow)
+  console.log(`PipeGravity Fast Agentic Maintainer CLI
 
 Commands:
-  npm run maint:triage                List open triage/agent-ready Issues & Draft PRs on ${REPO}
-  npm run maint:test-pr -- <PR#>      Checkout PR #<PR#>, run npm run verify, and install locally to click-test
-  npm run maint:release -- <X.Y.Z>    Bump version across manifests/server/UI, run full verify, and show release tag steps
+  npm run maint:doctor                    Verify local plugin sync, clean stale state entries & show repo status
+  npm run maint:pr -- "<title>"           Verify, push current branch, open PR & enable auto-squash-merge on green CI
+  npm run maint:triage                    List open triage/agent-ready Issues & Pull Requests on ${REPO}
+  npm run maint:test-pr -- <PR#>          Checkout PR #<PR#>, run npm run verify, and install locally
+  npm run maint:release -- <patch|minor|major|X.Y.Z>
+                                          Bump version across all manifests, run full verify + zip smoke check
 `);
+}
+
+function cmdDoctor() {
+  console.log(`\n=== [1/3] Local Persisted Workspace State Cleanup ===`);
+  const statePath = getStateFilePath();
+  if (fs.existsSync(statePath)) {
+    const state = loadPersistedState(statePath);
+    const cleanedRecent = state.recentWorkspaces.filter(
+      (w) =>
+        isValidDirectory(w) &&
+        !isUnboundWorkspaceDir(w) &&
+        !isInstalledPluginCachePath(w) &&
+        !isAntigravityPluginRepo(w),
+    );
+    const nextLast =
+      state.lastWorkspace &&
+      isValidDirectory(state.lastWorkspace) &&
+      !isUnboundWorkspaceDir(state.lastWorkspace) &&
+      !isInstalledPluginCachePath(state.lastWorkspace) &&
+      !isAntigravityPluginRepo(state.lastWorkspace)
+        ? state.lastWorkspace
+        : cleanedRecent[0] || null;
+
+    for (const key of Object.keys(state.workspaceOverrides || {})) {
+      if (!isValidDirectory(key)) {
+        delete state.workspaceOverrides[key];
+      }
+    }
+    for (const key of Object.keys(state.stepHistory || {})) {
+      if (!isValidDirectory(key)) {
+        delete state.stepHistory[key];
+      }
+    }
+
+    state.lastWorkspace = nextLast;
+    state.recentWorkspaces = cleanedRecent;
+    savePersistedState(state, statePath);
+    console.log(
+      `✓ Cleaned ${statePath} (lastWorkspace: ${nextLast || 'none'}, recent valid apps: ${cleanedRecent.length})`,
+    );
+  } else {
+    console.log(`✓ No state file at ${statePath} (clean).`);
+  }
+
+  console.log(`\n=== [2/3] Installed Plugin Bundle Sync Check ===`);
+  const localUi = path.join(ROOT, 'ui', 'app.html');
+  const installedUi = path.join(
+    os.homedir(),
+    '.gemini',
+    'config',
+    'plugins',
+    'pipegravity',
+    'ui',
+    'app.html',
+  );
+  const localHash = sha256(localUi);
+  const installedHash = sha256(installedUi);
+  if (!installedHash) {
+    console.log('! Global plugin not installed yet at ~/.gemini/config/plugins/pipegravity');
+  } else if (localHash === installedHash) {
+    console.log(`✓ Installed UI matches repo build (${localHash.slice(0, 12)}…)`);
+  } else {
+    console.log(
+      `! Installed UI (${installedHash.slice(0, 12)}…) differs from repo (${localHash.slice(0, 12)}…) — run: bash scripts/install.sh --archive dist/pipegravity.zip`,
+    );
+  }
+
+  console.log(`\n=== [3/3] Git & GitHub Status ===`);
+  spawnSync('git', ['status', '--short', '-b'], { cwd: ROOT, stdio: 'inherit' });
+  spawnSync('gh', ['pr', 'list', '--repo', REPO, '--limit', '5'], { cwd: ROOT, stdio: 'inherit' });
+}
+
+function cmdPr(titleArg) {
+  const branchRes = capture('git', ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const branch = branchRes.stdout;
+  if (!branch || branch === 'main' || branch === 'HEAD') {
+    console.error('Create or checkout a feature/fix branch first (must not be main).');
+    process.exit(1);
+  }
+
+  const title =
+    String(titleArg || '').trim() || capture('git', ['log', '-1', '--pretty=%s']).stdout;
+  if (!title) {
+    console.error('Usage: npm run maint:pr -- "feat: concise PR title"');
+    process.exit(1);
+  }
+
+  console.log(`[Maintainer] Running full verification + cold-zip smoke check...`);
+  run('npm', ['run', 'verify']);
+
+  console.log(`[Maintainer] Pushing branch ${branch}...`);
+  run('git', ['push', '-u', 'origin', branch]);
+
+  const existing = capture('gh', [
+    'pr',
+    'view',
+    branch,
+    '--repo',
+    REPO,
+    '--json',
+    'number,url',
+  ]);
+  if (!existing.ok) {
+    console.log(`[Maintainer] Creating Pull Request on ${REPO}...`);
+    run('gh', [
+      'pr',
+      'create',
+      '--repo',
+      REPO,
+      '--base',
+      'main',
+      '--head',
+      branch,
+      '--title',
+      title,
+      '--fill',
+    ]);
+  }
+
+  console.log(`[Maintainer] Enabling automatic squash-merge once deterministic CI turns green...`);
+  run('gh', ['pr', 'merge', '--repo', REPO, '--auto', '--squash', '--delete-branch']);
 }
 
 function cmdTriage() {
@@ -45,20 +196,11 @@ function cmdTriage() {
     { cwd: ROOT, stdio: 'inherit' },
   );
 
-  console.log(`\n=== [3/3] Open Pull Requests Awaiting Human Test & Merge ===`);
+  console.log(`\n=== [3/3] Open Pull Requests ===`);
   spawnSync('gh', ['pr', 'list', '--repo', REPO, '--limit', '20'], {
     cwd: ROOT,
     stdio: 'inherit',
   });
-
-  console.log(`\nNext-step commands:
-  • Approve issue #<N> for agent build:
-      gh issue edit <N> --repo ${REPO} --add-label agent-ready --remove-label triage
-  • Human-test PR #<PR> locally in Antigravity Side Pane:
-      npm run maint:test-pr -- <PR>
-  • Cut human-verified release vX.Y.Z:
-      npm run maint:release -- <X.Y.Z>
-`);
 }
 
 function cmdTestPr(prArg) {
@@ -88,7 +230,19 @@ function cmdTestPr(prArg) {
   }
 
   console.log(`\n[Maintainer] PR #${prNum} verified and installed locally!`);
-  console.log(`Test in Antigravity Side Pane, then return to main via: git checkout main`);
+}
+
+function computeNextVersion(rawArg) {
+  const cleaned = String(rawArg || '').replace(/^v/, '').trim();
+  const current = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+  const [maj, min, pat] = String(current)
+    .split('-')[0]
+    .split('.')
+    .map((n) => Number(n) || 0);
+  if (cleaned === 'patch') return `${maj}.${min}.${pat + 1}`;
+  if (cleaned === 'minor') return `${maj}.${min + 1}.0`;
+  if (cleaned === 'major') return `${maj + 1}.0.0`;
+  return cleaned;
 }
 
 function updateJsonVersion(filePath, nextVersion) {
@@ -104,9 +258,9 @@ function replaceRegexInFile(filePath, pattern, replacement) {
 }
 
 function cmdRelease(versionArg) {
-  const ver = String(versionArg || '').replace(/^v/, '').trim();
+  const ver = computeNextVersion(versionArg);
   if (!/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(ver)) {
-    console.error('Usage: npm run maint:release -- <X.Y.Z>');
+    console.error('Usage: npm run maint:release -- <patch|minor|major|X.Y.Z>');
     process.exit(1);
   }
 
@@ -134,20 +288,23 @@ function cmdRelease(versionArg) {
     `<span class="pg-badge">v${ver}</span>`,
   );
 
-  console.log(`[Maintainer] Running full verification & rebuilding ui/app.html + release zip...`);
+  console.log(`[Maintainer] Running full verification + cold-zip smoke check...`);
   run('npm', ['run', 'verify']);
 
   console.log(`\n[Maintainer] Release v${ver} verified and built cleanly!
-Review 'git diff', update CHANGELOG.md if needed, then run as human maintainer:
-  git add -A
-  git commit -m "chore(release): v${ver}"
+To publish:
+  git add -A && git commit -m "chore(release): v${ver}"
   git tag -a "v${ver}" -m "PipeGravity v${ver}"
   git push origin main --follow-tags
 `);
 }
 
 const [, , subcmd, arg1] = process.argv;
-if (subcmd === 'triage') {
+if (subcmd === 'doctor') {
+  cmdDoctor();
+} else if (subcmd === 'pr') {
+  cmdPr(arg1);
+} else if (subcmd === 'triage') {
   cmdTriage();
 } else if (subcmd === 'test-pr') {
   cmdTestPr(arg1);

@@ -105,6 +105,8 @@ export interface GitSnapshot {
 
 export interface PreviewInfo {
   running: boolean;
+  starting?: boolean;
+  userStopped?: boolean;
   managedByPlugin: boolean;
   builtinStatic: boolean;
   devPort: number;
@@ -123,8 +125,10 @@ export interface EnvDoctorReport {
   primaryEnvFileUri?: string | null;
   requiredCount: number;
   configuredCount: number;
+  setCount?: number;
   missingKeys: string[];
   emptyKeys: string[];
+  optionalEmptyKeys?: string[];
   extraKeys: string[];
   healthy: boolean;
 }
@@ -165,9 +169,22 @@ export interface DiagnosticsReport {
   entries: DiagnosticEntry[];
 }
 
+export interface CandidateProjectItem {
+  workspace: string;
+  projectName: string;
+  framework: string;
+}
+
 export interface PipeGravitySnapshot {
   workspace: string;
+  workspaceState?: 'bound' | 'needs_project_folder';
+  suggestedParentDir?: string | null;
+  workspaceEpoch?: number;
+  activeWorkspace?: string;
+  isPluginRepo?: boolean;
+  healedFrom?: string;
   candidateWorkspaces: string[];
+  candidateProjects?: CandidateProjectItem[];
   hasLocalOverrides?: boolean;
   autoHeal?: boolean;
   pluginRoot?: string;

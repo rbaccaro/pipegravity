@@ -6,29 +6,54 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Verify (${{ matrix.os }} · Node ${{ matrix.node }})
-    runs-on: ${{ matrix.os }}
+  changes:
+    name: Detect OS-Sensitive Changes
+    runs-on: ubuntu-latest
+    outputs:
+      needs_cross_os: ${{ steps.filter.outputs.needs_cross_os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check modified paths
+        id: filter
+        run: |
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            # On main push after merge, fast Linux gate suffices (Saves 10x macOS & 2x Windows runner minutes!)
+            echo "needs_cross_os=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED="$(git diff --name-only origin/${{ github.base_ref }}...HEAD || true)"
+          echo "Changed files:"
+          echo "${CHANGED}"
+          if echo "${CHANGED}" | grep -Eq '^(src/server/|src/proxy/|mcp/|scripts/install|scripts/package-release\.mjs|scripts/smoke-pack\.mjs|package\.json|package-lock\.json|\.gitattributes)'; then
+            echo "needs_cross_os=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_cross_os=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  verify-linux:
+    name: Verify Linux (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
         node: [20, 22]
-        exclude:
-          - os: macos-latest
-            node: 20
-          - os: windows-latest
-            node: 20
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Configure git identity for checkpoint & sync integration tests
+      - name: Configure git identity for integration tests
         run: |
           git config --global user.name "PipeGravity CI"
           git config --global user.email "ci@pipegravity.local"
@@ -52,10 +77,10 @@ jobs:
         run: npm run build
 
       - name: Verify committed ui/app.html matches fresh build from src/ui/
-        if: runner.os == 'Linux'
+        if: matrix.node == 22
         run: |
           if ! git diff --quiet -- ui/app.html; then
-            echo "::error::ui/app.html does not match a fresh build of src/ui/. Run 'npm run build' and commit the updated ui/app.html."
+            echo "::error::ui/app.html does not match a fresh build of src/ui/. Run 'npm run build' and commit ui/app.html."
             git status --short ui/app.html
             exit 1
           fi
@@ -71,3 +96,58 @@ jobs:
 
       - name: Package release zip & SHA-256 checksums
         run: npm run package
+
+      - name: Run zero-dependency cold-zip E2E smoke test
+        if: matrix.node == 22
+        run: npm run check:smoke
+
+  verify-cross-os:
+    name: Verify Cross-OS (${{ matrix.os }} · Node 22)
+    needs: [changes]
+    if: needs.changes.outputs.needs_cross_os == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure git identity for integration tests
+        run: |
+          git config --global user.name "PipeGravity CI"
+          git config --global user.email "ci@pipegravity.local"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run full verification + cold-zip smoke check
+        run: npm run verify
+
+  gate:
+    name: Gate / Deterministic Verify
+    runs-on: ubuntu-latest
+    needs: [verify-linux, verify-cross-os]
+    if: always()
+    steps:
+      - name: Evaluate verification jobs
+        run: |
+          LINUX="${{ needs.verify-linux.result }}"
+          CROSS="${{ needs.verify-cross-os.result }}"
+          echo "Linux result: ${LINUX} | Cross-OS result: ${CROSS}"
+          if [[ "${LINUX}" != "success" ]]; then
+            echo "::error::Linux verification failed (${LINUX})."
+            exit 1
+          fi
+          if [[ "${CROSS}" != "success" && "${CROSS}" != "skipped" ]]; then
+            echo "::error::Cross-OS verification failed (${CROSS})."
+            exit 1
+          fi
+          echo "All deterministic verification gates passed!"

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: AGPL-3.0-only
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -9,11 +10,16 @@ import {
   createBridgeProxy,
 } from '../proxy/bridge-proxy.mjs';
 import {
+  detectSafeProjectsParentDir,
   detectWorkspaceStack,
+  expandUserPath,
+  healRenamedWorkspacePath,
+  isAntigravityPluginRepo,
+  isInstalledPluginCachePath,
   isSameDirectory,
+  isUnboundWorkspaceDir,
   isValidDirectory,
   loadPersistedState,
-  resolveActiveWorkspace,
   savePersistedState,
   writeProjectConfigFile,
 } from './detector.mjs';
@@ -81,6 +87,8 @@ const envDefaultWorkspace =
     ? path.resolve(process.env.PIPEGRAVITY_WORKSPACE)
     : null;
 let lastFallbackWorkspace = envDefaultWorkspace;
+let workspaceEpoch = 0;
+let activeWorkspace = envDefaultWorkspace ? path.resolve(envDefaultWorkspace) : '';
 let mcpRoots = [];
 let clientSupportsRoots = false;
 let rpcReqSeq = 1;
@@ -126,6 +134,8 @@ function getOrCreateWorkspaceSession(ws) {
       staticPreviewServer: null,
       staticPreviewPort: 0,
       previewStartupError: '',
+      userStoppedPreview: false,
+      previewStarting: false,
       activeChild: null,
       currentRun: null,
     };
@@ -134,58 +144,120 @@ function getOrCreateWorkspaceSession(ws) {
   return session;
 }
 
+function bumpActiveWorkspace(ws) {
+  workspaceEpoch += 1;
+  activeWorkspace = ws;
+  lastFallbackWorkspace = ws;
+  return workspaceEpoch;
+}
+
 function isExplicitPluginWorkspace(targetPath, explicitArg = null) {
-  if (!isSameDirectory(targetPath, PLUGIN_ROOT)) return false;
-  if (explicitArg && isSameDirectory(explicitArg, PLUGIN_ROOT)) return true;
-  if (envDefaultWorkspace && isSameDirectory(envDefaultWorkspace, PLUGIN_ROOT)) return true;
-  return mcpRoots.some((r) => isSameDirectory(r, PLUGIN_ROOT));
+  if (!isSameDirectory(targetPath, PLUGIN_ROOT) && !isAntigravityPluginRepo(targetPath)) {
+    return false;
+  }
+  if (explicitArg && isSameDirectory(explicitArg, targetPath)) return true;
+  if (envDefaultWorkspace && isSameDirectory(envDefaultWorkspace, targetPath)) return true;
+  return mcpRoots.some((r) => isSameDirectory(r, targetPath));
 }
 
 function recordWorkspaceVisit(ws, explicitArg = null) {
-  if (!ws || !isValidDirectory(ws)) return;
-  const resolved = path.resolve(ws);
-  if (isSameDirectory(resolved, PLUGIN_ROOT) && !isExplicitPluginWorkspace(resolved, explicitArg)) {
+  if (!ws || !isValidDirectory(ws) || isUnboundWorkspaceDir(ws)) return;
+  const resolved = canonicalWorkspacePath(ws);
+  if (
+    isInstalledPluginCachePath(resolved) ||
+    (isSameDirectory(resolved, PLUGIN_ROOT) && !isExplicitPluginWorkspace(resolved, explicitArg)) ||
+    (isAntigravityPluginRepo(resolved) && !isExplicitPluginWorkspace(resolved, explicitArg))
+  ) {
     return;
   }
   persistedState.lastWorkspace = resolved;
   const nextRecent = [
     resolved,
-    ...persistedState.recentWorkspaces.filter(
-      (item) =>
-        item !== resolved &&
-        (!isSameDirectory(item, PLUGIN_ROOT) || isExplicitPluginWorkspace(item, explicitArg)),
-    ),
+    ...persistedState.recentWorkspaces.filter((item) => {
+      const canonItem = isValidDirectory(item) ? canonicalWorkspacePath(item) : item;
+      return (
+        canonItem !== resolved &&
+        !isUnboundWorkspaceDir(canonItem) &&
+        !isInstalledPluginCachePath(canonItem) &&
+        !isAntigravityPluginRepo(canonItem) &&
+        (!isSameDirectory(canonItem, PLUGIN_ROOT) ||
+          isExplicitPluginWorkspace(canonItem, explicitArg))
+      );
+    }),
   ].slice(0, 10);
   persistedState.recentWorkspaces = nextRecent;
 }
 
 /**
- * Resolves the target workspace for a single RPC request without mutating global state
- * across unrelated Antigravity windows:
- * 1. Explicit `args.workspacePath` always wins and stays scoped to that request/window.
- * 2. When `args.workspacePath` is omitted, prefers fresh host `mcpRoots` (when supported),
- *    then `envDefaultWorkspace`, `lastFallbackWorkspace`, or `persistedState.lastWorkspace`.
+ * Resolves the target workspace for a single RPC request strictly within the current window/session:
+ * - Explicit `args.workspacePath` wins (with `~` expansion + sibling folder-rename healing).
+ * - Otherwise uses `mcpRoots[0]` (when bound to a real project folder), `envDefaultWorkspace`,
+ *   or this session's `lastFallbackWorkspace`.
+ * - If NONE of those exist (a brand-new Antigravity chat with no folder open yet, or `$HOME`),
+ *   returns `{ unbound: true }` instead of hijacking another window's `persistedState.lastWorkspace`!
  */
-function resolveRequestWorkspace(args = {}) {
-  if (typeof args?.workspacePath === 'string' && isValidDirectory(args.workspacePath)) {
-    const resolved = canonicalWorkspacePath(args.workspacePath);
-    lastFallbackWorkspace = resolved;
-    recordWorkspaceVisit(resolved, resolved);
-    return resolved;
+function resolveRequestWorkspaceInfo(args = {}, { passive = false } = {}) {
+  const rawArg = expandUserPath(typeof args?.workspacePath === 'string' ? args.workspacePath : '');
+  if (rawArg) {
+    if (isValidDirectory(rawArg)) {
+      if (isUnboundWorkspaceDir(rawArg)) {
+        return { ws: canonicalWorkspacePath(os.homedir()), healedFrom: null, unbound: true };
+      }
+      const resolved = canonicalWorkspacePath(rawArg);
+      if (!passive) {
+        lastFallbackWorkspace = resolved;
+        recordWorkspaceVisit(resolved, resolved);
+      }
+      return { ws: resolved, healedFrom: null, unbound: false };
+    }
+    const healed = healRenamedWorkspacePath(rawArg, persistedState);
+    if (healed && isValidDirectory(healed) && !isUnboundWorkspaceDir(healed)) {
+      const resolved = canonicalWorkspacePath(healed);
+      if (!passive) {
+        lastFallbackWorkspace = resolved;
+        recordWorkspaceVisit(resolved, resolved);
+      }
+      return { ws: resolved, healedFrom: rawArg, unbound: false };
+    }
   }
 
-  // If the MCP client provides workspace roots, prefer those before any stale fallback
-  const fallbackExplicit = mcpRoots.length > 0 ? envDefaultWorkspace : lastFallbackWorkspace;
-  const ws = canonicalWorkspacePath(
-    resolveActiveWorkspace({
-      explicitWorkspace: fallbackExplicit,
-      mcpRoots,
-      pluginRoot: PLUGIN_ROOT,
-      persistedState,
-    }),
-  );
-  recordWorkspaceVisit(ws);
-  return ws;
+  for (const root of mcpRoots) {
+    let targetRoot = root;
+    if (!isValidDirectory(targetRoot)) {
+      targetRoot = healRenamedWorkspacePath(targetRoot, persistedState) || '';
+    }
+    if (targetRoot && isValidDirectory(targetRoot) && !isUnboundWorkspaceDir(targetRoot)) {
+      const resolved = canonicalWorkspacePath(targetRoot);
+      if (!passive) {
+        recordWorkspaceVisit(resolved, resolved);
+      }
+      return { ws: resolved, healedFrom: null, unbound: false };
+    }
+  }
+
+  if (envDefaultWorkspace && isValidDirectory(envDefaultWorkspace) && !isUnboundWorkspaceDir(envDefaultWorkspace)) {
+    const resolved = canonicalWorkspacePath(envDefaultWorkspace);
+    if (!passive) recordWorkspaceVisit(resolved, resolved);
+    return { ws: resolved, healedFrom: null, unbound: false };
+  }
+
+  if (lastFallbackWorkspace) {
+    let targetFb = lastFallbackWorkspace;
+    if (!isValidDirectory(targetFb)) {
+      targetFb = healRenamedWorkspacePath(targetFb, persistedState) || '';
+    }
+    if (targetFb && isValidDirectory(targetFb) && !isUnboundWorkspaceDir(targetFb)) {
+      const resolved = canonicalWorkspacePath(targetFb);
+      if (!passive) recordWorkspaceVisit(resolved);
+      return { ws: resolved, healedFrom: null, unbound: false };
+    }
+  }
+
+  return { ws: canonicalWorkspacePath(os.homedir()), healedFrom: null, unbound: true };
+}
+
+function resolveRequestWorkspace(args = {}, options = {}) {
+  return resolveRequestWorkspaceInfo(args, options).ws;
 }
 
 function getWorkspaceOverrides(ws) {
@@ -245,6 +317,9 @@ async function ensureSessionBridgeProxy(ws) {
       return {
         projectName: stack.projectName,
         framework: stack.framework,
+        isPluginRepo: isAntigravityPluginRepo(session.workspace),
+        userStopped: Boolean(session.userStoppedPreview),
+        starting: Boolean(session.previewStarting || session.previewChild),
       };
     },
   }).then((proxy) => {
@@ -394,9 +469,9 @@ const TOOLS = [
         },
         initialTab: {
           type: 'string',
-          enum: ['preview', 'ship', 'history', 'settings', 'support', 'about', 'pipeline', 'tools'],
+          enum: ['preview', 'publish', 'ship', 'history', 'settings', 'support', 'about', 'pipeline', 'tools'],
           description:
-            'Optional initial view to open ("preview", "ship", "history", "settings", "support", or "about").',
+            'Optional initial view to open ("preview", "publish", "history", "settings", "support", or "about").',
         },
       },
       additionalProperties: false,
@@ -474,6 +549,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         workspacePath: { type: 'string' },
+        passive: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -489,6 +565,22 @@ const TOOLS = [
         workspacePath: { type: 'string' },
       },
       required: ['workspacePath'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_create_project',
+    title: 'Create New Project Folder',
+    description:
+      'Create and initialize a brand-new project folder when a chat has no folder open yet, asking the user for parentDir if no safe default parent directory exists.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectName: { type: 'string' },
+        parentDir: { type: 'string' },
+      },
+      required: ['projectName'],
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -708,6 +800,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         workspacePath: { type: 'string' },
+        newWorkspacePath: { type: 'string' },
         projectName: { type: 'string' },
         devCommand: { type: 'string' },
         devPort: { type: 'number' },
@@ -792,6 +885,120 @@ const TOOLS = [
 ];
 
 async function buildSnapshot(ws, extra = {}) {
+  const isUnbound = Boolean(extra.unbound || isUnboundWorkspaceDir(ws));
+  if (isUnbound) {
+    const suggestedParentDir = detectSafeProjectsParentDir(persistedState);
+    return {
+      workspace: '',
+      workspaceState: 'needs_project_folder',
+      suggestedParentDir,
+      workspaceEpoch,
+      activeWorkspace,
+      isPluginRepo: false,
+      candidateWorkspaces: [],
+      candidateProjects: [],
+      hasLocalOverrides: false,
+      autoHeal: Boolean(persistedState.autoHeal),
+      pluginRoot: PLUGIN_ROOT,
+      upstreamContribDir: resolveUpstreamContribDir(PLUGIN_ROOT),
+      upstreamRepoUrl: UPSTREAM_REPO_URL,
+      diagnostics: readDiagnostics({ limit: 15 }),
+      stack: {
+        projectName: 'New Project',
+        framework: 'starter',
+        packageManager: 'starter',
+        hasConfigFile: false,
+        devCommand: BUILTIN_STATIC_CMD,
+        devPort: 4173,
+        baseBranch: 'main',
+        stageUrl: '',
+        prodUrl: '',
+        ecosystem: {
+          linters: [],
+          playwright: { configured: false, configFile: null, reportUri: null },
+          unitTest: { configured: false, tool: null },
+          cloud: {
+            activeProvider: 'none',
+            providerLabel: 'Not Connected',
+            gcloud: { installed: false, projectId: '', hasCloudRunConfig: false },
+            firebase: { configured: false, projectId: '', hasHosting: false, hasAppHosting: false },
+            backends: [],
+          },
+        },
+        gates: {
+          fastCheck: '',
+          fullVerify: '',
+          e2eTest: '',
+          deployStage: '',
+          deployStageFast: '',
+          stageE2e: '',
+          gitSync: '',
+          deployProd: '',
+          rollbackProd: '',
+        },
+      },
+      openspec: {
+        initialized: false,
+        dirName: null,
+        cliAvailable: false,
+        validateCommand: '',
+        specsCount: 0,
+        activeChanges: [],
+      },
+      git: {
+        isRepo: false,
+        hasGitIdentity: true,
+        gitUserName: '',
+        gitUserEmail: '',
+        branch: 'main',
+        defaultBranch: 'main',
+        localBranches: [],
+        dirtyCount: 0,
+        aheadCount: 0,
+        behindCount: 0,
+        headCommit: '',
+        remoteUrl: '',
+        upstreamUrl: '',
+        isFork: false,
+        ghInstalled: false,
+        ghAuthenticated: false,
+        ghLogin: '',
+        changedFiles: [],
+      },
+      preview: {
+        running: false,
+        starting: false,
+        userStopped: false,
+        managedByPlugin: false,
+        builtinStatic: true,
+        devPort: 4173,
+        devCommand: BUILTIN_STATIC_CMD,
+        directUrl: '',
+        bridgePort: 0,
+        bridgeUrl: '',
+        startupError: '',
+      },
+      envDoctor: {
+        hasExample: false,
+        exampleFile: null,
+        exampleFileUri: null,
+        envFilesFound: [],
+        primaryEnvFileUri: null,
+        requiredCount: 0,
+        configuredCount: 0,
+        setCount: 0,
+        missingKeys: [],
+        emptyKeys: [],
+        optionalEmptyKeys: [],
+        extraKeys: [],
+        healthy: true,
+      },
+      steps: {},
+      currentRun: null,
+      ...extra,
+    };
+  }
+
   const session = getOrCreateWorkspaceSession(ws);
   const proxy = await ensureSessionBridgeProxy(ws);
   const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
@@ -800,12 +1007,26 @@ async function buildSnapshot(ws, extra = {}) {
   const openspec = inspectOpenSpec(ws);
   const devListening = await isPortListening(effectivePort, 300);
   const envSummary = runEnvDoctor(ws);
+  const pluginRepo = isAntigravityPluginRepo(ws);
 
   const managed = Boolean(session.previewChild || session.staticPreviewServer);
 
   return {
     workspace: ws,
+    workspaceState: 'bound',
+    suggestedParentDir: detectSafeProjectsParentDir(persistedState),
+    workspaceEpoch,
+    activeWorkspace: activeWorkspace || ws,
+    isPluginRepo: pluginRepo,
+    // Strictly 1-window = 1-project: never expose other open projects inside a bound window!
     candidateWorkspaces: [ws],
+    candidateProjects: [
+      {
+        workspace: ws,
+        projectName: stack.projectName,
+        framework: stack.framework,
+      },
+    ],
     hasLocalOverrides: hasWorkspaceOverrides(ws),
     autoHeal: Boolean(persistedState.autoHeal),
     pluginRoot: PLUGIN_ROOT,
@@ -826,6 +1047,8 @@ async function buildSnapshot(ws, extra = {}) {
     },
     preview: {
       running: devListening,
+      starting: Boolean((session.previewStarting || session.previewChild) && !devListening),
+      userStopped: Boolean(session.userStoppedPreview),
       managedByPlugin: managed,
       builtinStatic: stack.devCommand === BUILTIN_STATIC_CMD,
       devPort: effectivePort,
@@ -848,6 +1071,12 @@ async function handleTogglePreview(ws, action) {
   session.previewStartupError = '';
 
   if (action === 'stop' || action === 'restart') {
+    session.previewStarting = false;
+    if (action === 'stop') {
+      session.userStoppedPreview = true;
+    } else {
+      session.userStoppedPreview = false;
+    }
     await stopManagedPreview(session);
     await new Promise((r) => setTimeout(r, 250));
     if (await isPortListening(stack.devPort, 250)) {
@@ -858,6 +1087,16 @@ async function handleTogglePreview(ws, action) {
       return {
         isError: false,
         content: [{ type: 'text', text: 'Stopped preview server.' }],
+        structuredContent: snap,
+      };
+    }
+  } else {
+    session.userStoppedPreview = false;
+    if (session.previewStarting) {
+      const snap = await buildSnapshot(ws);
+      return {
+        isError: false,
+        content: [{ type: 'text', text: 'Preview server is starting…' }],
         structuredContent: snap,
       };
     }
@@ -895,40 +1134,46 @@ async function handleTogglePreview(ws, action) {
       };
     }
 
-    let capturedBootLog = '';
-    const child = spawnShellCommand(stack.devCommand, {
-      cwd: ws,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    session.previewChild = child;
+    session.previewStarting = true;
+    try {
+      let capturedBootLog = '';
+      const child = spawnShellCommand(stack.devCommand, {
+        cwd: ws,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      session.previewChild = child;
 
-    const collectBoot = (chunk) => {
-      capturedBootLog = (capturedBootLog + stripAnsi(chunk)).slice(-2000);
-    };
-    child.stdout?.on('data', collectBoot);
-    child.stderr?.on('data', collectBoot);
+      const collectBoot = (chunk) => {
+        capturedBootLog = (capturedBootLog + stripAnsi(chunk)).slice(-2000);
+      };
+      child.stdout?.on('data', collectBoot);
+      child.stderr?.on('data', collectBoot);
 
-    child.on('exit', (code) => {
-      if (session.previewChild === child) {
-        session.previewChild = null;
-        if (code && code !== 0) {
-          session.previewStartupError =
-            capturedBootLog.trim() ||
-            `Preview command "${stack.devCommand}" exited with code ${code}.`;
+      child.on('exit', (code) => {
+        if (session.previewChild === child) {
+          session.previewChild = null;
+          if (code && code !== 0) {
+            session.previewStartupError =
+              capturedBootLog.trim() ||
+              `Preview command "${stack.devCommand}" exited with code ${code}.`;
+          }
         }
-      }
-    });
+      });
 
-    const ready = await waitForPort(stack.devPort, 7500);
-    if (!ready && !session.previewChild) {
-      session.previewStartupError =
-        session.previewStartupError ||
-        capturedBootLog.trim() ||
-        `Preview server exited before port ${stack.devPort} opened.`;
-    } else if (!ready) {
-      session.previewStartupError =
-        capturedBootLog.trim() ||
-        `Command "${stack.devCommand}" started, but port ${stack.devPort} has not answered yet.`;
+      const exitedEarly = new Promise((resolve) => {
+        child.once('exit', () => setTimeout(() => resolve(false), 120));
+      });
+      const ready =
+        (await Promise.race([waitForPort(stack.devPort, 7500), exitedEarly])) ||
+        (await isPortListening(stack.devPort, 200));
+      if (!ready && !session.previewChild) {
+        session.previewStartupError =
+          session.previewStartupError ||
+          capturedBootLog.trim() ||
+          `Preview server exited before port ${stack.devPort} opened.`;
+      }
+    } finally {
+      session.previewStarting = false;
     }
   }
 
@@ -956,9 +1201,64 @@ async function handleTogglePreview(ws, action) {
   };
 }
 
-async function handleSaveOrConfigureSettings(args = {}) {
-  const ws = resolveRequestWorkspace(args);
+async function maybeAutoStartPreview(ws, { forceResetStop = false } = {}) {
+  if (!ws || !isValidDirectory(ws) || isUnboundWorkspaceDir(ws) || isAntigravityPluginRepo(ws)) {
+    return;
+  }
   const session = getOrCreateWorkspaceSession(ws);
+  if (forceResetStop) {
+    session.userStoppedPreview = false;
+    session.previewStartupError = '';
+  }
+  if (
+    session.userStoppedPreview ||
+    session.previewStarting ||
+    session.previewChild ||
+    session.staticPreviewServer
+  ) {
+    return;
+  }
+
+  const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+  if (!stack.devCommand) return;
+
+  if (stack.devCommand === BUILTIN_STATIC_CMD) {
+    await handleTogglePreview(ws, 'start');
+    return;
+  }
+
+  const effectivePort = getEffectiveDevPort(session, stack);
+  if (await isPortListening(effectivePort, 200)) return;
+
+  void handleTogglePreview(ws, 'start').catch(() => {});
+  await new Promise((r) => setTimeout(r, 120));
+}
+
+async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {}) {
+  let targetWsArg = args;
+  let switchedWorkspace = false;
+  if (typeof args.newWorkspacePath === 'string' && args.newWorkspacePath.trim()) {
+    const rawNew = args.newWorkspacePath.trim();
+    const validNew = isValidDirectory(rawNew)
+      ? canonicalWorkspacePath(rawNew)
+      : healRenamedWorkspacePath(rawNew, persistedState);
+    if (!validNew || !isValidDirectory(validNew)) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `Directory does not exist: ${rawNew}` }],
+      };
+    }
+    const canonNew = canonicalWorkspacePath(validNew);
+    switchedWorkspace = !args.workspacePath || !isSameDirectory(args.workspacePath, canonNew);
+    targetWsArg = { ...args, workspacePath: canonNew };
+  }
+
+  const ws = resolveRequestWorkspace(targetWsArg, { passive: false });
+  const session = getOrCreateWorkspaceSession(ws);
+  if (fromChat || switchedWorkspace) {
+    bumpActiveWorkspace(ws);
+    recordWorkspaceVisit(ws, ws);
+  }
 
   if (typeof args.autoHeal === 'boolean') {
     persistedState.autoHeal = args.autoHeal;
@@ -1025,6 +1325,15 @@ async function handleSaveOrConfigureSettings(args = {}) {
       }
     }
     await handleTogglePreview(ws, 'restart');
+  } else if (
+    args.restartPreview !== false &&
+    (switchedWorkspace || args.devCommand !== undefined || args.devPort !== undefined) &&
+    mergedStack.devCommand
+  ) {
+    const effectivePort = getEffectiveDevPort(session, mergedStack);
+    if (!(await isPortListening(effectivePort, 250))) {
+      await maybeAutoStartPreview(ws, { forceResetStop: true });
+    }
   }
 
   const snap = await buildSnapshot(ws, { exportedConfigPath: exportedPath });
@@ -1318,11 +1627,31 @@ async function handleToolCall(name, args = {}) {
     if (!args.workspacePath && clientSupportsRoots) {
       await refreshClientRootsNow(400);
     }
-    const ws = resolveRequestWorkspace(args);
-    savePersistedState(persistedState);
+    const { ws, healedFrom, unbound } = resolveRequestWorkspaceInfo(args, { passive: false });
+    if (!unbound) {
+      bumpActiveWorkspace(ws);
+      savePersistedState(persistedState);
+      await maybeAutoStartPreview(ws, { forceResetStop: true });
+    }
     const snap = await buildSnapshot(ws, {
+      unbound,
       initialTab: typeof args.initialTab === 'string' ? args.initialTab : undefined,
+      ...(healedFrom ? { healedFrom } : {}),
     });
+    if (unbound) {
+      return {
+        isError: false,
+        content: [
+          {
+            type: 'text',
+            text: snap.suggestedParentDir
+              ? `PipeGravity opened in New Project mode (no workspace folder bound yet). Ask the user for a project name to create under "${snap.suggestedParentDir}" (or another folder path they prefer).`
+              : 'PipeGravity opened in New Project mode, and no default projects directory was safely detected. Please ask the user which folder path they want to open or where they want to create their new project.',
+          },
+        ],
+        structuredContent: snap,
+      };
+    }
     return {
       isError: false,
       content: [
@@ -1337,7 +1666,9 @@ async function handleToolCall(name, args = {}) {
           }, preview ${
             snap.preview.running
               ? `live on ${snap.preview.bridgeUrl}`
-              : `target port ${snap.preview.devPort}`
+              : snap.preview.starting
+                ? `starting on ${snap.preview.bridgeUrl} (-> port ${snap.preview.devPort})`
+                : `target port ${snap.preview.devPort}`
           }).`,
         },
       ],
@@ -1346,35 +1677,173 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'configure_pipegravity' || name === 'app_save_settings') {
-    return handleSaveOrConfigureSettings(args);
+    return handleSaveOrConfigureSettings(args, { fromChat: name === 'configure_pipegravity' });
   }
 
   if (name === 'app_get_status') {
-    const ws = resolveRequestWorkspace(args);
-    const snap = await buildSnapshot(ws);
+    const isPassive = Boolean(args.passive);
+    const { ws, healedFrom, unbound } = resolveRequestWorkspaceInfo(args, { passive: isPassive });
+    if (!unbound) {
+      const session = getOrCreateWorkspaceSession(ws);
+      if (!isPassive && !session.userStoppedPreview && !session.previewStartupError) {
+        await maybeAutoStartPreview(ws, { forceResetStop: false });
+      }
+    }
+    const snap = await buildSnapshot(ws, {
+      unbound,
+      ...(healedFrom ? { healedFrom } : {}),
+    });
     return {
       isError: false,
-      content: [{ type: 'text', text: `Status for ${snap.workspace}` }],
+      content: [{ type: 'text', text: `Status for ${snap.workspace || '(unbound new project)'}` }],
       structuredContent: snap,
     };
   }
 
   if (name === 'app_set_workspace') {
-    const candidate = String(args.workspacePath || '').trim();
-    if (!isValidDirectory(candidate)) {
+    const candidate = expandUserPath(args.workspacePath);
+    const validTarget = isValidDirectory(candidate)
+      ? canonicalWorkspacePath(candidate)
+      : healRenamedWorkspacePath(candidate, persistedState);
+    if (!validTarget || !isValidDirectory(validTarget)) {
       return {
         isError: true,
         content: [{ type: 'text', text: `Directory does not exist: ${candidate}` }],
       };
     }
-    const resolved = path.resolve(candidate);
-    lastFallbackWorkspace = resolved;
+    if (isUnboundWorkspaceDir(validTarget)) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: 'Please choose a specific project subfolder rather than your home or root directory.',
+          },
+        ],
+      };
+    }
+    const resolved = canonicalWorkspacePath(validTarget);
+    bumpActiveWorkspace(resolved);
     recordWorkspaceVisit(resolved, resolved);
     savePersistedState(persistedState);
-    const snap = await buildSnapshot(resolved);
+    await maybeAutoStartPreview(resolved, { forceResetStop: true });
+    const snap = await buildSnapshot(resolved, {
+      ...(resolved !== candidate ? { healedFrom: candidate } : {}),
+    });
     return {
       isError: false,
       content: [{ type: 'text', text: `Switched workspace to ${resolved}` }],
+      structuredContent: snap,
+    };
+  }
+
+  if (name === 'app_create_project') {
+    const rawName = String(args.projectName || '').trim();
+    const slug = rawName
+      .replace(/[^A-Za-z0-9._ -]+/g, '')
+      .trim()
+      .replace(/\s+/g, '-');
+    if (!slug || slug === '.' || slug === '..') {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'Please enter a valid project name (e.g. my-new-app).' }],
+      };
+    }
+
+    const explicitParent = expandUserPath(args.parentDir);
+    const resolvedParent = explicitParent || detectSafeProjectsParentDir(persistedState) || '';
+    if (!resolvedParent) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: 'Could not determine a safe parent folder automatically. Please enter the folder path where your new project should be created (for example, ~/Documents/Projects).',
+          },
+        ],
+      };
+    }
+
+    const absParent = path.resolve(resolvedParent);
+    if (isInstalledPluginCachePath(absParent) || absParent === path.parse(absParent).root) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: 'Please choose a normal projects directory inside your user folder.',
+          },
+        ],
+      };
+    }
+
+    // Only create `absParent` if the user explicitly typed it AND its parent already exists
+    if (!isValidDirectory(absParent)) {
+      const grandParent = path.dirname(absParent);
+      if (!explicitParent || !isValidDirectory(grandParent)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `Parent folder "${absParent}" does not exist yet. Please point to an existing folder on your computer.`,
+            },
+          ],
+        };
+      }
+      fs.mkdirSync(absParent, { recursive: true });
+    }
+
+    const targetDir = path.join(absParent, slug);
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    const indexPath = path.join(targetDir, 'index.html');
+    if (!fs.existsSync(indexPath)) {
+      const safeTitle = rawName.replace(/[<>&"]/g, '');
+      fs.writeFileSync(
+        indexPath,
+        [
+          '<!doctype html>',
+          '<html lang="en">',
+          '<head>',
+          '  <meta charset="utf-8" />',
+          '  <meta name="viewport" content="width=device-width, initial-scale=1" />',
+          `  <title>${safeTitle}</title>`,
+          '  <style>',
+          '    body { margin: 0; min-height: 100vh; display: grid; place-items: center; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; text-align: center; padding: 24px; }',
+          '    .hero { max-width: 520px; padding: 32px; border-radius: 18px; background: #1e293b; border: 1px solid rgba(148,163,184,0.2); }',
+          '    h1 { margin: 0 0 10px; font-size: 28px; }',
+          '    p { margin: 0; color: #94a3b8; line-height: 1.6; }',
+          '  </style>',
+          '</head>',
+          '<body>',
+          '  <main class="hero">',
+          `    <h1>${safeTitle}</h1>`,
+          '    <p>Your new project is live! Tell Antigravity in chat what you want to build, or click <strong>Select</strong> above to edit any element visually.</p>',
+          '  </main>',
+          '</body>',
+          '</html>',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+    }
+
+    initGitRepository(targetDir, {
+      createGitignore: true,
+      initialBranch: 'main',
+    });
+
+    const canonTarget = canonicalWorkspacePath(targetDir);
+    bumpActiveWorkspace(canonTarget);
+    recordWorkspaceVisit(canonTarget, canonTarget);
+    savePersistedState(persistedState);
+    await maybeAutoStartPreview(canonTarget, { forceResetStop: true });
+
+    const snap = await buildSnapshot(canonTarget);
+    return {
+      isError: false,
+      content: [{ type: 'text', text: `Created new project at ${canonTarget}` }],
       structuredContent: snap,
     };
   }
@@ -1490,7 +1959,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_list_checkpoints') {
-    const ws = resolveRequestWorkspace(args);
+    const ws = resolveRequestWorkspace(args, { passive: true });
     const rawList = listCheckpoints(ws, args.limit ?? 15);
     const checkpoints = rawList.map((cp) => ({
       ...cp,
@@ -1537,7 +2006,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_env_doctor') {
-    const ws = resolveRequestWorkspace(args);
+    const ws = resolveRequestWorkspace(args, { passive: true });
     const report = runEnvDoctor(ws);
     return {
       isError: false,
@@ -1566,7 +2035,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_log_diagnostic') {
-    const ws = resolveRequestWorkspace(args);
+    const ws = resolveRequestWorkspace(args, { passive: true });
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
     const entry = recordDiagnostic({
       category: String(args.category || 'ui_error'),
@@ -1771,7 +2240,7 @@ async function onJsonRpcLine(rawLine) {
     }
 
     if (method === 'resources/list') {
-      const ws = resolveRequestWorkspace({});
+      const ws = resolveRequestWorkspace({}, { passive: true });
       const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
       sendJsonRpc({
         jsonrpc: '2.0',
@@ -1802,7 +2271,7 @@ async function onJsonRpcLine(rawLine) {
         });
         return;
       }
-      const ws = resolveRequestWorkspace({});
+      const ws = resolveRequestWorkspace({}, { passive: true });
       const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
       const htmlPath = resolveUiHtmlPath();
       const html = fs.readFileSync(htmlPath, 'utf8');
