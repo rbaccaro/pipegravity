@@ -28,17 +28,20 @@ function sha256File(filePath) {
 function extractZipCrossPlatform(zipFile, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
   if (process.platform === 'win32') {
+    const tarRes = spawnSync('tar.exe', ['-xf', zipFile, '-C', destDir], { stdio: 'ignore' });
+    if (tarRes.status === 0) return;
+
     const ps = spawnSync(
       'powershell.exe',
       [
         '-NoProfile',
         '-NonInteractive',
         '-Command',
-        `Expand-Archive -LiteralPath "${zipFile}" -DestinationPath "${destDir}" -Force`,
+        `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${zipFile.replace(/'/g, "''")}', '${destDir.replace(/'/g, "''")}')`,
       ],
       { stdio: 'inherit' },
     );
-    if (ps.status !== 0) throw new Error('PowerShell Expand-Archive failed.');
+    if (ps.status !== 0) throw new Error('Windows zip extraction failed.');
     return;
   }
 
@@ -210,9 +213,9 @@ async function main() {
       } catch {
         // ignore
       }
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 250));
     }
-    fs.rmSync(sandboxRoot, { recursive: true, force: true });
+    fs.rmSync(sandboxRoot, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
   }
 }
 

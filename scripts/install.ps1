@@ -73,7 +73,8 @@ try {
   }
 
   $RawExtract = Join-Path $TmpDir 'raw'
-  Expand-Archive -Path $ZipPath -DestinationPath $RawExtract -Force
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $RawExtract)
 
   $StageDir = $RawExtract
   if (-not (Test-Path (Join-Path $RawExtract 'plugin.json'))) {
