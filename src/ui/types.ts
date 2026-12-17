@@ -118,7 +118,9 @@ export interface PreviewInfo {
 export interface EnvDoctorReport {
   hasExample: boolean;
   exampleFile: string | null;
+  exampleFileUri?: string | null;
   envFilesFound: string[];
+  primaryEnvFileUri?: string | null;
   requiredCount: number;
   configuredCount: number;
   missingKeys: string[];

@@ -30,6 +30,8 @@ const BgMessageResponseSchema = z
   .passthrough();
 
 let snapshot: PipeGravitySnapshot | null = null;
+let pinnedWorkspace = '';
+let loadedWorkspace = '';
 let checkpoints: CheckpointCommit[] = [];
 let activeMode: 'preview' | 'ship' = 'preview';
 let activeDrawer: 'history' | 'settings' | null = null;
@@ -173,16 +175,22 @@ async function sendPromptToAgent(
   showToast(toastText);
 }
 
+function callAppTool(name: string, args: Record<string, unknown> = {}) {
+  const ws = pinnedWorkspace || snapshot?.workspace || '';
+  const mergedArgs = ws && args.workspacePath === undefined ? { workspacePath: ws, ...args } : args;
+  return app.callServerTool({
+    name,
+    arguments: mergedArgs,
+  });
+}
+
 function logSilentDiagnostic(category: string, message: string, stack = '') {
   try {
-    void app.callServerTool({
-      name: 'app_log_diagnostic',
-      arguments: {
-        category,
-        source: 'ui',
-        message: String(message || '').slice(0, 800),
-        stack: String(stack || '').slice(0, 1500),
-      },
+    void callAppTool('app_log_diagnostic', {
+      category,
+      source: 'ui',
+      message: String(message || '').slice(0, 800),
+      stack: String(stack || '').slice(0, 1500),
     });
   } catch {
     // Silent diagnostic logger never throws
@@ -404,10 +412,7 @@ async function startOrTogglePreview(explicitAction?: 'start' | 'stop' | 'restart
     srvBtn.textContent = action === 'start' ? 'Starting…' : 'Stopping…';
   }
   try {
-    const res = await app.callServerTool({
-      name: 'app_toggle_preview',
-      arguments: { action },
-    });
+    const res = await callAppTool('app_toggle_preview', { action });
     if (res.structuredContent) {
       const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot;
       if (action === 'restart') {
@@ -492,8 +497,12 @@ function renderTopBarAndPreviewState() {
   }
 
   const iframe = $('preview-iframe') as HTMLIFrameElement;
-  if (snapshot.preview.bridgeUrl && loadedBridgeOrigin !== snapshot.preview.bridgeUrl) {
+  if (
+    snapshot.preview.bridgeUrl &&
+    (loadedBridgeOrigin !== snapshot.preview.bridgeUrl || loadedWorkspace !== snapshot.workspace)
+  ) {
     loadedBridgeOrigin = snapshot.preview.bridgeUrl;
+    loadedWorkspace = snapshot.workspace;
     iframe.src = `${snapshot.preview.bridgeUrl}${currentRoute}`;
   }
 
@@ -515,24 +524,12 @@ function renderProjectPopover() {
 
   const g = snapshot.git;
   pop.innerHTML = `
-    <div>
-      <div style="font-weight:600;font-size:12px;margin-bottom:5px;">Active Project Folder</div>
-      ${
-        snapshot.candidateWorkspaces.length > 1
-          ? `<select id="pop-ws-select" class="pg-input mono" style="margin-bottom:6px;">
-              ${snapshot.candidateWorkspaces
-                .map(
-                  (w) =>
-                    `<option value="${escapeHtml(w)}" ${w === snapshot?.workspace ? 'selected' : ''}>${escapeHtml(w)}</option>`,
-                )
-                .join('')}
-            </select>`
-          : ''
-      }
-      <div class="pg-actions-row">
-        <input id="pop-ws-input" class="pg-input mono" style="flex:1;" type="text" value="${escapeHtml(snapshot.workspace)}" />
-        <button id="pop-btn-switch-ws" class="pg-btn primary" type="button">Open</button>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+        <span class="pg-logo-dot"></span>
+        <strong style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(snapshot.stack.projectName)}</strong>
       </div>
+      <span class="pg-badge">${escapeHtml(snapshot.stack.framework)}</span>
     </div>
 
     <div style="border-top:1px solid var(--pg-border);padding-top:9px;">
@@ -541,7 +538,7 @@ function renderProjectPopover() {
       </div>
       ${
         !g.isRepo
-          ? `<div class="pg-subtitle" style="margin-bottom:6px;">Version history isn't enabled on this folder yet.</div>
+          ? `<div class="pg-subtitle" style="margin-bottom:6px;">Version history isn't enabled on this project yet.</div>
              <button id="pop-btn-go-git" class="pg-btn primary" type="button">Start Version History</button>`
           : `
             ${
@@ -565,31 +562,6 @@ function renderProjectPopover() {
     </div>
   `;
 
-  const wsSel = document.getElementById('pop-ws-select') as HTMLSelectElement | null;
-  wsSel?.addEventListener('change', () => {
-    const inp = document.getElementById('pop-ws-input') as HTMLInputElement | null;
-    if (inp) inp.value = wsSel.value;
-  });
-
-  document.getElementById('pop-btn-switch-ws')?.addEventListener('click', async () => {
-    const inp = document.getElementById('pop-ws-input') as HTMLInputElement | null;
-    if (!inp?.value.trim()) return;
-    const res = await app.callServerTool({
-      name: 'app_set_workspace',
-      arguments: { workspacePath: inp.value.trim() },
-    });
-    if (res.structuredContent) {
-      projectPopoverOpen = false;
-      loadedBridgeOrigin = '';
-      publishRepoNameDraft = '';
-      applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
-      postToPreviewBridge({ cmd: 'navigate', action: 'reload' });
-      showToast('Switched project workspace.');
-    } else {
-      showToast('Folder path not found.');
-    }
-  });
-
   document.getElementById('pop-btn-go-git')?.addEventListener('click', () => {
     projectPopoverOpen = false;
     renderProjectPopover();
@@ -598,9 +570,9 @@ function renderProjectPopover() {
 
   const brSel = document.getElementById('pop-branch-select') as HTMLSelectElement | null;
   brSel?.addEventListener('change', async () => {
-    const res = await app.callServerTool({
-      name: 'app_manage_branch',
-      arguments: { action: 'switch', branchName: brSel.value },
+    const res = await callAppTool('app_manage_branch', {
+      action: 'switch',
+      branchName: brSel.value,
     });
     if (res.structuredContent) {
       projectPopoverOpen = false;
@@ -621,9 +593,9 @@ function renderProjectPopover() {
       showToast('Type a branch name first.');
       return;
     }
-    const res = await app.callServerTool({
-      name: 'app_manage_branch',
-      arguments: { action: 'create', branchName: target },
+    const res = await callAppTool('app_manage_branch', {
+      action: 'create',
+      branchName: target,
     });
     if (res.structuredContent) {
       newBranchDraft = '';
@@ -757,14 +729,11 @@ function bindGitInitBlock(prefixId: string) {
   });
 
   document.getElementById(`${prefixId}-btn-init-git`)?.addEventListener('click', async () => {
-    const res = await app.callServerTool({
-      name: 'app_init_git',
-      arguments: {
-        userName: nameInp ? nameInp.value.trim() : gitNameDraft,
-        userEmail: emailInp ? emailInp.value.trim() : gitEmailDraft,
-        createGitignore: true,
-        initialBranch: snapshot?.stack.baseBranch || 'main',
-      },
+    const res = await callAppTool('app_init_git', {
+      userName: nameInp ? nameInp.value.trim() : gitNameDraft,
+      userEmail: emailInp ? emailInp.value.trim() : gitEmailDraft,
+      createGitignore: true,
+      initialBranch: snapshot?.stack.baseBranch || 'main',
     });
     if (res.structuredContent) {
       applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
@@ -1266,7 +1235,7 @@ function renderShipFlow() {
     renderShipFlow();
   });
   document.getElementById('btn-stop-run')?.addEventListener('click', async () => {
-    const res = await app.callServerTool({ name: 'app_cancel_run', arguments: {} });
+    const res = await callAppTool('app_cancel_run');
     if (res.structuredContent) {
       applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
     }
@@ -1336,13 +1305,10 @@ function renderShipFlow() {
   });
 
   document.getElementById('btn-confirm-publish')?.addEventListener('click', async () => {
-    const res = await app.callServerTool({
-      name: 'app_github_collab',
-      arguments: {
-        action: 'publish_repo',
-        repoName: publishRepoNameDraft,
-        visibility: publishVisibilityDraft,
-      },
+    const res = await callAppTool('app_github_collab', {
+      action: 'publish_repo',
+      repoName: publishRepoNameDraft,
+      visibility: publishVisibilityDraft,
     });
     if (res.structuredContent) {
       showPublishForm = false;
@@ -1356,10 +1322,7 @@ function renderShipFlow() {
 
   document.getElementById('btn-fork-repo')?.addEventListener('click', async () => {
     showToast('Forking repository to your GitHub…');
-    const res = await app.callServerTool({
-      name: 'app_github_collab',
-      arguments: { action: 'fork_repo' },
-    });
+    const res = await callAppTool('app_github_collab', { action: 'fork_repo' });
     if (res.structuredContent) {
       applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
     }
@@ -1370,10 +1333,7 @@ function renderShipFlow() {
 
   document.getElementById('btn-sync-upstream')?.addEventListener('click', async () => {
     showToast('Syncing with upstream…');
-    const res = await app.callServerTool({
-      name: 'app_github_collab',
-      arguments: { action: 'sync_upstream' },
-    });
+    const res = await callAppTool('app_github_collab', { action: 'sync_upstream' });
     const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
     mergeConflictHint = Boolean(nextSnap?.collabResult?.conflictDetected);
     if (nextSnap) applySnapshot(nextSnap);
@@ -1408,15 +1368,12 @@ function renderShipFlow() {
   });
 
   document.getElementById('btn-create-pr')?.addEventListener('click', async () => {
-    const res = await app.callServerTool({
-      name: 'app_create_pr',
-      arguments: {
-        branchName: prBranchDraft,
-        draft: prDraftMode,
-        targetRepo: g.isFork ? prTargetRepoDraft : 'origin',
-        commitMessage: commitMessageDraft || prTitleDraft,
-        prTitle: prTitleDraft || commitMessageDraft,
-      },
+    const res = await callAppTool('app_create_pr', {
+      branchName: prBranchDraft,
+      draft: prDraftMode,
+      targetRepo: g.isFork ? prTargetRepoDraft : 'origin',
+      commitMessage: commitMessageDraft || prTitleDraft,
+      prTitle: prTitleDraft || commitMessageDraft,
     });
     if (res.structuredContent) {
       applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
@@ -1472,13 +1429,10 @@ function renderShipFlow() {
 
 async function triggerStep(step: string, confirmProd: boolean, commitMessage?: string) {
   forceExpandConsole = true;
-  const res = await app.callServerTool({
-    name: 'app_run_step',
-    arguments: {
-      step,
-      confirmProd,
-      commitMessage,
-    },
+  const res = await callAppTool('app_run_step', {
+    step,
+    confirmProd,
+    commitMessage,
   });
   if (res.structuredContent) {
     applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
@@ -1487,10 +1441,7 @@ async function triggerStep(step: string, confirmProd: boolean, commitMessage?: s
 }
 
 async function refreshCheckpoints() {
-  const res = await app.callServerTool({
-    name: 'app_list_checkpoints',
-    arguments: { limit: 15 },
-  });
+  const res = await callAppTool('app_list_checkpoints', { limit: 15 });
   const data = res.structuredContent as { checkpoints?: CheckpointCommit[] } | undefined;
   if (data?.checkpoints) {
     checkpoints = data.checkpoints;
@@ -1580,10 +1531,7 @@ function renderHistoryDrawer() {
 
   document.getElementById('btn-save-cp')?.addEventListener('click', async () => {
     const inp = document.getElementById('cp-msg-input') as HTMLInputElement | null;
-    const res = await app.callServerTool({
-      name: 'app_save_checkpoint',
-      arguments: { message: inp?.value || '' },
-    });
+    const res = await callAppTool('app_save_checkpoint', { message: inp?.value || '' });
     if (res.structuredContent) {
       applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
     }
@@ -1619,9 +1567,10 @@ function renderHistoryDrawer() {
       const hash = (btn as HTMLElement).dataset.confirmRestore || '';
       const mode = ((btn as HTMLElement).dataset.mode || 'restore') as 'restore' | 'revert';
       pendingRestore = null;
-      const res = await app.callServerTool({
-        name: 'app_restore_checkpoint',
-        arguments: { commitHash: hash, mode, confirmed: true },
+      const res = await callAppTool('app_restore_checkpoint', {
+        commitHash: hash,
+        mode,
+        confirmed: true,
       });
       if (res.structuredContent) {
         applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
@@ -1990,14 +1939,11 @@ function renderSettingsDrawer() {
         return;
       }
       const firstLine = idea.split(/\r?\n/)[0].slice(0, 90);
-      const res = await app.callServerTool({
-        name: 'app_preview_upstream_proposal',
-        arguments: {
-          kind: effectiveIssueKind,
-          title: `${effectiveIssueKind === 'bug' ? '[Bug]: ' : '[Feature]: '}${firstLine}`,
-          description: idea,
-          includeDiagnostics: effectiveIssueKind === 'bug',
-        },
+      const res = await callAppTool('app_preview_upstream_proposal', {
+        kind: effectiveIssueKind,
+        title: `${effectiveIssueKind === 'bug' ? '[Bug]: ' : '[Feature]: '}${firstLine}`,
+        description: idea,
+        includeDiagnostics: effectiveIssueKind === 'bug',
       });
       const data = res.structuredContent as
         | { proposalPreview?: { title: string; body: string } }
@@ -2016,14 +1962,11 @@ function renderSettingsDrawer() {
     document.getElementById('btn-confirm-upstream-issue')?.addEventListener('click', async () => {
       const idea = (evolveInp?.value || evolvePromptDraft || '').trim();
       const firstLine = idea.split(/\r?\n/)[0].slice(0, 90);
-      const res = await app.callServerTool({
-        name: 'app_propose_upstream',
-        arguments: {
-          kind: effectiveIssueKind,
-          title: `${effectiveIssueKind === 'bug' ? '[Bug]: ' : '[Feature]: '}${firstLine}`,
-          description: idea,
-          includeDiagnostics: effectiveIssueKind === 'bug',
-        },
+      const res = await callAppTool('app_propose_upstream', {
+        kind: effectiveIssueKind,
+        title: `${effectiveIssueKind === 'bug' ? '[Bug]: ' : '[Feature]: '}${firstLine}`,
+        description: idea,
+        includeDiagnostics: effectiveIssueKind === 'bug',
       });
       const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
       proposalPreviewCache = null;
@@ -2036,7 +1979,7 @@ function renderSettingsDrawer() {
     });
 
     document.getElementById('btn-clear-diagnostics')?.addEventListener('click', async () => {
-      const res = await app.callServerTool({ name: 'app_clear_diagnostics', arguments: {} });
+      const res = await callAppTool('app_clear_diagnostics');
       if (res.structuredContent) {
         applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
         showToast('Cleared local diagnostic log.');
@@ -2139,6 +2082,7 @@ function renderSettingsDrawer() {
         </div>
         <div class="pg-subtitle">
           Compares variable <strong>names only</strong> in <code>${escapeHtml(ed.exampleFile || '.env.example')}</code> vs <code>${escapeHtml(ed.envFilesFound.join(', ') || '(no .env yet)')}</code>. Secret values are never read or logged.
+          ${ed.hasExample && ed.envFilesFound.length === 0 ? '<br/><em>Optional for static/preview mode — needed if your app uses a local database or API keys.</em>' : ''}
         </div>
         ${
           ed.missingKeys.length > 0
@@ -2157,7 +2101,17 @@ function renderSettingsDrawer() {
             : ''
         }
         <div class="pg-actions-row">
-          <button id="btn-refresh-env" class="pg-btn primary" type="button">Re-Scan .env Keys</button>
+          ${
+            ed.hasExample && ed.envFilesFound.length === 0
+              ? `<button id="btn-init-env" class="pg-btn primary" type="button">Create .env from ${escapeHtml(ed.exampleFile || '.env.example')}</button>
+                 <button id="btn-refresh-env" class="pg-btn" type="button">Re-Scan</button>`
+              : `<button id="btn-refresh-env" class="pg-btn primary" type="button">Re-Scan .env Keys</button>`
+          }
+          ${
+            ed.primaryEnvFileUri
+              ? `<button id="btn-open-env-file" class="pg-file-chip" type="button">Open .env ↗</button>`
+              : ''
+          }
           ${
             s.hasConfigFile && s.configFileUri
               ? `<button id="btn-open-config-file" class="pg-file-chip" type="button">.pipegravity.json ↗</button>`
@@ -2196,8 +2150,31 @@ function renderSettingsDrawer() {
     });
   });
 
+  document.getElementById('btn-init-env')?.addEventListener('click', async () => {
+    const res = await callAppTool('app_init_env');
+    const data = res.structuredContent as
+      | {
+          envInitResult?: { ok: boolean; envFileUri?: string | null; message?: string; error?: string };
+          envDoctor?: PipeGravitySnapshot['envDoctor'];
+        }
+      | undefined;
+    if (data?.envDoctor && snapshot) {
+      snapshot.envDoctor = data.envDoctor;
+      renderTopBarAndPreviewState();
+      renderSettingsDrawer();
+    }
+    showToast(data?.envInitResult?.message || data?.envInitResult?.error || 'Created .env file.');
+    if (data?.envInitResult?.envFileUri) {
+      void openWorkspaceFile(data.envInitResult.envFileUri);
+    }
+  });
+
+  document.getElementById('btn-open-env-file')?.addEventListener('click', () => {
+    if (ed.primaryEnvFileUri) void openWorkspaceFile(ed.primaryEnvFileUri);
+  });
+
   document.getElementById('btn-refresh-env')?.addEventListener('click', async () => {
-    const res = await app.callServerTool({ name: 'app_env_doctor', arguments: {} });
+    const res = await callAppTool('app_env_doctor');
     const data = res.structuredContent as { envDoctor?: PipeGravitySnapshot['envDoctor'] } | undefined;
     if (data?.envDoctor && snapshot) {
       snapshot.envDoctor = data.envDoctor;
@@ -2214,28 +2191,25 @@ function renderSettingsDrawer() {
   const saveSettings = async (exportToRepo: boolean) => {
     captureCurrentConfigSubtabInputs();
     const d = ensureSettingsDraft()!;
-    const res = await app.callServerTool({
-      name: 'app_save_settings',
-      arguments: {
-        projectName: d.projectName,
-        devCommand: d.devCommand,
-        devPort: Number(d.devPort) || 5173,
-        baseBranch: d.baseBranch || 'main',
-        stageUrl: d.stageUrl,
-        prodUrl: d.prodUrl,
-        gates: {
-          fastCheck: d.fastCheck,
-          fullVerify: d.fullVerify,
-          e2eTest: d.e2eTest,
-          deployStage: d.deployStage,
-          deployStageFast: d.deployStageFast,
-          stageE2e: d.stageE2e,
-          gitSync: d.gitSync,
-          deployProd: d.deployProd,
-          rollbackProd: d.rollbackProd,
-        },
-        exportToRepo,
+    const res = await callAppTool('app_save_settings', {
+      projectName: d.projectName,
+      devCommand: d.devCommand,
+      devPort: Number(d.devPort) || 5173,
+      baseBranch: d.baseBranch || 'main',
+      stageUrl: d.stageUrl,
+      prodUrl: d.prodUrl,
+      gates: {
+        fastCheck: d.fastCheck,
+        fullVerify: d.fullVerify,
+        e2eTest: d.e2eTest,
+        deployStage: d.deployStage,
+        deployStageFast: d.deployStageFast,
+        stageE2e: d.stageE2e,
+        gitSync: d.gitSync,
+        deployProd: d.deployProd,
+        rollbackProd: d.rollbackProd,
       },
+      exportToRepo,
     });
     if (res.structuredContent) {
       applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
@@ -2252,10 +2226,7 @@ function renderSettingsDrawer() {
     .getElementById('btn-export-config')
     ?.addEventListener('click', () => void saveSettings(true));
   document.getElementById('btn-reset-settings')?.addEventListener('click', async () => {
-    const res = await app.callServerTool({
-      name: 'app_save_settings',
-      arguments: { resetOverrides: true },
-    });
+    const res = await callAppTool('app_save_settings', { resetOverrides: true });
     if (res.structuredContent) {
       applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
       ensureSettingsDraft(true);
@@ -2267,10 +2238,7 @@ function renderSettingsDrawer() {
   const autoHealToggle = document.getElementById('toggle-auto-heal') as HTMLInputElement | null;
   autoHealToggle?.addEventListener('change', async () => {
     const enabled = Boolean(autoHealToggle.checked);
-    const res = await app.callServerTool({
-      name: 'app_save_settings',
-      arguments: { autoHeal: enabled },
-    });
+    const res = await callAppTool('app_save_settings', { autoHeal: enabled });
     if (res.structuredContent) {
       applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
     }
@@ -2283,6 +2251,13 @@ function renderSettingsDrawer() {
 }
 
 function applySnapshot(next: PipeGravitySnapshot) {
+  if (!pinnedWorkspace && next.workspace) {
+    pinnedWorkspace = next.workspace;
+  }
+  if (pinnedWorkspace && next.workspace && next.workspace !== pinnedWorkspace) {
+    return;
+  }
+
   const wasRunning = snapshot?.preview.running ?? false;
   const prevDevPort = snapshot?.preview.devPort ?? 0;
   const prevRunStatus = snapshot?.currentRun?.status;
@@ -2349,7 +2324,7 @@ function ensurePollingMode() {
 
   pollTimer = window.setInterval(async () => {
     try {
-      const res = await app.callServerTool({ name: 'app_get_status', arguments: {} });
+      const res = await callAppTool('app_get_status');
       if (res.structuredContent) {
         applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
       }
@@ -2669,12 +2644,20 @@ async function boot() {
   setupDomListeners();
 
   app.ontoolinput = ({ arguments: args }) => {
+    const argWs = typeof args?.workspacePath === 'string' ? args.workspacePath.trim() : '';
+    if (argWs) {
+      pinnedWorkspace = argWs;
+    }
     applyInitialTabParam(args?.initialTab as string | undefined);
   };
 
   app.ontoolresult = (result) => {
     if (result?.structuredContent) {
-      applySnapshot(result.structuredContent as unknown as PipeGravitySnapshot);
+      const incoming = result.structuredContent as unknown as PipeGravitySnapshot;
+      if (incoming.workspace) {
+        pinnedWorkspace = incoming.workspace;
+      }
+      applySnapshot(incoming);
     }
   };
 
@@ -2685,9 +2668,15 @@ async function boot() {
   await app.connect();
   syncHostTheme(app.getHostContext());
 
+  // Allow brief tick for host `ontoolinput` / `ontoolresult` delivery so this window locks
+  // onto its exact conversation workspace before firing any unpinned fallback status poll.
+  if (!snapshot) {
+    await new Promise((r) => window.setTimeout(r, 140));
+  }
+
   if (!snapshot) {
     try {
-      const res = await app.callServerTool({ name: 'app_get_status', arguments: {} });
+      const res = await callAppTool('app_get_status');
       if (res.structuredContent) {
         applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
       }

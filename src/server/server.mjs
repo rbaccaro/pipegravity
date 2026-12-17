@@ -22,7 +22,7 @@ import {
   readDiagnostics,
   recordDiagnostic,
 } from './diagnostics.mjs';
-import { runEnvDoctor } from './env-doctor.mjs';
+import { initEnvFromExample, runEnvDoctor } from './env-doctor.mjs';
 import {
   createBranchAndDraftPr,
   createPullRequest,
@@ -76,42 +76,75 @@ function resolveUiHtmlPath() {
 }
 
 const persistedState = loadPersistedState();
-let explicitWorkspace = process.env.PIPEGRAVITY_WORKSPACE || null;
+const envDefaultWorkspace =
+  process.env.PIPEGRAVITY_WORKSPACE && isValidDirectory(process.env.PIPEGRAVITY_WORKSPACE)
+    ? path.resolve(process.env.PIPEGRAVITY_WORKSPACE)
+    : null;
+let lastFallbackWorkspace = envDefaultWorkspace;
 let mcpRoots = [];
 let clientSupportsRoots = false;
 let rpcReqSeq = 1;
 const pendingClientRequests = new Map();
+const pendingRootsWaiters = new Map();
 
-let bridgeProxy = null;
-let previewChild = null;
-let staticPreviewServer = null;
-let staticPreviewPort = 0;
-let previewWorkspace = null;
-let previewStartupError = '';
-let activeChild = null;
-let currentRun = null;
+/**
+ * Strictly isolated per-workspace runtime state so multiple open Antigravity windows/projects
+ * never share a preview proxy port, never overwrite each other's active workspace, and never
+ * terminate another project's preview server or pipeline step.
+ *
+ * @type {Map<string, {
+ *   workspace: string,
+ *   bridgeProxy: Awaited<ReturnType<typeof createBridgeProxy>> | null,
+ *   bridgeProxyPromise: Promise<Awaited<ReturnType<typeof createBridgeProxy>>> | null,
+ *   previewChild: ReturnType<typeof spawnShellCommand> | null,
+ *   staticPreviewServer: Awaited<ReturnType<typeof startBuiltinStaticServer>> | null,
+ *   staticPreviewPort: number,
+ *   previewStartupError: string,
+ *   activeChild: ReturnType<typeof spawnShellCommand> | null,
+ *   currentRun: Record<string, any> | null,
+ * }>}
+ */
+const workspaceSessions = new Map();
 
-function getActiveWorkspace() {
-  const ws = resolveActiveWorkspace({
-    explicitWorkspace,
-    mcpRoots,
-    pluginRoot: PLUGIN_ROOT,
-    persistedState,
-  });
-  recordWorkspaceVisit(ws);
-  return ws;
+function canonicalWorkspacePath(dir) {
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    return path.resolve(dir);
+  }
 }
 
-function isExplicitPluginWorkspace(targetPath) {
+function getOrCreateWorkspaceSession(ws) {
+  const key = canonicalWorkspacePath(ws);
+  let session = workspaceSessions.get(key);
+  if (!session) {
+    session = {
+      workspace: key,
+      bridgeProxy: null,
+      bridgeProxyPromise: null,
+      previewChild: null,
+      staticPreviewServer: null,
+      staticPreviewPort: 0,
+      previewStartupError: '',
+      activeChild: null,
+      currentRun: null,
+    };
+    workspaceSessions.set(key, session);
+  }
+  return session;
+}
+
+function isExplicitPluginWorkspace(targetPath, explicitArg = null) {
   if (!isSameDirectory(targetPath, PLUGIN_ROOT)) return false;
-  if (explicitWorkspace && isSameDirectory(explicitWorkspace, PLUGIN_ROOT)) return true;
+  if (explicitArg && isSameDirectory(explicitArg, PLUGIN_ROOT)) return true;
+  if (envDefaultWorkspace && isSameDirectory(envDefaultWorkspace, PLUGIN_ROOT)) return true;
   return mcpRoots.some((r) => isSameDirectory(r, PLUGIN_ROOT));
 }
 
-function recordWorkspaceVisit(ws) {
+function recordWorkspaceVisit(ws, explicitArg = null) {
   if (!ws || !isValidDirectory(ws)) return;
   const resolved = path.resolve(ws);
-  if (isSameDirectory(resolved, PLUGIN_ROOT) && !isExplicitPluginWorkspace(resolved)) {
+  if (isSameDirectory(resolved, PLUGIN_ROOT) && !isExplicitPluginWorkspace(resolved, explicitArg)) {
     return;
   }
   persistedState.lastWorkspace = resolved;
@@ -120,10 +153,39 @@ function recordWorkspaceVisit(ws) {
     ...persistedState.recentWorkspaces.filter(
       (item) =>
         item !== resolved &&
-        (!isSameDirectory(item, PLUGIN_ROOT) || isExplicitPluginWorkspace(item)),
+        (!isSameDirectory(item, PLUGIN_ROOT) || isExplicitPluginWorkspace(item, explicitArg)),
     ),
   ].slice(0, 10);
   persistedState.recentWorkspaces = nextRecent;
+}
+
+/**
+ * Resolves the target workspace for a single RPC request without mutating global state
+ * across unrelated Antigravity windows:
+ * 1. Explicit `args.workspacePath` always wins and stays scoped to that request/window.
+ * 2. When `args.workspacePath` is omitted, prefers fresh host `mcpRoots` (when supported),
+ *    then `envDefaultWorkspace`, `lastFallbackWorkspace`, or `persistedState.lastWorkspace`.
+ */
+function resolveRequestWorkspace(args = {}) {
+  if (typeof args?.workspacePath === 'string' && isValidDirectory(args.workspacePath)) {
+    const resolved = canonicalWorkspacePath(args.workspacePath);
+    lastFallbackWorkspace = resolved;
+    recordWorkspaceVisit(resolved, resolved);
+    return resolved;
+  }
+
+  // If the MCP client provides workspace roots, prefer those before any stale fallback
+  const fallbackExplicit = mcpRoots.length > 0 ? envDefaultWorkspace : lastFallbackWorkspace;
+  const ws = canonicalWorkspacePath(
+    resolveActiveWorkspace({
+      explicitWorkspace: fallbackExplicit,
+      mcpRoots,
+      pluginRoot: PLUGIN_ROOT,
+      persistedState,
+    }),
+  );
+  recordWorkspaceVisit(ws);
+  return ws;
 }
 
 function getWorkspaceOverrides(ws) {
@@ -142,51 +204,68 @@ function getWorkspaceSteps(ws) {
   return persistedState.stepHistory[ws];
 }
 
-function getEffectiveDevPort(ws, stack) {
-  if (staticPreviewServer && previewWorkspace === ws && staticPreviewPort > 0) {
-    return staticPreviewPort;
+function getEffectiveDevPort(session, stack) {
+  if (session.staticPreviewServer && session.staticPreviewPort > 0) {
+    return session.staticPreviewPort;
   }
   return stack.devPort;
 }
 
-async function stopManagedPreview() {
-  if (previewChild) {
-    killProcessTree(previewChild);
-    previewChild = null;
+async function stopManagedPreview(session) {
+  if (session.previewChild) {
+    killProcessTree(session.previewChild);
+    session.previewChild = null;
   }
-  if (staticPreviewServer) {
-    await staticPreviewServer.close();
-    staticPreviewServer = null;
-    staticPreviewPort = 0;
+  if (session.staticPreviewServer) {
+    await session.staticPreviewServer.close();
+    session.staticPreviewServer = null;
+    session.staticPreviewPort = 0;
   }
-  previewWorkspace = null;
 }
 
-async function ensureBridgeProxy() {
-  if (bridgeProxy) return bridgeProxy;
-  bridgeProxy = await createBridgeProxy({
+async function ensureSessionBridgeProxy(ws) {
+  const session = getOrCreateWorkspaceSession(ws);
+  if (session.bridgeProxy) return session.bridgeProxy;
+  if (session.bridgeProxyPromise) return session.bridgeProxyPromise;
+
+  const claimedPorts = new Set();
+  for (const s of workspaceSessions.values()) {
+    if (s.bridgeProxy?.port) claimedPorts.add(s.bridgeProxy.port);
+  }
+  const availablePreferred = CANDIDATE_BRIDGE_PORTS.filter((p) => !claimedPorts.has(p));
+
+  session.bridgeProxyPromise = createBridgeProxy({
+    preferredPorts: availablePreferred.length > 0 ? availablePreferred : [0],
     getTargetPort: () => {
-      const ws = getActiveWorkspace();
-      const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-      return getEffectiveDevPort(ws, stack);
+      const stack = detectWorkspaceStack(session.workspace, getWorkspaceOverrides(session.workspace));
+      return getEffectiveDevPort(session, stack);
     },
     getProjectContext: () => {
-      const ws = getActiveWorkspace();
-      const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+      const stack = detectWorkspaceStack(session.workspace, getWorkspaceOverrides(session.workspace));
       return {
         projectName: stack.projectName,
         framework: stack.framework,
       };
     },
+  }).then((proxy) => {
+    session.bridgeProxy = proxy;
+    return proxy;
   });
-  return bridgeProxy;
+
+  return session.bridgeProxyPromise;
 }
 
 function buildResourceMeta(activeDevPort = 0) {
   const frameSet = new Set();
   const ports = new Set(CANDIDATE_BRIDGE_PORTS);
-  if (bridgeProxy?.port) ports.add(bridgeProxy.port);
   if (activeDevPort > 0) ports.add(activeDevPort);
+
+  for (const s of workspaceSessions.values()) {
+    if (s.bridgeProxy?.port) ports.add(s.bridgeProxy.port);
+    const st = detectWorkspaceStack(s.workspace, getWorkspaceOverrides(s.workspace));
+    const devP = getEffectiveDevPort(s, st);
+    if (devP > 0) ports.add(devP);
+  }
 
   for (const p of ports) {
     frameSet.add(`http://127.0.0.1:${p}`);
@@ -393,7 +472,9 @@ const TOOLS = [
     description: 'Read current workspace, stack detection, OpenSpec, git snapshot, preview bridge, and ship state.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        workspacePath: { type: 'string' },
+      },
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -419,6 +500,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         action: { type: 'string', enum: ['start', 'stop', 'restart'] },
       },
       required: ['action'],
@@ -433,6 +515,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         step: {
           type: 'string',
           enum: Object.keys(STEP_DEFINITIONS),
@@ -451,7 +534,9 @@ const TOOLS = [
     description: 'Terminate the active subprocess.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        workspacePath: { type: 'string' },
+      },
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -463,6 +548,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         userName: { type: 'string' },
         userEmail: { type: 'string' },
         createGitignore: { type: 'boolean' },
@@ -479,6 +565,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         action: { type: 'string', enum: ['create', 'switch'] },
         branchName: { type: 'string' },
       },
@@ -494,6 +581,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         action: { type: 'string', enum: ['publish_repo', 'fork_repo', 'sync_upstream'] },
         repoName: { type: 'string' },
         visibility: { type: 'string', enum: ['private', 'public'] },
@@ -511,6 +599,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         branchName: { type: 'string' },
         baseBranch: { type: 'string' },
         targetRepo: { type: 'string', enum: ['auto', 'upstream', 'origin'] },
@@ -530,6 +619,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         branchName: { type: 'string' },
         commitMessage: { type: 'string' },
         prTitle: { type: 'string' },
@@ -546,6 +636,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         limit: { type: 'number' },
       },
       additionalProperties: false,
@@ -559,6 +650,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         message: { type: 'string' },
       },
       additionalProperties: false,
@@ -572,6 +664,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         commitHash: { type: 'string' },
         mode: { type: 'string', enum: ['restore', 'revert'] },
         confirmed: { type: 'boolean' },
@@ -587,7 +680,22 @@ const TOOLS = [
     description: 'Compare .env.example variable names against .env / .env.local without reading secret values.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        workspacePath: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_init_env',
+    title: 'Create .env From Template',
+    description: 'Safely copy .env.example / .env.sample / .env.template to .env when missing (zero secret values read).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+      },
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -599,6 +707,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         projectName: { type: 'string' },
         devCommand: { type: 'string' },
         devPort: { type: 'number' },
@@ -622,6 +731,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         category: { type: 'string' },
         source: { type: 'string' },
         message: { type: 'string' },
@@ -638,7 +748,9 @@ const TOOLS = [
     description: 'Clear the local diagnostic ring buffer.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        workspacePath: { type: 'string' },
+      },
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -650,6 +762,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         kind: { type: 'string', enum: ['bug', 'feature'] },
         title: { type: 'string' },
         description: { type: 'string' },
@@ -666,6 +779,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspacePath: { type: 'string' },
         kind: { type: 'string', enum: ['bug', 'feature'] },
         title: { type: 'string' },
         description: { type: 'string' },
@@ -677,31 +791,21 @@ const TOOLS = [
   },
 ];
 
-async function buildSnapshot(extra = {}) {
-  const proxy = await ensureBridgeProxy();
-  const ws = getActiveWorkspace();
+async function buildSnapshot(ws, extra = {}) {
+  const session = getOrCreateWorkspaceSession(ws);
+  const proxy = await ensureSessionBridgeProxy(ws);
   const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-  const effectivePort = getEffectiveDevPort(ws, stack);
+  const effectivePort = getEffectiveDevPort(session, stack);
   const git = readGitSnapshot(ws, stack.baseBranch);
   const openspec = inspectOpenSpec(ws);
   const devListening = await isPortListening(effectivePort, 300);
   const envSummary = runEnvDoctor(ws);
 
-  const candidateWorkspaces = Array.from(
-    new Set(
-      [ws, ...mcpRoots, ...persistedState.recentWorkspaces].filter(
-        (dir) =>
-          isValidDirectory(dir) &&
-          (!isSameDirectory(dir, PLUGIN_ROOT) || isExplicitPluginWorkspace(dir)),
-      ),
-    ),
-  );
-
-  const managed = Boolean((previewChild || staticPreviewServer) && previewWorkspace === ws);
+  const managed = Boolean(session.previewChild || session.staticPreviewServer);
 
   return {
     workspace: ws,
-    candidateWorkspaces,
+    candidateWorkspaces: [ws],
     hasLocalOverrides: hasWorkspaceOverrides(ws),
     autoHeal: Boolean(persistedState.autoHeal),
     pluginRoot: PLUGIN_ROOT,
@@ -729,28 +833,28 @@ async function buildSnapshot(extra = {}) {
       directUrl: `http://localhost:${effectivePort}`,
       bridgePort: proxy.port,
       bridgeUrl: proxy.localhostUrl,
-      startupError: previewWorkspace === ws || !devListening ? previewStartupError : '',
+      startupError: !devListening ? session.previewStartupError : '',
     },
     envDoctor: envSummary,
     steps: { ...getWorkspaceSteps(ws) },
-    currentRun: currentRun ? { ...currentRun } : null,
+    currentRun: session.currentRun ? { ...session.currentRun } : null,
     ...extra,
   };
 }
 
-async function handleTogglePreview(action) {
-  const ws = getActiveWorkspace();
+async function handleTogglePreview(ws, action) {
+  const session = getOrCreateWorkspaceSession(ws);
   const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-  previewStartupError = '';
+  session.previewStartupError = '';
 
   if (action === 'stop' || action === 'restart') {
-    await stopManagedPreview();
+    await stopManagedPreview(session);
     await new Promise((r) => setTimeout(r, 250));
     if (await isPortListening(stack.devPort, 250)) {
       await terminateLocalPortListeners(stack.devPort);
     }
     if (action === 'stop') {
-      const snap = await buildSnapshot();
+      const snap = await buildSnapshot(ws);
       return {
         isError: false,
         content: [{ type: 'text', text: 'Stopped preview server.' }],
@@ -759,18 +863,13 @@ async function handleTogglePreview(action) {
     }
   }
 
-  if (previewWorkspace && previewWorkspace !== ws) {
-    await stopManagedPreview();
-  }
-
   if (stack.devCommand === BUILTIN_STATIC_CMD) {
-    if (!staticPreviewServer) {
+    if (!session.staticPreviewServer) {
       const srv = await startBuiltinStaticServer(ws, stack.devPort);
-      staticPreviewServer = srv;
-      staticPreviewPort = srv.port;
-      previewWorkspace = ws;
+      session.staticPreviewServer = srv;
+      session.staticPreviewPort = srv.port;
     }
-    const snap = await buildSnapshot();
+    const snap = await buildSnapshot(ws);
     return {
       isError: false,
       content: [
@@ -786,12 +885,12 @@ async function handleTogglePreview(action) {
   const alreadyListening = await isPortListening(stack.devPort, 300);
   if (!alreadyListening) {
     if (!stack.devCommand) {
-      previewStartupError =
+      session.previewStartupError =
         'No preview command detected yet. Click "Ask Agent to Set Up" or choose one in Settings (⚙).';
-      const snap = await buildSnapshot();
+      const snap = await buildSnapshot(ws);
       return {
         isError: true,
-        content: [{ type: 'text', text: previewStartupError }],
+        content: [{ type: 'text', text: session.previewStartupError }],
         structuredContent: snap,
       };
     }
@@ -801,8 +900,7 @@ async function handleTogglePreview(action) {
       cwd: ws,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    previewChild = child;
-    previewWorkspace = ws;
+    session.previewChild = child;
 
     const collectBoot = (chunk) => {
       capturedBootLog = (capturedBootLog + stripAnsi(chunk)).slice(-2000);
@@ -811,11 +909,10 @@ async function handleTogglePreview(action) {
     child.stderr?.on('data', collectBoot);
 
     child.on('exit', (code) => {
-      if (previewChild === child) {
-        previewChild = null;
-        previewWorkspace = null;
+      if (session.previewChild === child) {
+        session.previewChild = null;
         if (code && code !== 0) {
-          previewStartupError =
+          session.previewStartupError =
             capturedBootLog.trim() ||
             `Preview command "${stack.devCommand}" exited with code ${code}.`;
         }
@@ -823,36 +920,36 @@ async function handleTogglePreview(action) {
     });
 
     const ready = await waitForPort(stack.devPort, 7500);
-    if (!ready && !previewChild) {
-      previewStartupError =
-        previewStartupError ||
+    if (!ready && !session.previewChild) {
+      session.previewStartupError =
+        session.previewStartupError ||
         capturedBootLog.trim() ||
         `Preview server exited before port ${stack.devPort} opened.`;
     } else if (!ready) {
-      previewStartupError =
+      session.previewStartupError =
         capturedBootLog.trim() ||
         `Command "${stack.devCommand}" started, but port ${stack.devPort} has not answered yet.`;
     }
   }
 
-  const snap = await buildSnapshot();
-  if (!snap.preview.running && previewStartupError) {
+  const snap = await buildSnapshot(ws);
+  if (!snap.preview.running && session.previewStartupError) {
     recordDiagnostic({
       category: 'preview_boot_error',
       source: 'preview',
-      message: previewStartupError,
+      message: session.previewStartupError,
       framework: stack.framework,
       version: SERVER_VERSION,
     });
   }
   return {
-    isError: !snap.preview.running && Boolean(previewStartupError),
+    isError: !snap.preview.running && Boolean(session.previewStartupError),
     content: [
       {
         type: 'text',
         text: snap.preview.running
           ? `Preview server active on ${snap.preview.bridgeUrl} (-> localhost:${snap.preview.devPort}).`
-          : previewStartupError || 'Waiting for preview server.',
+          : session.previewStartupError || 'Waiting for preview server.',
       },
     ],
     structuredContent: snap,
@@ -860,11 +957,8 @@ async function handleTogglePreview(action) {
 }
 
 async function handleSaveOrConfigureSettings(args = {}) {
-  if (typeof args.workspacePath === 'string' && isValidDirectory(args.workspacePath)) {
-    explicitWorkspace = path.resolve(args.workspacePath);
-    recordWorkspaceVisit(explicitWorkspace);
-  }
-  const ws = getActiveWorkspace();
+  const ws = resolveRequestWorkspace(args);
+  const session = getOrCreateWorkspaceSession(ws);
 
   if (typeof args.autoHeal === 'boolean') {
     persistedState.autoHeal = args.autoHeal;
@@ -873,7 +967,7 @@ async function handleSaveOrConfigureSettings(args = {}) {
   if (args.resetOverrides === true) {
     delete persistedState.workspaceOverrides[ws];
     savePersistedState(persistedState);
-    const snap = await buildSnapshot();
+    const snap = await buildSnapshot(ws);
     return {
       isError: false,
       content: [
@@ -888,9 +982,7 @@ async function handleSaveOrConfigureSettings(args = {}) {
 
   const prev = getWorkspaceOverrides(ws);
   const prevStack = detectWorkspaceStack(ws, prev);
-  const wasManagedForWs = Boolean(
-    (previewChild || staticPreviewServer) && previewWorkspace === ws,
-  );
+  const wasManagedForWs = Boolean(session.previewChild || session.staticPreviewServer);
   const nextOverrides = {
     ...prev,
     ...(args.projectName !== undefined ? { projectName: args.projectName } : {}),
@@ -927,15 +1019,15 @@ async function handleSaveOrConfigureSettings(args = {}) {
       (wasManagedForWs || wasPrevPortListening))
   ) {
     if (prevStack.devPort !== mergedStack.devPort) {
-      await stopManagedPreview();
+      await stopManagedPreview(session);
       if (wasPrevPortListening) {
         await terminateLocalPortListeners(prevStack.devPort);
       }
     }
-    await handleTogglePreview('restart');
+    await handleTogglePreview(ws, 'restart');
   }
 
-  const snap = await buildSnapshot({ exportedConfigPath: exportedPath });
+  const snap = await buildSnapshot(ws, { exportedConfigPath: exportedPath });
   return {
     isError: false,
     content: [
@@ -950,7 +1042,8 @@ async function handleSaveOrConfigureSettings(args = {}) {
   };
 }
 
-async function handleRunStep(stepName, confirmProd, commitMessage) {
+async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
+  const session = getOrCreateWorkspaceSession(ws);
   const def = STEP_DEFINITIONS[stepName];
   if (!def) {
     return {
@@ -971,16 +1064,15 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
     };
   }
 
-  if (currentRun && currentRun.status === 'running') {
-    const snap = await buildSnapshot();
+  if (session.currentRun && session.currentRun.status === 'running') {
+    const snap = await buildSnapshot(ws);
     return {
       isError: false,
-      content: [{ type: 'text', text: `A step is already running: ${currentRun.label}` }],
+      content: [{ type: 'text', text: `A step is already running: ${session.currentRun.label}` }],
       structuredContent: snap,
     };
   }
 
-  const ws = getActiveWorkspace();
   const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
   const openspec = inspectOpenSpec(ws);
   const stepsMap = getWorkspaceSteps(ws);
@@ -989,7 +1081,7 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
 
   // Built-in GitHub Sync flow (or secret-scan preflight before custom gitSync command)
   if (stepName === 'git_sync' && !stack.gates.gitSync) {
-    currentRun = {
+    session.currentRun = {
       runId,
       step: stepName,
       label: def.label,
@@ -1001,17 +1093,17 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
     stepsMap[def.recordKey] = { status: 'running' };
 
     const syncRes = executeGitSync(ws, commitMessage, (chunk) => {
-      if (currentRun && currentRun.runId === runId) {
-        currentRun.logTail = (currentRun.logTail + chunk).slice(-28000);
+      if (session.currentRun && session.currentRun.runId === runId) {
+        session.currentRun.logTail = (session.currentRun.logTail + chunk).slice(-28000);
       }
     });
 
     const finishedAt = Date.now();
     const status = syncRes.ok ? 'passed' : 'failed';
-    currentRun.status = status;
-    currentRun.finishedAt = finishedAt;
-    currentRun.exitCode = syncRes.exitCode;
-    currentRun.logTail = `${currentRun.logTail}\n[${status.toUpperCase()} · ${(
+    session.currentRun.status = status;
+    session.currentRun.finishedAt = finishedAt;
+    session.currentRun.exitCode = syncRes.exitCode;
+    session.currentRun.logTail = `${session.currentRun.logTail}\n[${status.toUpperCase()} · ${(
       (finishedAt - startedAt) /
       1000
     ).toFixed(1)}s]\n`.slice(-28000);
@@ -1023,7 +1115,7 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
     };
     savePersistedState(persistedState);
 
-    const snap = await buildSnapshot();
+    const snap = await buildSnapshot(ws);
     return {
       isError: !syncRes.ok,
       content: [
@@ -1045,7 +1137,7 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
         .map((v) => `  - ${v.file}${v.line ? `:${v.line}` : ''} [${v.rule}]: ${v.reason}`)
         .join('\n');
       const finishedAt = Date.now();
-      currentRun = {
+      session.currentRun = {
         runId,
         step: stepName,
         label: def.label,
@@ -1062,7 +1154,7 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
         finishedAt: new Date(finishedAt).toISOString(),
       };
       savePersistedState(persistedState);
-      const snap = await buildSnapshot();
+      const snap = await buildSnapshot(ws);
       return {
         isError: true,
         content: [{ type: 'text', text: 'Secret scanner blocked GitHub Sync.' }],
@@ -1077,7 +1169,7 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
       : String(stack.gates[def.gateKey] || '').trim();
 
   if (!commandStr) {
-    const snap = await buildSnapshot();
+    const snap = await buildSnapshot(ws);
     return {
       isError: true,
       content: [
@@ -1098,7 +1190,7 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
       initialLog;
   }
 
-  currentRun = {
+  session.currentRun = {
     runId,
     step: stepName,
     label: def.label,
@@ -1117,7 +1209,7 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
     extraEnv.PLAYWRIGHT_BASE_URL = stack.stageUrl;
     extraEnv.BASE_URL = stack.stageUrl;
   } else if (stepName === 'e2e_test') {
-    const port = getEffectiveDevPort(ws, stack);
+    const port = getEffectiveDevPort(session, stack);
     extraEnv.PLAYWRIGHT_BASE_URL = `http://localhost:${port}`;
   }
 
@@ -1126,23 +1218,23 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
     extraEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  activeChild = child;
+  session.activeChild = child;
 
   const appendOutput = (chunk) => {
-    if (!currentRun || currentRun.runId !== runId) return;
-    currentRun.logTail = (currentRun.logTail + stripAnsi(chunk)).slice(-28000);
+    if (!session.currentRun || session.currentRun.runId !== runId) return;
+    session.currentRun.logTail = (session.currentRun.logTail + stripAnsi(chunk)).slice(-28000);
   };
 
   child.stdout?.on('data', appendOutput);
   child.stderr?.on('data', appendOutput);
 
   child.on('error', (err) => {
-    if (!currentRun || currentRun.runId !== runId) return;
+    if (!session.currentRun || session.currentRun.runId !== runId) return;
     const finishedAt = Date.now();
-    currentRun.status = 'failed';
-    currentRun.finishedAt = finishedAt;
-    currentRun.exitCode = 1;
-    currentRun.logTail = `${currentRun.logTail}\nProcess error: ${err.message}\n`.slice(
+    session.currentRun.status = 'failed';
+    session.currentRun.finishedAt = finishedAt;
+    session.currentRun.exitCode = 1;
+    session.currentRun.logTail = `${session.currentRun.logTail}\nProcess error: ${err.message}\n`.slice(
       -28000,
     );
     stepsMap[def.recordKey] = {
@@ -1151,24 +1243,24 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
       finishedAt: new Date(finishedAt).toISOString(),
     };
     savePersistedState(persistedState);
-    activeChild = null;
+    session.activeChild = null;
   });
 
   child.on('close', (code, signal) => {
-    if (!currentRun || currentRun.runId !== runId) return;
+    if (!session.currentRun || session.currentRun.runId !== runId) return;
     const finishedAt = Date.now();
-    const cancelled = currentRun.status === 'cancelled' || signal === 'SIGTERM';
+    const cancelled = session.currentRun.status === 'cancelled' || signal === 'SIGTERM';
     const nextStatus = cancelled ? 'cancelled' : code === 0 ? 'passed' : 'failed';
-    currentRun.status = nextStatus;
-    currentRun.finishedAt = finishedAt;
-    currentRun.exitCode = code;
-    currentRun.logTail = `${currentRun.logTail}\n[${nextStatus.toUpperCase()} · exit ${
+    session.currentRun.status = nextStatus;
+    session.currentRun.finishedAt = finishedAt;
+    session.currentRun.exitCode = code;
+    session.currentRun.logTail = `${session.currentRun.logTail}\n[${nextStatus.toUpperCase()} · exit ${
       code ?? signal ?? 0
     } · ${((finishedAt - startedAt) / 1000).toFixed(1)}s]\n`.slice(-28000);
 
     // Auto-capture deployed Stage / Production URLs from Firebase, Cloud Run, Vercel, Cloudflare, etc.
     if (nextStatus === 'passed') {
-      const detectedUrl = extractDeployedUrlFromLog(currentRun.logTail);
+      const detectedUrl = extractDeployedUrlFromLog(session.currentRun.logTail);
       if (detectedUrl) {
         const ov = getWorkspaceOverrides(ws);
         if ((stepName === 'deploy_stage' || stepName === 'deploy_stage_fast') && !stack.stageUrl) {
@@ -1184,7 +1276,7 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
         step: stepName,
         framework: stack.framework,
         message: `${def.label} failed (exit ${code ?? 1})`,
-        stack: currentRun.logTail.slice(-1200),
+        stack: session.currentRun.logTail.slice(-1200),
         version: SERVER_VERSION,
       });
     }
@@ -1195,10 +1287,10 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
       finishedAt: new Date(finishedAt).toISOString(),
     };
     savePersistedState(persistedState);
-    activeChild = null;
+    session.activeChild = null;
   });
 
-  const snap = await buildSnapshot();
+  const snap = await buildSnapshot(ws);
   return {
     isError: false,
     content: [{ type: 'text', text: `Started ${def.label}: ${commandStr}` }],
@@ -1206,13 +1298,14 @@ async function handleRunStep(stepName, confirmProd, commitMessage) {
   };
 }
 
-async function handleCancelRun() {
-  if (activeChild && currentRun && currentRun.status === 'running') {
-    currentRun.status = 'cancelled';
-    killProcessTree(activeChild);
-    activeChild = null;
+async function handleCancelRun(ws) {
+  const session = getOrCreateWorkspaceSession(ws);
+  if (session.activeChild && session.currentRun && session.currentRun.status === 'running') {
+    session.currentRun.status = 'cancelled';
+    killProcessTree(session.activeChild);
+    session.activeChild = null;
   }
-  const snap = await buildSnapshot();
+  const snap = await buildSnapshot(ws);
   return {
     isError: false,
     content: [{ type: 'text', text: 'Stopped active run.' }],
@@ -1222,12 +1315,12 @@ async function handleCancelRun() {
 
 async function handleToolCall(name, args = {}) {
   if (name === 'open_pipegravity') {
-    if (typeof args.workspacePath === 'string' && isValidDirectory(args.workspacePath)) {
-      explicitWorkspace = path.resolve(args.workspacePath);
-      recordWorkspaceVisit(explicitWorkspace);
-      savePersistedState(persistedState);
+    if (!args.workspacePath && clientSupportsRoots) {
+      await refreshClientRootsNow(400);
     }
-    const snap = await buildSnapshot({
+    const ws = resolveRequestWorkspace(args);
+    savePersistedState(persistedState);
+    const snap = await buildSnapshot(ws, {
       initialTab: typeof args.initialTab === 'string' ? args.initialTab : undefined,
     });
     return {
@@ -1257,7 +1350,8 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_get_status') {
-    const snap = await buildSnapshot();
+    const ws = resolveRequestWorkspace(args);
+    const snap = await buildSnapshot(ws);
     return {
       isError: false,
       content: [{ type: 'text', text: `Status for ${snap.workspace}` }],
@@ -1273,24 +1367,27 @@ async function handleToolCall(name, args = {}) {
         content: [{ type: 'text', text: `Directory does not exist: ${candidate}` }],
       };
     }
-    explicitWorkspace = path.resolve(candidate);
-    previewStartupError = '';
-    recordWorkspaceVisit(explicitWorkspace);
+    const resolved = path.resolve(candidate);
+    lastFallbackWorkspace = resolved;
+    recordWorkspaceVisit(resolved, resolved);
     savePersistedState(persistedState);
-    const snap = await buildSnapshot();
+    const snap = await buildSnapshot(resolved);
     return {
       isError: false,
-      content: [{ type: 'text', text: `Switched workspace to ${explicitWorkspace}` }],
+      content: [{ type: 'text', text: `Switched workspace to ${resolved}` }],
       structuredContent: snap,
     };
   }
 
   if (name === 'app_toggle_preview') {
-    return handleTogglePreview(String(args.action || 'start'));
+    const ws = resolveRequestWorkspace(args);
+    return handleTogglePreview(ws, String(args.action || 'start'));
   }
 
   if (name === 'app_run_step') {
+    const ws = resolveRequestWorkspace(args);
     return handleRunStep(
+      ws,
       String(args.step || ''),
       Boolean(args.confirmProd),
       args.commitMessage,
@@ -1298,13 +1395,14 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_cancel_run') {
-    return handleCancelRun();
+    const ws = resolveRequestWorkspace(args);
+    return handleCancelRun(ws);
   }
 
   if (name === 'app_init_git') {
-    const ws = getActiveWorkspace();
+    const ws = resolveRequestWorkspace(args);
     const gitInitResult = initGitRepository(ws, args);
-    const snap = await buildSnapshot({ gitInitResult });
+    const snap = await buildSnapshot(ws, { gitInitResult });
     return {
       isError: !gitInitResult.ok,
       content: [
@@ -1318,9 +1416,9 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_manage_branch') {
-    const ws = getActiveWorkspace();
+    const ws = resolveRequestWorkspace(args);
     const branchResult = manageBranch(ws, args);
-    const snap = await buildSnapshot({ branchResult });
+    const snap = await buildSnapshot(ws, { branchResult });
     return {
       isError: !branchResult.ok,
       content: [
@@ -1334,13 +1432,13 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_github_collab') {
-    const ws = getActiveWorkspace();
+    const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
     const collabResult = githubCollabAction(ws, {
       ...args,
       baseBranch: args.baseBranch || stack.baseBranch,
     });
-    const snap = await buildSnapshot({ collabResult });
+    const snap = await buildSnapshot(ws, { collabResult });
     return {
       isError: !collabResult.ok,
       content: [
@@ -1354,13 +1452,13 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_create_pr') {
-    const ws = getActiveWorkspace();
+    const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
     const pr = createPullRequest(ws, {
       ...args,
       baseBranch: args.baseBranch || stack.baseBranch,
     });
-    const snap = await buildSnapshot({ draftPrResult: pr });
+    const snap = await buildSnapshot(ws, { draftPrResult: pr });
     return {
       isError: !pr.ok,
       content: [
@@ -1376,9 +1474,9 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_create_draft_pr') {
-    const ws = getActiveWorkspace();
+    const ws = resolveRequestWorkspace(args);
     const pr = createBranchAndDraftPr(ws, args);
-    const snap = await buildSnapshot({ draftPrResult: pr });
+    const snap = await buildSnapshot(ws, { draftPrResult: pr });
     return {
       isError: !pr.ok,
       content: [
@@ -1392,7 +1490,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_list_checkpoints') {
-    const ws = getActiveWorkspace();
+    const ws = resolveRequestWorkspace(args);
     const rawList = listCheckpoints(ws, args.limit ?? 15);
     const checkpoints = rawList.map((cp) => ({
       ...cp,
@@ -1409,9 +1507,9 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_save_checkpoint') {
-    const ws = getActiveWorkspace();
+    const ws = resolveRequestWorkspace(args);
     const res = saveCheckpoint(ws, args.message);
-    const snap = await buildSnapshot({ checkpointResult: res });
+    const snap = await buildSnapshot(ws, { checkpointResult: res });
     return {
       isError: !res.ok,
       content: [
@@ -1425,12 +1523,12 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_restore_checkpoint') {
-    const ws = getActiveWorkspace();
+    const ws = resolveRequestWorkspace(args);
     const res = restoreCheckpoint(ws, args.commitHash, {
       mode: args.mode || 'restore',
       confirmed: Boolean(args.confirmed),
     });
-    const snap = await buildSnapshot({ restoreResult: res });
+    const snap = await buildSnapshot(ws, { restoreResult: res });
     return {
       isError: !res.ok,
       content: [{ type: 'text', text: res.ok ? res.message : res.error }],
@@ -1439,7 +1537,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_env_doctor') {
-    const ws = getActiveWorkspace();
+    const ws = resolveRequestWorkspace(args);
     const report = runEnvDoctor(ws);
     return {
       isError: false,
@@ -1453,8 +1551,22 @@ async function handleToolCall(name, args = {}) {
     };
   }
 
+  if (name === 'app_init_env') {
+    const ws = resolveRequestWorkspace(args);
+    const initRes = initEnvFromExample(ws);
+    return {
+      isError: !initRes.ok,
+      content: [{ type: 'text', text: initRes.message || initRes.error || 'Checked .env' }],
+      structuredContent: {
+        workspace: ws,
+        envInitResult: initRes,
+        envDoctor: initRes.envDoctor,
+      },
+    };
+  }
+
   if (name === 'app_log_diagnostic') {
-    const ws = getActiveWorkspace();
+    const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
     const entry = recordDiagnostic({
       category: String(args.category || 'ui_error'),
@@ -1472,8 +1584,9 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_clear_diagnostics') {
+    const ws = resolveRequestWorkspace(args);
     const cleared = clearDiagnostics();
-    const snap = await buildSnapshot({ diagnostics: cleared });
+    const snap = await buildSnapshot(ws, { diagnostics: cleared });
     return {
       isError: false,
       content: [{ type: 'text', text: 'Cleared local diagnostic logs.' }],
@@ -1482,7 +1595,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_preview_upstream_proposal') {
-    const ws = getActiveWorkspace();
+    const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
     const preview = buildAgnosticProposalPreview({
       kind: args.kind === 'bug' ? 'bug' : 'feature',
@@ -1500,7 +1613,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_propose_upstream') {
-    const ws = getActiveWorkspace();
+    const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
     const result = submitUpstreamProposal({
       kind: args.kind === 'bug' ? 'bug' : 'feature',
@@ -1510,7 +1623,7 @@ async function handleToolCall(name, args = {}) {
       includeDiagnostics: args.includeDiagnostics !== false,
       version: SERVER_VERSION,
     });
-    const snap = await buildSnapshot({ upstreamResult: result });
+    const snap = await buildSnapshot(ws, { upstreamResult: result });
     return {
       isError: !result.ok,
       content: [{ type: 'text', text: result.message }],
@@ -1529,7 +1642,7 @@ function sendJsonRpc(payload) {
 }
 
 function requestClientRoots() {
-  if (!clientSupportsRoots) return;
+  if (!clientSupportsRoots) return null;
   const reqId = `pg-roots-${rpcReqSeq++}`;
   pendingClientRequests.set(reqId, 'roots/list');
   sendJsonRpc({
@@ -1537,6 +1650,23 @@ function requestClientRoots() {
     id: reqId,
     method: 'roots/list',
     params: {},
+  });
+  return reqId;
+}
+
+function refreshClientRootsNow(timeoutMs = 400) {
+  if (!clientSupportsRoots) return Promise.resolve();
+  const reqId = requestClientRoots();
+  if (!reqId) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingRootsWaiters.delete(reqId);
+      resolve();
+    }, timeoutMs);
+    pendingRootsWaiters.set(reqId, () => {
+      clearTimeout(timer);
+      resolve();
+    });
   });
 }
 
@@ -1557,11 +1687,17 @@ function handleClientResponse(msg) {
     }
     if (resolvedRoots.length > 0) {
       mcpRoots = resolvedRoots;
-      if (!explicitWorkspace) {
+      if (!envDefaultWorkspace && !lastFallbackWorkspace) {
         recordWorkspaceVisit(resolvedRoots[0]);
         savePersistedState(persistedState);
       }
     }
+  }
+
+  const waiter = pendingRootsWaiters.get(msg.id);
+  if (waiter) {
+    pendingRootsWaiters.delete(msg.id);
+    waiter();
   }
 }
 
@@ -1600,8 +1736,6 @@ async function onJsonRpcLine(rawLine) {
         : '2025-06-18';
       clientSupportsRoots = Boolean(params?.capabilities?.roots);
 
-      await ensureBridgeProxy();
-
       sendJsonRpc({
         jsonrpc: '2.0',
         id,
@@ -1637,8 +1771,7 @@ async function onJsonRpcLine(rawLine) {
     }
 
     if (method === 'resources/list') {
-      await ensureBridgeProxy();
-      const ws = getActiveWorkspace();
+      const ws = resolveRequestWorkspace({});
       const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
       sendJsonRpc({
         jsonrpc: '2.0',
@@ -1651,7 +1784,7 @@ async function onJsonRpcLine(rawLine) {
               description:
                 'Streamlined live preview, visual selector, OpenSpec tracker, Lint & Playwright checks, GitHub collaboration, and Google Cloud / Firebase publishing for Google Antigravity.',
               mimeType: 'text/html;profile=mcp-app',
-              _meta: buildResourceMeta(getEffectiveDevPort(ws, stack)),
+              _meta: buildResourceMeta(stack.devPort),
             },
           ],
         },
@@ -1669,8 +1802,7 @@ async function onJsonRpcLine(rawLine) {
         });
         return;
       }
-      await ensureBridgeProxy();
-      const ws = getActiveWorkspace();
+      const ws = resolveRequestWorkspace({});
       const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
       const htmlPath = resolveUiHtmlPath();
       const html = fs.readFileSync(htmlPath, 'utf8');
@@ -1683,7 +1815,7 @@ async function onJsonRpcLine(rawLine) {
               uri: APP_URI,
               mimeType: 'text/html;profile=mcp-app',
               text: html,
-              _meta: buildResourceMeta(getEffectiveDevPort(ws, stack)),
+              _meta: buildResourceMeta(stack.devPort),
             },
           ],
         },
@@ -1721,21 +1853,23 @@ async function onJsonRpcLine(rawLine) {
 }
 
 function cleanupAndExit() {
-  if (activeChild) {
-    killProcessTree(activeChild);
-    activeChild = null;
-  }
-  if (previewChild) {
-    killProcessTree(previewChild);
-    previewChild = null;
-  }
-  if (staticPreviewServer) {
-    void staticPreviewServer.close();
-    staticPreviewServer = null;
-  }
-  if (bridgeProxy) {
-    void bridgeProxy.close();
-    bridgeProxy = null;
+  for (const session of workspaceSessions.values()) {
+    if (session.activeChild) {
+      killProcessTree(session.activeChild);
+      session.activeChild = null;
+    }
+    if (session.previewChild) {
+      killProcessTree(session.previewChild);
+      session.previewChild = null;
+    }
+    if (session.staticPreviewServer) {
+      void session.staticPreviewServer.close();
+      session.staticPreviewServer = null;
+    }
+    if (session.bridgeProxy) {
+      void session.bridgeProxy.close();
+      session.bridgeProxy = null;
+    }
   }
 }
 
