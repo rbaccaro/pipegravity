@@ -30,6 +30,12 @@ PipeGravity (`pipegravity_pipegravity`) embeds a streamlined visual **`Preview`*
 2. **Chat-Driven Configuration (`configure_pipegravity`) + Manual Editability:**
    - Call `configure_pipegravity` whenever the user asks in chat to change preview commands/ports, default base branches, Lint/Playwright/Deploy commands (`gates.fastCheck`, `gates.fullVerify`, `gates.e2eTest`, `gates.deployStage`, `gates.stageE2e`, `gates.deployProd`, `gates.rollbackProd`), or Stage/Prod URLs—or to export `.pipegravity.json`.
    - Remind the user briefly that every setting also stays **100% manually editable** in PipeGravity's **Settings (`⚙`)** drawer or `<workspace>/.pipegravity.json`.
+3. **Zero-Dependency Local UI Preview Policy (Mandatory):**
+   - **Prefer lightweight frontend-only preview scripts first:** Always prioritize `dev:preview` (or pure `vite` / `next dev` / built-in static server) before full-stack backend scripts (`tsx server.ts`, `nodemon`, `docker compose`).
+   - **NEVER provision local databases or Docker containers just to run PipeGravity Live Preview:** If a project's default `dev` script starts a full-stack server that fails because a local database isn't running, **do NOT spin up Docker, local Postgres, Redis, or background database daemons.** Instead:
+     1. Proxy `/api` to the workspace's configured remote Stage/Prod URL (e.g. `API_ORIGIN=<stageUrl|prodUrl> vite`), **OR**
+     2. Add a `dev:preview` script with a lightweight dev-only Vite middleware stub for bootstrap/read endpoints so the UI renders with `0` HTTP 5xx errors and zero local infrastructure.
+   - Keep backend/DB dependencies strictly for production or explicit full-stack testing—never as a prerequisite for opening PipeGravity's Live Preview.
 
 ## 2. Acting on Visual Select Pills, Errors, OpenSpec, Playwright & Cloud Prompts
 

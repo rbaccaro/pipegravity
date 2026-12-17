@@ -4,6 +4,14 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.9] - 2026-12-17
+
+### Improved
+
+- **Zero-Dependency Local UI Preview Policy (`src/server/detector.mjs`, `skills/pipegravity/SKILL.md`, `src/ui/app.ts`):**
+  - Prioritizes lightweight frontend-only preview scripts (`dev:preview`, `dev:ui`, `dev:web`, `dev:client`, `dev:frontend`) across all JS/TS frameworks and bypasses heavy full-stack/container `dev` scripts (`tsx ... server`, `nodemon`, `docker compose`, local DB daemons) to pure frontend dev servers (`npx vite`, `npx next dev`, built-in static server).
+  - Enforces Zero-Dependency Local UI Preview in `SKILL.md` and setup prompts: never spin up Docker or local databases just to run Live Preview; prefer proxying `/api` to Stage/Prod or a lightweight dev-only Vite middleware stub.
+
 ## [0.3.8] - 2026-12-17
 
 ### Fixed & Streamlined

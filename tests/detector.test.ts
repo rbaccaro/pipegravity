@@ -71,6 +71,75 @@ describe('Framework & Stack Auto-Detection (100% Agnostic)', () => {
     expect(stack.gates.deployProd).toBe('pnpm run promote:prod');
   });
 
+  it('enforces Zero-Dependency Local UI Preview: prioritizes dev:preview and pure frontend servers over heavy backend/Docker scripts', () => {
+    // 1. Vite app whose default `dev` runs a full-stack tsx backend -> bypasses to pure `npx vite`
+    const viteHeavy = makeTempDir('vite-heavy');
+    fs.writeFileSync(
+      path.join(viteHeavy, 'package.json'),
+      JSON.stringify({
+        name: 'fullstack-vite',
+        scripts: { dev: 'tsx watch server.ts --port 4000' },
+        devDependencies: { vite: '^6.0.0' },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(viteHeavy, 'vite.config.ts'),
+      'export default { server: { port: 5178 } };\n',
+    );
+    const viteHeavyStack = detectWorkspaceStack(viteHeavy);
+    expect(viteHeavyStack.framework).toBe('vite');
+    expect(viteHeavyStack.devCommand).toBe('npx vite');
+    expect(viteHeavyStack.devPort).toBe(5178);
+
+    // 2. Vite app with `dev:preview` alongside Docker Compose `dev` -> picks `dev:preview`
+    const vitePreview = makeTempDir('vite-preview');
+    fs.writeFileSync(
+      path.join(vitePreview, 'package.json'),
+      JSON.stringify({
+        name: 'docker-vite',
+        scripts: {
+          dev: 'docker compose up',
+          'dev:preview': 'vite --port 5175',
+        },
+        devDependencies: { vite: '^6.0.0' },
+      }),
+    );
+    const vitePreviewStack = detectWorkspaceStack(vitePreview);
+    expect(vitePreviewStack.devCommand).toBe('npm run dev:preview');
+    expect(vitePreviewStack.devPort).toBe(5175);
+
+    // 3. Next.js app whose `dev` runs nodemon backend -> bypasses to `npx next dev` on 3000
+    const nextHeavy = makeTempDir('next-heavy');
+    fs.writeFileSync(path.join(nextHeavy, 'next.config.mjs'), 'export default {};\n');
+    fs.writeFileSync(
+      path.join(nextHeavy, 'package.json'),
+      JSON.stringify({
+        name: 'next-custom-srv',
+        scripts: { dev: 'nodemon server.js --port 9000' },
+        dependencies: { next: '15.0.0' },
+      }),
+    );
+    const nextHeavyStack = detectWorkspaceStack(nextHeavy);
+    expect(nextHeavyStack.framework).toBe('nextjs');
+    expect(nextHeavyStack.devCommand).toBe('npx next dev');
+    expect(nextHeavyStack.devPort).toBe(3000);
+
+    // 4. Generic Node repo with index.html + heavy backend `dev` -> falls back to built-in static server
+    const nodeStatic = makeTempDir('node-static');
+    fs.writeFileSync(path.join(nodeStatic, 'index.html'), '<h1>Static UI</h1>\n');
+    fs.writeFileSync(
+      path.join(nodeStatic, 'package.json'),
+      JSON.stringify({
+        name: 'static-with-api',
+        scripts: { dev: 'tsx watch server.ts' },
+      }),
+    );
+    const nodeStaticStack = detectWorkspaceStack(nodeStatic);
+    expect(nodeStaticStack.framework).toBe('static');
+    expect(nodeStaticStack.devCommand).toBe(BUILTIN_STATIC_CMD);
+    expect(nodeStaticStack.devPort).toBe(4173);
+  });
+
   it('detects Next.js + yarn on port 3000 and SvelteKit / Angular / Static HTML folders', () => {
     const ws = makeTempDir('next');
     fs.writeFileSync(path.join(ws, 'yarn.lock'), '# yarn lockfile v1\n');
