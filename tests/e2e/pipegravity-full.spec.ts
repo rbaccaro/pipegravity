@@ -323,17 +323,17 @@ test.describe('PipeGravity Full Real-Browser E2E Suite', () => {
       expect(generatedExample).toContain('API_URL=');
       expect(generatedExample).not.toContain('top_secret_val_999');
 
-      // Open Advanced Server & Folder Config <details>, focus input, type draft, and survive a 6.5s poll!
+      // Open Advanced Server Config <details>, focus input, type draft, and survive a 6.5s poll!
       const serverDetails = app.locator('#drawer-settings-body details', {
-        hasText: 'Advanced Server & Folder Config',
+        hasText: 'Advanced Server Config',
       });
       await serverDetails.locator('summary').click();
-      const projInput = app.locator('#set-project');
-      await projInput.fill('typed-during-poll');
-      await projInput.focus();
+      const devCmdInput = app.locator('#set-dev-cmd');
+      await devCmdInput.fill('npm run dev:custom-poll');
+      await devCmdInput.focus();
       await page.waitForTimeout(6600);
-      await expect(projInput).toBeFocused();
-      await expect(projInput).toHaveValue('typed-during-poll');
+      await expect(devCmdInput).toBeFocused();
+      await expect(devCmdInput).toHaveValue('npm run dev:custom-poll');
 
       // --- SETTINGS: GITHUB (Connect, De-Duplicated PR Link & 2-step Disconnect inside Manage) ---
       await app.locator('#scope-tab-github').click();
