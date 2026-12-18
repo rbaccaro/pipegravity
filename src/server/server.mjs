@@ -59,9 +59,13 @@ import {
 } from './git-ops.mjs';
 import { inspectOpenSpec } from './openspec.mjs';
 import {
+  buildPreviewCommandForPort,
   fileUriToPath,
+  findWorkspacePreviewPort,
+  inspectPortOwnership,
   isPortListening,
   killProcessTree,
+  killProcessTreeAsync,
   pathToFileUri,
   spawnShellCommand,
   stripAnsi,
@@ -89,7 +93,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.11';
+const SERVER_VERSION = '0.3.12';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -151,6 +155,7 @@ function getOrCreateWorkspaceSession(ws) {
       bridgeProxy: null,
       bridgeProxyPromise: null,
       previewChild: null,
+      assignedDevPort: 0,
       staticPreviewServer: null,
       staticPreviewPort: 0,
       previewStartupError: '',
@@ -429,14 +434,19 @@ function getEffectiveDevPort(session, stack) {
   if (session.staticPreviewServer && session.staticPreviewPort > 0) {
     return session.staticPreviewPort;
   }
+  if (session.assignedDevPort > 0) {
+    return session.assignedDevPort;
+  }
   return stack.devPort;
 }
 
 async function stopManagedPreview(session) {
   if (session.previewChild) {
-    killProcessTree(session.previewChild);
+    const child = session.previewChild;
     session.previewChild = null;
+    await killProcessTreeAsync(child, 2000);
   }
+  session.assignedDevPort = 0;
   if (session.staticPreviewServer) {
     await session.staticPreviewServer.close();
     session.staticPreviewServer = null;
@@ -1323,11 +1333,12 @@ async function buildSnapshot(ws, extra = {}) {
   const effectivePort = getEffectiveDevPort(session, stack);
   const git = readGitSnapshot(ws, stack.baseBranch);
   const openspec = inspectOpenSpec(ws);
-  const devListening = await isPortListening(effectivePort, 300);
+  const managed = Boolean(session.previewChild || session.staticPreviewServer);
+  const devListening = managed
+    ? await isPortListening(effectivePort, 300)
+    : (await inspectPortOwnership(effectivePort, ws, 300)).ownedByWorkspace;
   const envSummary = runEnvDoctor(ws);
   const pluginRepo = isAntigravityPluginRepo(ws);
-
-  const managed = Boolean(session.previewChild || session.staticPreviewServer);
 
   return {
     workspace: ws,
@@ -1417,6 +1428,7 @@ async function handleTogglePreview(ws, action) {
   session.previewStartupError = '';
 
   if (action === 'stop' || action === 'restart') {
+    const portToStop = getEffectiveDevPort(session, stack);
     session.previewStarting = false;
     if (action === 'stop') {
       session.userStoppedPreview = true;
@@ -1424,9 +1436,9 @@ async function handleTogglePreview(ws, action) {
       session.userStoppedPreview = false;
     }
     await stopManagedPreview(session);
-    await new Promise((r) => setTimeout(r, 250));
-    if (await isPortListening(stack.devPort, 250)) {
-      await terminateLocalPortListeners(stack.devPort);
+    await new Promise((r) => setTimeout(r, 150));
+    if (await isPortListening(portToStop, 200)) {
+      await terminateLocalPortListeners(portToStop, 2000, { workspaceDir: ws });
     }
     if (action === 'stop') {
       const snap = await buildSnapshot(ws);
@@ -1467,8 +1479,11 @@ async function handleTogglePreview(ws, action) {
     };
   }
 
-  const alreadyListening = await isPortListening(stack.devPort, 300);
-  if (!alreadyListening) {
+  const portStatus = await inspectPortOwnership(stack.devPort, ws, 300);
+  const ownedAndListening = portStatus.listening && portStatus.ownedByWorkspace;
+  if (ownedAndListening) {
+    session.assignedDevPort = 0;
+  } else {
     if (!stack.devCommand) {
       session.previewStartupError =
         'No preview command detected yet. Click "Ask Agent to Set Up" or choose one in Settings (⚙).';
@@ -1491,11 +1506,32 @@ async function handleTogglePreview(ws, action) {
       };
     }
 
+    let targetPort = stack.devPort;
+    if (portStatus.listening && !portStatus.ownedByWorkspace) {
+      const claimedDevPorts = new Set([stack.devPort]);
+      for (const s of workspaceSessions.values()) {
+        if (s.assignedDevPort > 0) claimedDevPorts.add(s.assignedDevPort);
+        if (s.staticPreviewPort > 0) claimedDevPorts.add(s.staticPreviewPort);
+      }
+      targetPort = await findWorkspacePreviewPort(ws, claimedDevPorts);
+      session.assignedDevPort = targetPort;
+    } else {
+      session.assignedDevPort = 0;
+    }
+
+    const { command: launchCmd, extraEnv } = buildPreviewCommandForPort(
+      stack.devCommand,
+      stack.framework,
+      targetPort,
+      stack.devPort,
+    );
+
     session.previewStarting = true;
     try {
       let capturedBootLog = '';
-      const child = spawnShellCommand(stack.devCommand, {
+      const child = spawnShellCommand(launchCmd, {
         cwd: ws,
+        extraEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       session.previewChild = child;
@@ -1512,7 +1548,7 @@ async function handleTogglePreview(ws, action) {
           if (code && code !== 0) {
             session.previewStartupError =
               capturedBootLog.trim() ||
-              `Preview command "${stack.devCommand}" exited with code ${code}.`;
+              `Preview command "${launchCmd}" exited with code ${code}.`;
           }
         }
       });
@@ -1521,13 +1557,13 @@ async function handleTogglePreview(ws, action) {
         child.once('exit', () => setTimeout(() => resolve(false), 120));
       });
       const ready =
-        (await Promise.race([waitForPort(stack.devPort, 7500), exitedEarly])) ||
-        (await isPortListening(stack.devPort, 200));
+        (await Promise.race([waitForPort(targetPort, 7500), exitedEarly])) ||
+        (await isPortListening(targetPort, 200));
       if (!ready && !session.previewChild) {
         session.previewStartupError =
           session.previewStartupError ||
           capturedBootLog.trim() ||
-          `Preview server exited before port ${stack.devPort} opened.`;
+          `Preview server exited before port ${targetPort} opened.`;
       }
     } finally {
       session.previewStarting = false;
@@ -1585,7 +1621,8 @@ async function maybeAutoStartPreview(ws, { forceResetStop = false } = {}) {
   }
 
   const effectivePort = getEffectiveDevPort(session, stack);
-  if (await isPortListening(effectivePort, 200)) return;
+  const owned = (await inspectPortOwnership(effectivePort, ws, 200)).ownedByWorkspace;
+  if (owned) return;
 
   void handleTogglePreview(ws, 'start').catch(() => {});
   await new Promise((r) => setTimeout(r, 120));
@@ -1704,7 +1741,7 @@ async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {
     if (prevStack.devPort !== mergedStack.devPort) {
       await stopManagedPreview(session);
       if (wasPrevPortListening) {
-        await terminateLocalPortListeners(prevStack.devPort);
+        await terminateLocalPortListeners(prevStack.devPort, 2000, { workspaceDir: ws });
       }
     }
     await handleTogglePreview(ws, 'restart');

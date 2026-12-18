@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -377,7 +378,7 @@ describe('MCP Stdio Server End-to-End Integration', () => {
          const srv = http.createServer((_req, res) => { res.writeHead(200, {'content-type':'text/html'}); res.end('<h1>v1-external</h1>'); });
          srv.listen(0, '127.0.0.1', () => { console.log('PORT=' + srv.address().port); });`,
       ],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+      { cwd: appWs, stdio: ['ignore', 'pipe', 'pipe'] },
     );
 
     const testPort = await new Promise<number>((resolve, reject) => {
@@ -1143,5 +1144,133 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(uiHtml).toContain('app_cloud_auth');
     expect(uiHtml).toContain('Google Cloud Account');
     expect(uiHtml).toContain('Add or re-authenticate a Google account');
+  });
+
+  it('never attaches blindly to another workspace port, auto-picks a free port in 3100-3999, and cleans up process trees on stop', async () => {
+    const { buildPreviewCommandForPort, isPortListening } = await import(
+      '../src/server/platform.mjs'
+    );
+
+    // 1. Verify framework-aware port flag & PORT env injection
+    expect(buildPreviewCommandForPort('npm run dev', 'vite', 3456, 5173)).toEqual({
+      command: 'npm run dev -- --port 3456 --strictPort',
+      extraEnv: { PORT: '3456' },
+    });
+    expect(buildPreviewCommandForPort('pnpm run dev', 'vite', 3456, 5173)).toEqual({
+      command: 'pnpm run dev --port 3456 --strictPort',
+      extraEnv: { PORT: '3456' },
+    });
+    expect(buildPreviewCommandForPort('npm run dev', 'nextjs', 3456, 3000)).toEqual({
+      command: 'npm run dev -- -p 3456',
+      extraEnv: { PORT: '3456' },
+    });
+
+    // 2. Real multi-project collision test: Project Alpha owns `sharedPort`, Project Beta configures same `sharedPort`
+    const wsAlpha = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-port-alpha-'));
+    const wsBeta = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-port-beta-'));
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-port-state-'));
+    tempDirs.push(wsAlpha, wsBeta, stateDir);
+
+    const sharedPort = await new Promise<number>((resolve) => {
+      const s = net.createServer();
+      s.listen(0, '127.0.0.1', () => {
+        const p = (s.address() as net.AddressInfo).port;
+        s.close(() => resolve(p));
+      });
+    });
+
+    const alphaScript = path.join(wsAlpha, 'srv.mjs');
+    fs.writeFileSync(
+      alphaScript,
+      `import http from 'node:http';
+http.createServer((_req, res) => { res.writeHead(200, {'Content-Type':'text/html'}); res.end('<h1>Project Alpha</h1>'); }).listen(${sharedPort}, '127.0.0.1');
+`,
+    );
+    const betaScript = path.join(wsBeta, 'srv.mjs');
+    fs.writeFileSync(
+      betaScript,
+      `import http from 'node:http';
+const port = Number(process.env.PORT || ${sharedPort});
+http.createServer((_req, res) => { res.writeHead(200, {'Content-Type':'text/html'}); res.end('<h1>Project Beta on ' + port + '</h1>'); }).listen(port, '127.0.0.1');
+`,
+    );
+    fs.writeFileSync(
+      path.join(wsBeta, 'package.json'),
+      JSON.stringify({ name: 'beta-app', scripts: { dev: 'node srv.mjs' } }),
+    );
+
+    const alphaProc = spawn(process.execPath, [alphaScript], { cwd: wsAlpha, stdio: 'ignore' });
+    try {
+      // Wait for Alpha to bind `sharedPort`
+      for (let i = 0; i < 30; i += 1) {
+        if (await isPortListening(sharedPort, 150)) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      expect(await isPortListening(sharedPort, 200)).toBe(true);
+
+      const client = new StdioMcpClient({ PLUGIN_DATA: stateDir });
+      clients.push(client);
+      await client.request('initialize', {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'antigravity-port-collision-test', version: '1.0.0' },
+      });
+
+      await client.request('tools/call', {
+        name: 'configure_pipegravity',
+        arguments: {
+          workspacePath: wsBeta,
+          devPort: sharedPort,
+          devCommand: 'node srv.mjs',
+          restartPreview: false,
+        },
+      });
+
+      // Status for Beta MUST NOT blindly report running=true just because Alpha owns sharedPort
+      const statusBefore = (
+        (
+          await client.request('tools/call', {
+            name: 'app_get_status',
+            arguments: { workspacePath: wsBeta, passive: true },
+          })
+        ).result as { structuredContent: { preview: { running: boolean; devPort: number } } }
+      ).structuredContent;
+      expect(statusBefore.preview.running).toBe(false);
+
+      // Starting Beta auto-picks a collision-free port in 3100-3999 and proxies Beta (not Alpha!)
+      const startBeta = (
+        (
+          await client.request('tools/call', {
+            name: 'app_toggle_preview',
+            arguments: { workspacePath: wsBeta, action: 'start' },
+          })
+        ).result as {
+          structuredContent: { preview: { running: boolean; devPort: number; bridgeUrl: string } };
+        }
+      ).structuredContent;
+      expect(startBeta.preview.running).toBe(true);
+      expect(startBeta.preview.devPort).not.toBe(sharedPort);
+      expect(startBeta.preview.devPort).toBeGreaterThanOrEqual(3100);
+      expect(startBeta.preview.devPort).toBeLessThanOrEqual(3999);
+
+      const betaHtml = await (await fetch(startBeta.preview.bridgeUrl)).text();
+      expect(betaHtml).toContain(`Project Beta on ${startBeta.preview.devPort}`);
+      expect(betaHtml).not.toContain('Project Alpha');
+
+      // Stopping Beta kills its process group cleanly and leaves Alpha completely untouched!
+      await client.request('tools/call', {
+        name: 'app_toggle_preview',
+        arguments: { workspacePath: wsBeta, action: 'stop' },
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      expect(await isPortListening(startBeta.preview.devPort, 200)).toBe(false);
+      expect(await isPortListening(sharedPort, 200)).toBe(true);
+    } finally {
+      try {
+        alphaProc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
   });
 });
