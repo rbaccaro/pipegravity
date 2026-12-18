@@ -65,22 +65,25 @@ test.describe('PipeGravity Full Real-Browser E2E Suite', () => {
       await expect(app.locator('#unbound-project-overlay')).toBeVisible();
       await expect(app.getByText('Welcome to PipeGravity')).toBeVisible();
 
-      // 1-click "Connect This Chat's Project Folder" dispatches a chat message
+      // 1-click "Sync from chat →" dispatches a chat message
       await app.locator('#btn-ask-chat-folder').click();
       await expect
         .poll(async () => (await getHostEvents(page)).some((e) => e.type === 'message'))
         .toBe(true);
 
-      // Switch to Clone Git tab -> reject flag-injection URL cleanly
+      // Intent-first starter chip auto-populates idea prompt & derived app slug
+      await app.locator('[data-starter-slug="landing-showcase"]').click();
+      await expect(app.locator('#unbound-proj-name')).toHaveValue('landing-showcase');
+
+      // Switch to Import GitHub tab -> reject flag-injection URL cleanly
       await app.locator('[data-welcome-tab="clone"]').click();
       await app.locator('#unbound-clone-url').fill('--upload-pack=evil');
       await app.locator('#btn-clone-repo').click();
       await expect(app.locator('#pg-toast')).toContainText(/valid Git repository URL/i);
 
-      // Switch to + New tab -> create brand-new project inside parentDir via browse/API
+      // Switch to Start New tab -> verify custom name entry, then open existing repo via Open Folder
       await app.locator('[data-welcome-tab="create"]').click();
       await app.locator('#unbound-proj-name').fill('cozy-e2e-app');
-      // Open inline location browser and pick parentDir by calling Open tab -> paste path or creating directly
       await app.locator('[data-welcome-tab="open"]').click();
       await app.locator('details summary:has-text("Or paste a folder path")').click();
       await app.locator('#unbound-existing-dir').fill(sourceRepo);
@@ -293,25 +296,26 @@ test.describe('PipeGravity Full Real-Browser E2E Suite', () => {
 
       // Expand the second (Initial commit) collapsible item and restore it
       const initDetails = app.locator('.pg-history-item', { hasText: 'Initial commit' });
-      await initDetails.locator('summary').click();
+      await initDetails.locator('summary').first().click();
       await initDetails.locator('[data-mode="restore"]').click();
       await initDetails.locator('[data-confirm-restore]').click();
       await expect(app.locator('#pg-toast')).toContainText(/Restored checkpoint/i);
       expect(fs.existsSync(path.join(ws, 'extra.txt'))).toBe(false);
       await app.locator('#btn-close-history').click();
 
-      // --- SETTINGS: PROJECT (Env Doctor without .env.example + 6s Poll Focus Preservation) ---
+      // --- SETTINGS: GENERAL (API Keys without .env.example + 6s Poll Focus Preservation) ---
       await app.locator('#btn-open-settings').click();
       await expect(app.locator('#drawer-settings-body')).toContainText('2 Keys in .env');
+      await expect(app.locator('#btn-reveal-folder')).toBeVisible();
       await app.locator('#btn-init-env').click(); // Generates names-only .env.example
       await expect(app.locator('#drawer-settings-body')).toContainText('2/2 Ready');
       const generatedExample = fs.readFileSync(path.join(ws, '.env.example'), 'utf8');
       expect(generatedExample).toContain('API_URL=');
       expect(generatedExample).not.toContain('top_secret_val_999');
 
-      // Open Edit Server & Folder Path <details>, focus input, type draft, and survive a 6.5s poll!
+      // Open Advanced Server & Folder Config <details>, focus input, type draft, and survive a 6.5s poll!
       const serverDetails = app.locator('#drawer-settings-body details', {
-        hasText: 'Edit Server & Folder Path',
+        hasText: 'Advanced Server & Folder Config',
       });
       await serverDetails.locator('summary').click();
       const projInput = app.locator('#set-project');
@@ -321,25 +325,33 @@ test.describe('PipeGravity Full Real-Browser E2E Suite', () => {
       await expect(projInput).toBeFocused();
       await expect(projInput).toHaveValue('typed-during-poll');
 
-      // --- SETTINGS: GITHUB (Connect & Disconnect Remote 2-step confirm) ---
+      // --- SETTINGS: GITHUB (Connect, De-Duplicated PR Link & 2-step Disconnect inside Manage) ---
       await app.locator('#scope-tab-github').click();
       await app.locator('#btn-toggle-remote-url').click();
       await app.locator('#remote-url-input').fill('rbaccaro/pipegravity');
       await app.locator('#btn-save-remote-url').click();
       await expect(app.locator('#drawer-settings-body')).toContainText('github.com/rbaccaro/pipegravity');
+      await expect(app.locator('#btn-jump-publish-pr')).toBeVisible();
+      await app.locator('#drawer-settings-body details summary', {
+        hasText: 'Manage Repo, Forks & Connection',
+      }).click();
       await app.locator('#btn-req-disconnect-remote').click();
       await app.locator('#btn-confirm-disconnect-remote').click();
       await expect(app.locator('#drawer-settings-body')).toContainText('Not connected to a remote repository');
 
-      // --- SETTINGS: CHECKS & CLOUD ---
-      await app.locator('#scope-tab-checks').click();
-      await expect(app.locator('#drawer-settings-body')).toContainText('OpenSpec');
-      await app.locator('#scope-tab-cloud').click();
+      // --- SETTINGS: QUALITY & PROVIDER-FIRST HOSTING ---
+      await app.locator('#scope-tab-quality').click();
+      await expect(app.locator('#drawer-settings-body')).toContainText('Feature Roadmap (OpenSpec)');
+      await app.locator('#scope-tab-hosting').click();
       await expect(app.locator('#drawer-settings-body')).toContainText('Firebase Hosting');
+      await app.locator('[data-hosting-provider="cloudrun"]').click();
+      await expect(app.locator('#btn-setup-cloudrun')).toBeVisible();
+      await app.locator('[data-hosting-provider="custom"]').click();
+      await expect(app.locator('#set-prod-url')).toBeVisible();
 
-      // --- SETTINGS: ABOUT (Update Plugin + Guest GitHub Bug Flow + Plugin Error Banner) ---
-      await app.locator('#scope-tab-about').click();
-      await expect(app.locator('#drawer-settings-body')).toContainText('Update Plugin');
+      // --- SETTINGS: HELP (Quick Guide + Updates + Guest GitHub Bug Flow + Plugin Error Banner) ---
+      await app.locator('#scope-tab-help').click();
+      await expect(app.locator('#drawer-settings-body')).toContainText('PipeGravity Plugin Feedback');
       await expect(app.locator('#drawer-settings-body')).toContainText('GitHub Guest');
       await app.locator('[data-fb-kind="bug"]').click();
       await expect(app.locator('#btn-evolve-source-pr')).toContainText('Fix Locally');
@@ -454,11 +466,11 @@ test.describe('PipeGravity Full Real-Browser E2E Suite', () => {
 
         await app.locator('#btn-open-settings').click();
         await expect(app.locator('#drawer-settings')).toHaveClass(/open/);
-        await expect(app.locator('#scope-tab-project')).toHaveAttribute('aria-selected', 'true');
-        await app.locator('#scope-tab-about').click();
-        await expect(app.locator('#scope-tab-about')).toHaveAttribute('aria-selected', 'true');
-        await expect(app.locator('#scope-tab-project')).toHaveAttribute('aria-selected', 'false');
-        await app.locator('#scope-tab-about').press('Escape');
+        await expect(app.locator('#scope-tab-general')).toHaveAttribute('aria-selected', 'true');
+        await app.locator('#scope-tab-help').click();
+        await expect(app.locator('#scope-tab-help')).toHaveAttribute('aria-selected', 'true');
+        await expect(app.locator('#scope-tab-general')).toHaveAttribute('aria-selected', 'false');
+        await app.locator('#scope-tab-help').press('Escape');
         await expect(app.locator('#drawer-settings')).not.toHaveClass(/open/);
 
         await app.locator('#btn-open-history').click();
@@ -509,7 +521,7 @@ test.describe('PipeGravity Full Real-Browser E2E Suite', () => {
       await app.locator('#btn-close-history').click();
 
       await app.locator('#btn-open-settings').click();
-      await app.locator('#scope-tab-about').click();
+      await app.locator('#scope-tab-help').click();
       // Global Sidebar mode: chat-only PR dispatch button replaced cleanly by Copy PR Prompt!
       await app.locator('[data-fb-kind="bug"]').click();
       await expect(app.locator('#btn-copy-pr-prompt')).toBeVisible();
@@ -565,7 +577,7 @@ test.describe('PipeGravity Full Real-Browser E2E Suite', () => {
       await app.locator('#btn-publish-cta').click();
       await expect(app.locator('#publish-popover')).toContainText('Preview live & clean');
       await app.locator('#btn-open-settings').click();
-      await app.locator('#scope-tab-about').click();
+      await app.locator('#scope-tab-help').click();
       await expect(app.locator('#drawer-settings-body')).toContainText('AGPL-3.0-only');
     } finally {
       await harness.close();

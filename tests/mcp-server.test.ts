@@ -764,7 +764,10 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(uiHtml).toContain('pg-preview-cluster');
     expect(uiHtml).toContain('publish-popover');
     expect(uiHtml).toContain('pg-history-item');
-    expect(uiHtml).toContain('scope-tab-about');
+    expect(uiHtml).toContain('scope-tab-general');
+    expect(uiHtml).toContain('scope-tab-hosting');
+    expect(uiHtml).toContain('scope-tab-quality');
+    expect(uiHtml).toContain('scope-tab-help');
     expect(uiHtml).not.toContain('data-switch-ws');
     expect(uiHtml).not.toContain('tab-btn-ship');
     expect(uiHtml).not.toContain('panel-publish');
@@ -966,7 +969,7 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(uiHtml).toContain('Clear &amp; Recheck');
     expect(uiHtml).toMatch(/Opening PR(?:…|\\u2026)/);
     expect(uiHtml).toContain('Commit &amp; Push');
-    expect(uiHtml).toContain('Update Plugin');
+    expect(uiHtml).toContain('app_check_update');
     expect(uiHtml).toContain('app_update_plugin');
     expect(uiHtml).toContain('Fix Locally &amp; Open PR');
     expect(uiHtml).toContain('Sign In to GitHub');
@@ -1272,5 +1275,67 @@ http.createServer((_req, res) => { res.writeHead(200, {'Content-Type':'text/html
         // ignore
       }
     }
+  });
+
+  it('safely opens allowlisted workspace files/folders via app_open_in_os and blocks traversal or executables', async () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-os-open-'));
+    const ws = path.join(parent, 'my-app');
+    const stateDir = path.join(parent, 'state');
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+    tempDirs.push(parent);
+
+    const envFile = path.join(ws, '.env');
+    const scriptFile = path.join(ws, 'evil.sh');
+    const outsideFile = path.join(parent, 'outside.txt');
+    fs.writeFileSync(envFile, 'DEMO_KEY=placeholder\n');
+    fs.writeFileSync(scriptFile, '#!/bin/sh\necho nope\n');
+    fs.writeFileSync(outsideFile, 'outside\n');
+
+    const client = new StdioMcpClient({
+      PLUGIN_DATA: stateDir,
+      PIPEGRAVITY_DRY_RUN_OS_OPEN: '1',
+    });
+    clients.push(client);
+    await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'antigravity-os-open-test', version: '1.0.0' },
+    });
+
+    const folderRes = (
+      await client.request('tools/call', {
+        name: 'app_open_in_os',
+        arguments: { workspacePath: ws, mode: 'folder' },
+      })
+    ).result as { isError: boolean; structuredContent: { osOpenResult: { ok: boolean; dryRun: boolean } } };
+    expect(folderRes.isError).toBe(false);
+    expect(folderRes.structuredContent.osOpenResult.ok).toBe(true);
+    expect(folderRes.structuredContent.osOpenResult.dryRun).toBe(true);
+
+    const envRes = (
+      await client.request('tools/call', {
+        name: 'app_open_in_os',
+        arguments: { workspacePath: ws, mode: 'file', fileUri: pathToFileURL(envFile).href },
+      })
+    ).result as { isError: boolean; structuredContent: { osOpenResult: { ok: boolean } } };
+    expect(envRes.isError).toBe(false);
+    expect(envRes.structuredContent.osOpenResult.ok).toBe(true);
+
+    const traversalRes = (
+      await client.request('tools/call', {
+        name: 'app_open_in_os',
+        arguments: { workspacePath: ws, mode: 'file', fileUri: pathToFileURL(outsideFile).href },
+      })
+    ).result as { isError: boolean };
+    expect(traversalRes.isError).toBe(true);
+
+    const scriptRes = (
+      await client.request('tools/call', {
+        name: 'app_open_in_os',
+        arguments: { workspacePath: ws, mode: 'file', fileUri: pathToFileURL(scriptFile).href },
+      })
+    ).result as { isError: boolean };
+    expect(scriptRes.isError).toBe(true);
   });
 });
