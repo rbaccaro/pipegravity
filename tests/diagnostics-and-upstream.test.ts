@@ -318,4 +318,56 @@ describe('Silent Secret-Safe Diagnostic Ring Buffer & Agnostic Upstream Proposal
     expect(res.updated).toBe(false);
     expect(res.error).toMatch(/SHA256SUMS\.txt/i);
   });
+
+  it('redacts Basic headers, query-string tokens, .env/Cloud/Firebase/GH assignments, emails, and routes plugin bugs vs user app errors cleanly', async () => {
+    const { classifyErrorRoute, computeDiagnosticFingerprint } = await import(
+      '../src/server/diagnostics.mjs'
+    );
+
+    const raw = [
+      'Authorization: Basic dXNlcjpzdXBlcnNlY3JldA==',
+      'CLOUDSDK_AUTH_ACCESS_TOKEN=ya29.fake_access_token_value_123456',
+      'FIREBASE_TOKEN=1//0abcDEF1234567890',
+      'GH_TOKEN=gho_1234567890abcdef123456',
+      'MY_API_KEY="super_secret_api_key_value"',
+      'https://api.example.com/v1/data?api_key=leak123&token=tok999',
+      'Contact alice.smith@university.edu on C:\\Users\\alice\\project\\app.ts',
+    ].join('\n');
+
+    const scrubbed = sanitizeDiagnosticText(raw, 2000);
+    expect(scrubbed).not.toContain('dXNlcjpzdXBlcnNlY3JldA==');
+    expect(scrubbed).not.toContain('fake_access_token_value_123456');
+    expect(scrubbed).not.toContain('0abcDEF1234567890');
+    expect(scrubbed).not.toContain('1234567890abcdef123456');
+    expect(scrubbed).not.toContain('super_secret_api_key_value');
+    expect(scrubbed).not.toContain('leak123');
+    expect(scrubbed).not.toContain('tok999');
+    expect(scrubbed).not.toContain('alice.smith@university.edu');
+    expect(scrubbed).not.toContain('C:\\Users\\alice');
+    expect(scrubbed).toContain('[REDACTED_EMAIL]');
+    expect(scrubbed).toContain('[REDACTED_SECRET]');
+
+    // Routing classification: User App errors -> 'user_app'; PipeGravity crashes -> 'plugin_bug'
+    expect(classifyErrorRoute('app_runtime_error')).toBe('user_app');
+    expect(classifyErrorRoute('gate_failure')).toBe('user_app');
+    expect(classifyErrorRoute('server_error')).toBe('plugin_bug');
+    expect(classifyErrorRoute('ui_error')).toBe('plugin_bug');
+    expect(classifyErrorRoute('proxy_error')).toBe('plugin_bug');
+    expect(classifyErrorRoute('integration_error')).toBe('plugin_bug');
+
+    // Deterministic fingerprinting normalizes dynamic ports/line numbers
+    const fp1 = computeDiagnosticFingerprint('proxy_error', 'EADDRINUSE on port 45678', 'at srv.mjs:10:5');
+    const fp2 = computeDiagnosticFingerprint('proxy_error', 'EADDRINUSE on port 45689', 'at srv.mjs:99:12');
+    expect(fp1).toBe(fp2);
+    expect(fp1).toMatch(/^[a-f0-9]{12}$/);
+
+    // Verify diagnostics.jsonl is created with 0600 permissions on POSIX
+    const dir = makeTempDir();
+    const diagFile = path.join(dir, 'diag.jsonl');
+    recordDiagnostic({ category: 'proxy_error', source: 'bridge', message: 'Test proxy error' }, diagFile);
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(diagFile).mode & 0o777;
+      expect(mode).toBe(0o600);
+    }
+  });
 });

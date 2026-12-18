@@ -108,7 +108,28 @@ function main() {
     }
   }
 
-  console.log(`[PipeGravity] Lint passed (${allFiles.length} files verified).`);
+  // Enforce mandatory observability & error-tracking coverage across all runtime layers
+  const serverSrc = fs.readFileSync(path.join(ROOT, 'src', 'server', 'server.mjs'), 'utf8');
+  const proxySrc = fs.readFileSync(path.join(ROOT, 'src', 'proxy', 'bridge-proxy.mjs'), 'utf8');
+  const staticSrc = fs.readFileSync(path.join(ROOT, 'src', 'server', 'static-server.mjs'), 'utf8');
+  const diagSrc = fs.readFileSync(path.join(ROOT, 'src', 'server', 'diagnostics.mjs'), 'utf8');
+  const upstreamSrc = fs.readFileSync(path.join(ROOT, 'src', 'server', 'upstream-contribute.mjs'), 'utf8');
+  const uiSrc = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'app.ts'), 'utf8');
+
+  const observabilityChecks = [
+    [serverSrc.includes("process.on('uncaughtException'") && serverSrc.includes('recordDiagnostic'), 'server.mjs must capture uncaughtException into recordDiagnostic()'],
+    [serverSrc.includes("process.on('unhandledRejection'") && serverSrc.includes('recordDiagnostic'), 'server.mjs must capture unhandledRejection into recordDiagnostic()'],
+    [serverSrc.includes('onDiagnostic:') && proxySrc.includes('onDiagnostic'), 'bridge-proxy.mjs must wire onDiagnostic into server.mjs recordDiagnostic()'],
+    [staticSrc.includes('onDiagnostic'), 'static-server.mjs must wire onDiagnostic for runtime/read errors'],
+    [uiSrc.includes("window.addEventListener('error'") && uiSrc.includes("window.addEventListener('unhandledrejection'") && uiSrc.includes("'app_log_diagnostic'"), 'src/ui/app.ts must capture window error + unhandledrejection into app_log_diagnostic'],
+    [diagSrc.includes('EMAIL_REDACTION_RE') && diagSrc.includes('CLOUDSDK_AUTH_') && diagSrc.includes('FIREBASE_TOKEN') && diagSrc.includes('0o600'), 'diagnostics.mjs must enforce email, cloud/Firebase token redaction, and 0600 file permissions'],
+    [!upstreamSrc.includes("'agent-ready'") && !upstreamSrc.includes('"agent-ready"'), 'upstream-contribute.mjs must never auto-apply the agent-ready label (use triage intake only)'],
+  ];
+  for (const [ok, msg] of observabilityChecks) {
+    if (!ok) throw new Error(`[Observability Guard] ${msg}`);
+  }
+
+  console.log(`[PipeGravity] Lint + observability guard passed (${allFiles.length} files verified).`);
 }
 
 main();

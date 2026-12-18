@@ -723,6 +723,126 @@ export function detectPackageManager(workspaceDir, pkgJson = null) {
   return pkgJson ? 'npm' : null;
 }
 
+const PROD_CONFIRMATION_FLAGS = [
+  '--confirm-production',
+  '--confirm-prod',
+  '--confirm-deploy',
+  '--allow-production',
+];
+
+const PROD_FLAG_INLINE_RE =
+  /(?:^|[\s"'`=(])(--(?:confirm-production|confirm-prod|confirm-deploy|allow-production))(?=$|[\s"'`),;\]])/;
+
+const MAX_SCRIPT_INSPECT_BYTES = 65536; // 64 KiB bounded read
+
+function extractLocalScriptPathFromCommand(scriptCommand) {
+  const raw = String(scriptCommand || '').trim();
+  if (!raw) return '';
+
+  // Check each chained segment (`&&` or `;`) for a local script runner invocation
+  const segments = raw.split(/\s*(?:&&|;)\s*/);
+  for (const seg of segments) {
+    const trimmed = seg.trim().replace(/^(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]+)\s+)+/, '');
+    if (!trimmed) continue;
+
+    // 1. Runner invocations: node / tsx / ts-node / npx tsx / bash / sh / zsh / python3 / ruby / deno run
+    const runnerMatch = trimmed.match(
+      /^(?:(?:npx|pnpm\s+exec|bunx)\s+)?(?:node|tsx|ts-node|bash|sh|zsh|python3?|ruby|deno\s+run)(?:\s+-[A-Za-z0-9-]+(?:\s+[^\s"';&|]+)?)*\s+(?:"([^"]+)"|'([^']+)'|([^\s"';&|]+))/,
+    );
+    if (runnerMatch) {
+      const candidate = (runnerMatch[1] || runnerMatch[2] || runnerMatch[3] || '').trim();
+      if (candidate && !candidate.startsWith('-') && !/^https?:\/\//i.test(candidate)) {
+        return candidate;
+      }
+    }
+
+    // 2. Direct relative executable: `./scripts/deploy.sh` or `"./scripts/deploy.mjs"`
+    const directMatch = trimmed.match(/^(?:"(\.[^"]+)"|'(\.[^']+)'|(\.\/[^\s"';&|]+))/);
+    if (directMatch) {
+      const candidate = (directMatch[1] || directMatch[2] || directMatch[3] || '').trim();
+      if (candidate) return candidate;
+    }
+  }
+
+  return '';
+}
+
+function readBoundedFileInsideWorkspace(workspaceDir, relativeScriptPath) {
+  if (!workspaceDir || !relativeScriptPath || relativeScriptPath.includes('\0')) return '';
+  try {
+    const resolvedRoot = path.resolve(workspaceDir);
+    const resolvedTarget = path.resolve(resolvedRoot, relativeScriptPath);
+    const lexicalRel = path.relative(resolvedRoot, resolvedTarget);
+    if (!lexicalRel || lexicalRel.startsWith('..') || path.isAbsolute(lexicalRel)) {
+      return '';
+    }
+    if (!fs.existsSync(resolvedTarget)) return '';
+    const stat = fs.statSync(resolvedTarget);
+    if (!stat.isFile()) return '';
+
+    const realRoot = fs.realpathSync(resolvedRoot);
+    const realTarget = fs.realpathSync(resolvedTarget);
+    const realRel = path.relative(realRoot, realTarget);
+    if (!realRel || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      return '';
+    }
+
+    const bytesToRead = Math.min(stat.size, MAX_SCRIPT_INSPECT_BYTES);
+    if (bytesToRead <= 0) return '';
+    const buf = Buffer.alloc(bytesToRead);
+    const fd = fs.openSync(realTarget, 'r');
+    try {
+      const readBytes = fs.readSync(fd, buf, 0, bytesToRead, 0);
+      return buf.subarray(0, readBytes).toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Inspects a package.json production deploy/rollback script value and, if it invokes
+ * a local script inside `workspaceDir` without already passing a confirmation flag,
+ * safely reads up to 64 KiB to detect common explicit production-confirmation flags.
+ *
+ * @param {string} workspaceDir
+ * @param {string} scriptCommand
+ * @returns {string} Matched flag (e.g. `--confirm-production`) or `''`.
+ */
+export function detectProductionConfirmationFlag(workspaceDir, scriptCommand) {
+  const cmd = String(scriptCommand || '').trim();
+  if (!cmd) return '';
+  // Never duplicate a confirmation flag already present in the package.json script
+  if (PROD_FLAG_INLINE_RE.test(cmd)) return '';
+
+  const localScriptPath = extractLocalScriptPathFromCommand(cmd);
+  if (!localScriptPath) return '';
+
+  const content = readBoundedFileInsideWorkspace(workspaceDir, localScriptPath);
+  if (!content) return '';
+
+  for (const flag of PROD_CONFIRMATION_FLAGS) {
+    const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const flagRe = new RegExp(`(?:^|[\\s"'\\\`=(])${escaped}(?=$|[\\s"'\\\`\\),;\\]])`);
+    if (flagRe.test(content)) {
+      return flag;
+    }
+  }
+  return '';
+}
+
+function formatRunScriptWithProdFlag(pm, scriptName, workspaceDir, scriptCommand) {
+  const flag = detectProductionConfirmationFlag(workspaceDir, scriptCommand);
+  if (!flag) return formatRunScript(pm, scriptName);
+  if (pm === 'npm') return `npm run ${scriptName} -- ${flag}`;
+  if (pm === 'pnpm') return `pnpm run ${scriptName} ${flag}`;
+  if (pm === 'yarn') return `yarn run ${scriptName} ${flag}`;
+  if (pm === 'bun') return `bun run ${scriptName} ${flag}`;
+  return `npm run ${scriptName} -- ${flag}`;
+}
+
 function formatRunScript(pm, scriptName, extraArgs = '') {
   const suffix = extraArgs
     ? pm === 'npm'
@@ -1349,21 +1469,21 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     autoGitSync = '';
 
     if (scripts['promote:prod']) {
-      autoDeployProd = formatRunScript(pm, 'promote:prod');
+      autoDeployProd = formatRunScriptWithProdFlag(pm, 'promote:prod', workspaceDir, scripts['promote:prod']);
     } else if (scripts['deploy:prod']) {
-      autoDeployProd = formatRunScript(pm, 'deploy:prod');
+      autoDeployProd = formatRunScriptWithProdFlag(pm, 'deploy:prod', workspaceDir, scripts['deploy:prod']);
     } else if (scripts['deploy:production']) {
-      autoDeployProd = formatRunScript(pm, 'deploy:production');
+      autoDeployProd = formatRunScriptWithProdFlag(pm, 'deploy:production', workspaceDir, scripts['deploy:production']);
     } else if (scripts.deploy) {
-      autoDeployProd = formatRunScript(pm, 'deploy');
+      autoDeployProd = formatRunScriptWithProdFlag(pm, 'deploy', workspaceDir, scripts.deploy);
     }
 
     applyProviderDeployFallbacks(Boolean(scripts.build));
 
     if (scripts['rollback:prod']) {
-      autoRollbackProd = formatRunScript(pm, 'rollback:prod');
+      autoRollbackProd = formatRunScriptWithProdFlag(pm, 'rollback:prod', workspaceDir, scripts['rollback:prod']);
     } else if (scripts.rollback) {
-      autoRollbackProd = formatRunScript(pm, 'rollback');
+      autoRollbackProd = formatRunScriptWithProdFlag(pm, 'rollback', workspaceDir, scripts.rollback);
     }
   } else if (framework === 'deno') {
     autoFastCheck = 'deno check .';
