@@ -66,6 +66,7 @@ import {
   isPortListening,
   killProcessTree,
   killProcessTreeAsync,
+  openWorkspacePathInOs,
   pathToFileUri,
   spawnShellCommand,
   stripAnsi,
@@ -93,7 +94,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.12';
+const SERVER_VERSION = '0.3.13';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -663,9 +664,27 @@ const TOOLS = [
         },
         initialTab: {
           type: 'string',
-          enum: ['preview', 'publish', 'ship', 'history', 'settings', 'support', 'about', 'pipeline', 'tools'],
+          enum: [
+            'preview',
+            'publish',
+            'ship',
+            'history',
+            'settings',
+            'general',
+            'project',
+            'github',
+            'hosting',
+            'cloud',
+            'quality',
+            'checks',
+            'help',
+            'support',
+            'about',
+            'pipeline',
+            'tools',
+          ],
           description:
-            'Optional initial view to open ("preview", "publish", "history", "settings", "support", or "about").',
+            'Optional initial view to open ("preview", "publish", "history", "settings", "general", "github", "hosting", "quality", or "help").',
         },
       },
       additionalProperties: false,
@@ -1121,6 +1140,22 @@ const TOOLS = [
       type: 'object',
       properties: {
         workspacePath: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_open_in_os',
+    title: 'Reveal Workspace Folder or Open Config File in OS',
+    description:
+      'Safely reveal the active workspace folder in Finder/Explorer or open an allowlisted workspace text/config file (.env, .pipegravity.json, markdown) in the system text editor without reading secret contents.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        mode: { type: 'string', enum: ['folder', 'file'] },
+        fileUri: { type: 'string' },
       },
       additionalProperties: false,
     },
@@ -2339,23 +2374,60 @@ async function handleToolCall(name, args = {}) {
         indexPath,
         [
           '<!doctype html>',
-          '<html lang="en">',
+          '<html lang="en" data-theme="dark">',
           '<head>',
           '  <meta charset="utf-8" />',
           '  <meta name="viewport" content="width=device-width, initial-scale=1" />',
           `  <title>${safeTitle}</title>`,
           '  <style>',
-          '    body { margin: 0; min-height: 100vh; display: grid; place-items: center; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; text-align: center; padding: 24px; }',
-          '    .hero { max-width: 520px; padding: 32px; border-radius: 18px; background: #1e293b; border: 1px solid rgba(148,163,184,0.2); }',
-          '    h1 { margin: 0 0 10px; font-size: 28px; }',
-          '    p { margin: 0; color: #94a3b8; line-height: 1.6; }',
+          '    :root { --bg:#0b1120; --card:#131c2e; --muted:#1b263b; --text:#f8fafc; --sub:#94a3b8; --border:rgba(148,163,184,0.2); --accent:#2563eb; }',
+          '    html[data-theme="light"] { --bg:#f8fafc; --card:#ffffff; --muted:#f1f5f9; --text:#0f172a; --sub:#475569; --border:rgba(15,23,42,0.12); }',
+          '    * { box-sizing: border-box; }',
+          '    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; font-family:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",system-ui,sans-serif; background:var(--bg); color:var(--text); padding:22px; }',
+          '    .hero { width:100%; max-width:560px; padding:28px 26px; border-radius:18px; background:var(--card); border:1px solid var(--border); box-shadow:0 16px 40px rgba(0,0,0,0.22); }',
+          '    .pill { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; font-size:11.5px; font-weight:600; background:rgba(37,99,235,0.15); color:#60a5fa; margin-bottom:12px; }',
+          '    html[data-theme="light"] .pill { color:#2563eb; }',
+          '    h1 { margin:0 0 8px; font-size:24px; letter-spacing:-0.01em; }',
+          '    p.lead { margin:0 0 18px; color:var(--sub); font-size:13.5px; line-height:1.55; }',
+          '    .label { font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:0.05em; color:var(--sub); margin-bottom:8px; }',
+          '    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); gap:8px; }',
+          '    .idea { appearance:none; border:1px solid var(--border); background:var(--muted); color:var(--text); border-radius:10px; padding:11px 12px; text-align:left; cursor:pointer; display:flex; flex-direction:column; gap:3px; font:inherit; transition:border-color 120ms ease, transform 100ms ease; }',
+          '    .idea:hover { border-color:var(--accent); transform:translateY(-1px); }',
+          '    .idea strong { font-size:12.5px; font-weight:600; }',
+          '    .idea span { font-size:11px; color:var(--sub); line-height:1.35; }',
           '  </style>',
           '</head>',
           '<body>',
           '  <main class="hero">',
+          '    <div class="pill">● Live Preview Ready</div>',
           `    <h1>${safeTitle}</h1>`,
-          '    <p>Your new project is live! Tell Antigravity in chat what you want to build, or click <strong>Select</strong> above to edit any element visually.</p>',
+          '    <p class="lead">Your workspace is live! Describe what you want in chat on the left—or click a starter idea below to watch your app take shape automatically.</p>',
+          '    <div class="label">1-Click Starter Ideas</div>',
+          '    <div class="grid">',
+          '      <button class="idea" type="button" data-starter-prompt="Create a modern, responsive landing page with a clear headline, 3 feature cards, and a call-to-action button.">',
+          '        <strong>✨ Landing Page</strong>',
+          '        <span>Hero, features &amp; call-to-action</span>',
+          '      </button>',
+          '      <button class="idea" type="button" data-starter-prompt="Build an interactive web app with sample items, instant search/filter tabs, and a clean responsive layout.">',
+          '        <strong>🧩 Interactive App</strong>',
+          '        <span>Cards, filters &amp; live state</span>',
+          '      </button>',
+          '      <button class="idea" type="button" data-starter-prompt="Create a clean personal portfolio or showcase site with featured projects, an about section, and a contact card.">',
+          '        <strong>📋 Portfolio &amp; Bio</strong>',
+          '        <span>Projects, story &amp; contact</span>',
+          '      </button>',
+          '    </div>',
           '  </main>',
+          '  <script>',
+          '    document.querySelectorAll("[data-starter-prompt]").forEach(function (btn) {',
+          '      btn.addEventListener("click", function () {',
+          '        var p = btn.getAttribute("data-starter-prompt") || "";',
+          '        if (window.parent && window.parent !== window) {',
+          '          window.parent.postMessage({ source: "__pipegravity_bridge__", type: "starter-prompt", prompt: p }, "*");',
+          '        }',
+          '      });',
+          '    });',
+          '  </script>',
           '</body>',
           '</html>',
           '',
@@ -2771,6 +2843,32 @@ async function handleToolCall(name, args = {}) {
       isError: false,
       content: [{ type: 'text', text: 'Cleared local diagnostic logs.' }],
       structuredContent: snap,
+    };
+  }
+
+  if (name === 'app_open_in_os') {
+    const wsInfo = resolveRequestWorkspaceInfo(args, { passive: true });
+    if (wsInfo.unbound) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'Open or create a project folder first.' }],
+      };
+    }
+    const osResult = openWorkspacePathInOs(wsInfo.ws, {
+      mode: args.mode === 'file' ? 'file' : 'folder',
+      fileUri: typeof args.fileUri === 'string' ? args.fileUri : '',
+    });
+    return {
+      isError: !osResult.ok,
+      content: [
+        {
+          type: 'text',
+          text: osResult.ok
+            ? `Opened ${osResult.openedPath}`
+            : osResult.error || 'Could not open path.',
+        },
+      ],
+      structuredContent: { osOpenResult: osResult },
     };
   }
 

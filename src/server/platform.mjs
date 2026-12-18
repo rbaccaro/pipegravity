@@ -715,3 +715,104 @@ export function fileUriToPath(uri) {
   }
   return null;
 }
+
+const SAFE_TEXT_EDITOR_BASENAME_RE =
+  /^(?:\.env(?:\.[A-Za-z0-9._-]+)?|\.pipegravity\.json|.*\.(?:md|json|ya?ml|txt|toml|html|css))$/i;
+
+/**
+ * Safely reveals the bound workspace folder in the OS file manager or opens an allowlisted
+ * workspace text/config file (such as `.env` or `.pipegravity.json`) in the OS text editor,
+ * without ever reading file contents or invoking a shell.
+ *
+ * @param {string} workspaceDir
+ * @param {{ mode?: 'folder' | 'file', fileUri?: string }} [opts]
+ * @returns {{ ok: boolean, openedPath?: string, mode?: string, dryRun?: boolean, error?: string }}
+ */
+export function openWorkspacePathInOs(workspaceDir, opts = {}) {
+  const canonWs = canonicalizeDirSafe(workspaceDir);
+  if (!canonWs || !fs.existsSync(canonWs)) {
+    return { ok: false, error: 'Project folder is not open yet.' };
+  }
+  let wsStat;
+  try {
+    wsStat = fs.statSync(canonWs);
+  } catch {
+    return { ok: false, error: 'Could not access project folder.' };
+  }
+  if (!wsStat.isDirectory()) {
+    return { ok: false, error: 'Workspace path is not a directory.' };
+  }
+
+  const mode = opts?.mode === 'file' ? 'file' : 'folder';
+  let targetPath = canonWs;
+
+  if (mode === 'file') {
+    const rawRef = String(opts?.fileUri || '').trim();
+    if (!rawRef) {
+      return { ok: false, error: 'No file specified to open.' };
+    }
+    const candidate = rawRef.startsWith('file://')
+      ? fileUriToPath(rawRef)
+      : path.resolve(canonWs, rawRef);
+    if (!candidate || !fs.existsSync(candidate)) {
+      return { ok: false, error: 'Target file does not exist yet.' };
+    }
+    let fileStat;
+    try {
+      fileStat = fs.statSync(candidate);
+    } catch {
+      return { ok: false, error: 'Could not access target file.' };
+    }
+    if (!fileStat.isFile()) {
+      return { ok: false, error: 'Target path is not a regular file.' };
+    }
+    const realFile = canonicalizeDirSafe(candidate);
+    if (!isPathInsideWorkspace(realFile, canonWs)) {
+      return {
+        ok: false,
+        error: 'Security guard: refused to open a file outside the active project folder.',
+      };
+    }
+    const baseName = path.basename(realFile);
+    if (!SAFE_TEXT_EDITOR_BASENAME_RE.test(baseName)) {
+      return {
+        ok: false,
+        error: `Security guard: "${baseName}" is not an allowlisted text/config file.`,
+      };
+    }
+    targetPath = realFile;
+  }
+
+  if (process.env.PIPEGRAVITY_DRY_RUN_OS_OPEN === '1') {
+    return { ok: true, openedPath: targetPath, mode, dryRun: true };
+  }
+
+  try {
+    const env = buildChildEnv();
+    let bin = 'xdg-open';
+    let args = [targetPath];
+    if (IS_MAC) {
+      bin = 'open';
+      args = mode === 'file' ? ['-t', targetPath] : [targetPath];
+    } else if (IS_WINDOWS) {
+      bin = mode === 'file' ? 'notepad.exe' : 'explorer.exe';
+      args = [targetPath];
+    }
+    const child = spawn(bin, args, {
+      env,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false,
+    });
+    child.on('error', () => {
+      // Ignore missing desktop opener on headless hosts
+    });
+    child.unref();
+    return { ok: true, openedPath: targetPath, mode };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not launch system opener.',
+    };
+  }
+}
