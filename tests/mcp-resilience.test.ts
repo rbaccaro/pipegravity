@@ -5,13 +5,21 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { CloudAuthResult } from '../src/ui/types';
 import {
+  HOST_MCP_TOOL_DEADLINE_MS,
+  MAX_SAFE_TOOL_TIMEOUT_MS,
   UI_MESSAGE_TIMEOUT_MS,
   connectWithRetry,
   formatMcpErrorForToast,
   getToolTimeoutMs,
   isTransientMcpTransportError,
 } from '../src/ui/mcp-resilience';
+import {
+  cancelGcloudLogin,
+  getGcloudLoginStatus,
+  startGcloudLogin,
+} from '../src/server/cloud-integrations.mjs';
 import { installLatestPluginUpdate } from '../src/server/updater.mjs';
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -76,33 +84,188 @@ afterEach(() => {
   }
 });
 
-describe('MCP Timeout & Transport Resilience (-32001 / -32000)', () => {
-  it('assigns appropriate per-tool timeout budgets for long-running OAuth, Git, and passive polls', () => {
-    expect(getToolTimeoutMs('app_cloud_auth', { action: 'login' })).toBe(210_000);
+describe('MCP Timeout & Transport Resilience (-32001 / -32000 / gRPC 4 deadline_exceeded)', () => {
+  it('keeps all per-tool timeout budgets strictly below Antigravity Host 180s gRPC deadline', () => {
+    expect(getToolTimeoutMs('app_cloud_auth', { action: 'login' })).toBe(30_000);
+    expect(getToolTimeoutMs('app_cloud_auth', { action: 'login_status' })).toBe(25_000);
+    expect(getToolTimeoutMs('app_cloud_auth', { action: 'cancel_login' })).toBe(25_000);
     expect(getToolTimeoutMs('app_cloud_auth', { action: 'create_project' })).toBe(90_000);
     expect(getToolTimeoutMs('app_cloud_auth', { action: 'list_accounts' })).toBe(30_000);
-    expect(getToolTimeoutMs('app_clone_repo')).toBe(180_000);
-    expect(getToolTimeoutMs('app_create_pr')).toBe(180_000);
-    expect(getToolTimeoutMs('app_github_collab')).toBe(180_000);
-    expect(getToolTimeoutMs('app_update_plugin')).toBe(180_000);
+
+    for (const netTool of [
+      'app_clone_repo',
+      'app_create_pr',
+      'app_create_draft_pr',
+      'app_github_collab',
+      'app_update_plugin',
+      'app_propose_upstream',
+    ]) {
+      const budget = getToolTimeoutMs(netTool);
+      expect(budget).toBe(MAX_SAFE_TOOL_TIMEOUT_MS);
+      expect(budget).toBeLessThan(HOST_MCP_TOOL_DEADLINE_MS);
+    }
+
     expect(getToolTimeoutMs('app_get_status', { passive: true })).toBe(15_000);
     expect(getToolTimeoutMs('app_log_diagnostic')).toBe(10_000);
     expect(getToolTimeoutMs('app_save_settings')).toBe(90_000);
     expect(UI_MESSAGE_TIMEOUT_MS).toBe(180_000);
   });
 
-  it('classifies transient -32001/-32000 errors without masking genuine UI runtime bugs', () => {
+  it('classifies transient -32001/-32000 and Host gRPC 4/14 deadline errors without masking genuine UI bugs', () => {
     const timeoutErr = Object.assign(new Error('MCP error -32001: Request timed out'), { code: -32001 });
     const closedErr = Object.assign(new Error('MCP error -32000: Connection closed'), { code: -32000 });
+    const hostDeadlineErr = Object.assign(
+      new Error(
+        'MCP error 4: [deadline_exceeded] failed to call MCP tool app_cloud_auth for an app: MCP tool call to server "pipegravity_pipegravity" timed out after 3m0s: context deadline exceeded',
+      ),
+      { code: 4 },
+    );
+    const hostDeadlineMsgOnly = new Error(
+      'McpError: MCP error 4: [deadline_exceeded] failed to call MCP tool app_cloud_auth for an app: context deadline exceeded',
+    );
+    const hostUnavailableErr = Object.assign(
+      new Error('MCP error 14: [unavailable] transport is closing'),
+      { code: 14 },
+    );
     const abortErr = Object.assign(new Error('Frame torn down'), { name: 'AbortError' });
     const realBug = new TypeError("Cannot read properties of undefined (reading 'foo')");
 
     expect(isTransientMcpTransportError(timeoutErr)).toBe(true);
     expect(isTransientMcpTransportError(closedErr)).toBe(true);
+    expect(isTransientMcpTransportError(hostDeadlineErr)).toBe(true);
+    expect(isTransientMcpTransportError(hostDeadlineMsgOnly)).toBe(true);
+    expect(isTransientMcpTransportError(hostUnavailableErr)).toBe(true);
     expect(isTransientMcpTransportError(abortErr)).toBe(true);
     expect(isTransientMcpTransportError(realBug)).toBe(false);
     expect(formatMcpErrorForToast(timeoutErr)).toContain('timed out');
+    expect(formatMcpErrorForToast(hostDeadlineErr)).toContain('timed out');
     expect(formatMcpErrorForToast(closedErr)).toContain('paused briefly');
+    expect(formatMcpErrorForToast(hostUnavailableErr)).toContain('paused briefly');
+  });
+
+  it('dispatches Google Cloud browser sign-in non-blockingly, polls completion, and supports cancellation', async () => {
+    const mockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-mock-gcloud-'));
+    tempDirs.push(mockDir);
+
+    const stateFile = path.join(mockDir, 'auth-state.json');
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify([{ account: 'existing@example.com', status: 'ACTIVE' }]),
+      'utf8',
+    );
+
+    const scriptJs = path.join(mockDir, 'fake-gcloud.mjs');
+    fs.writeFileSync(
+      scriptJs,
+      [
+        `import fs from 'node:fs';`,
+        `const args = process.argv.slice(2);`,
+        `const stateFile = ${JSON.stringify(stateFile)};`,
+        `if (args[0] === 'auth' && args[1] === 'list') {`,
+        `  process.stdout.write(fs.readFileSync(stateFile, 'utf8'));`,
+        `  process.exit(0);`,
+        `}`,
+        `if (args[0] === 'projects' && args[1] === 'list') {`,
+        `  process.stdout.write(JSON.stringify([{ projectId: 'demo-cloud-app', name: 'Demo Cloud App' }]));`,
+        `  process.exit(0);`,
+        `}`,
+        `if (args[0] === 'auth' && args[1] === 'login') {`,
+        `  if (!args.includes('--no-activate')) process.exit(2);`,
+        `  const delayMs = args.includes('slow@example.com') ? 30000 : 450;`,
+        `  setTimeout(() => {`,
+        `    const nextAcct = args.find((a) => a.includes('@')) || 'newbuilder@example.edu';`,
+        `    const cur = JSON.parse(fs.readFileSync(stateFile, 'utf8'));`,
+        `    cur.push({ account: nextAcct, status: 'INACTIVE' });`,
+        `    fs.writeFileSync(stateFile, JSON.stringify(cur), 'utf8');`,
+        `    process.stderr.write('You are now logged in as [' + nextAcct + '].\\n');`,
+        `    process.exit(0);`,
+        `  }, delayMs);`,
+        `}`,
+      ].join('\n'),
+      'utf8',
+    );
+
+    let gcloudBin: string;
+    if (process.platform === 'win32') {
+      gcloudBin = path.join(mockDir, 'fake-gcloud.cmd');
+      fs.writeFileSync(gcloudBin, `@echo off\r\n"${process.execPath}" "${scriptJs}" %*\r\n`, 'utf8');
+    } else {
+      gcloudBin = path.join(mockDir, 'fake-gcloud');
+      fs.writeFileSync(gcloudBin, `#!/bin/sh\nexec "${process.execPath}" "${scriptJs}" "$@"\n`, {
+        mode: 0o755,
+      });
+    }
+
+    // 1. Non-blocking start returns `pending` immediately instead of holding an open RPC
+    const t0 = Date.now();
+    const started = await startGcloudLogin('', { gcloudBin, earlySettleMs: 80 });
+    const startElapsed = Date.now() - t0;
+    expect(started.ok).toBe(true);
+    expect(started.status).toBe('pending');
+    expect(started.loginId).toBeTruthy();
+    expect(startElapsed).toBeLessThan(1500);
+
+    // 2. Polling `getGcloudLoginStatus` transitions cleanly to `completed` with newly added account & projects
+    let finalRes: CloudAuthResult = started as CloudAuthResult;
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((r) => setTimeout(r, 80));
+      finalRes = (await getGcloudLoginStatus({ loginId: started.loginId })) as CloudAuthResult;
+      if (finalRes.status !== 'pending') break;
+    }
+    expect(finalRes.ok).toBe(true);
+    expect(finalRes.status).toBe('completed');
+    expect(finalRes.signedInAccount).toBe('newbuilder@example.edu');
+    expect(finalRes.projects).toEqual([{ projectId: 'demo-cloud-app', name: 'Demo Cloud App' }]);
+
+    // 3. Long-waiting browser OAuth can be cancelled immediately without leaving orphan processes
+    const slowStarted = await startGcloudLogin('slow@example.com', {
+      gcloudBin,
+      earlySettleMs: 80,
+    });
+    expect(slowStarted.status).toBe('pending');
+    const cancelled = await cancelGcloudLogin();
+    expect(cancelled.ok).toBe(true);
+    expect(cancelled.status).toBe('cancelled');
+  });
+
+  it('exposes login_status and cancel_login actions on app_cloud_auth over stdio MCP', async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-cloud-rpc-state-'));
+    tempDirs.push(stateDir);
+    const client = new MiniStdioClient({ PLUGIN_DATA: stateDir });
+    clients.push(client);
+
+    await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'cloud-auth-test', version: '1.0.0' },
+    });
+
+    const listResp = await client.request('tools/list', {});
+    const tools = (listResp.result as { tools: Array<{ name: string; inputSchema: { properties: { action: { enum: string[] } } } }> }).tools;
+    const cloudTool = tools.find((t) => t.name === 'app_cloud_auth');
+    expect(cloudTool?.inputSchema.properties.action.enum).toEqual(
+      expect.arrayContaining(['list_accounts', 'list_projects', 'login', 'login_status', 'cancel_login', 'create_project']),
+    );
+
+    const statusResp = await client.request('tools/call', {
+      name: 'app_cloud_auth',
+      arguments: { action: 'login_status' },
+    });
+    const statusData = (
+      statusResp.result as { structuredContent: { cloudAuthResult: { ok: boolean; status: string } } }
+    ).structuredContent.cloudAuthResult;
+    expect(statusData.ok).toBe(true);
+    expect(statusData.status).toBe('idle');
+
+    const invalidResp = await client.request('tools/call', {
+      name: 'app_cloud_auth',
+      arguments: { action: 'login', account: 'not-an-email' },
+    });
+    const invalidData = (
+      invalidResp.result as { structuredContent: { cloudAuthResult: { ok: boolean; status: string } } }
+    ).structuredContent.cloudAuthResult;
+    expect(invalidData.ok).toBe(false);
+    expect(invalidData.status).toBe('failed');
   });
 
   it('retries app.connect() on transient transport errors and fails fast on non-transient errors', async () => {

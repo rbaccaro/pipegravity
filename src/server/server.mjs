@@ -31,10 +31,12 @@ import {
 } from './detector.mjs';
 import {
   buildCloudStepEnv,
+  cancelGcloudLogin,
   createGcloudProject,
+  getGcloudLoginStatus,
   listGcloudAccounts,
   listGcloudProjects,
-  loginGcloudAccount,
+  startGcloudLogin,
 } from './cloud-integrations.mjs';
 import {
   clearDiagnostics,
@@ -1094,11 +1096,22 @@ const TOOLS = [
         workspacePath: { type: 'string' },
         action: {
           type: 'string',
-          enum: ['list_accounts', 'list_projects', 'login', 'create_project'],
+          enum: [
+            'list_accounts',
+            'list_projects',
+            'login',
+            'login_status',
+            'cancel_login',
+            'create_project',
+          ],
         },
         account: {
           type: 'string',
           description: 'Optional Google account email for list_projects, create_project, or re-authenticating in login.',
+        },
+        loginId: {
+          type: 'string',
+          description: 'Optional background sign-in session ID when action is "login_status".',
         },
         projectId: {
           type: 'string',
@@ -2543,35 +2556,45 @@ async function handleToolCall(name, args = {}) {
       };
     }
     if (action === 'login') {
-      const loginRes = await loginGcloudAccount(account);
-      const targetAccount = loginRes.signedInAccount || account;
-      let projects = [];
-      let projectsError = '';
-      let reauthRequired = Boolean(loginRes.reauthRequired);
-      if (loginRes.ok && targetAccount) {
-        const projRes = await listGcloudProjects(targetAccount);
-        if (projRes.ok) {
-          projects = projRes.projects || [];
-        } else {
-          projectsError = projRes.error || '';
-          reauthRequired = Boolean(projRes.reauthRequired);
-        }
-      }
-      const cloudAuthResult = {
-        ...loginRes,
-        account: targetAccount,
-        projects,
-        projectsError,
-        reauthRequired,
-      };
+      const cloudAuthResult = await startGcloudLogin(account);
       return {
         isError: false,
         content: [
           {
             type: 'text',
-            text: loginRes.ok
-              ? loginRes.message || 'Signed in Google account.'
-              : loginRes.error || 'Google Cloud sign-in failed.',
+            text: cloudAuthResult.ok
+              ? cloudAuthResult.message || 'Started Google Cloud browser sign-in.'
+              : cloudAuthResult.error || 'Google Cloud sign-in failed.',
+          },
+        ],
+        structuredContent: { cloudAuthResult },
+      };
+    }
+    if (action === 'login_status') {
+      const cloudAuthResult = await getGcloudLoginStatus({
+        loginId: String(args.loginId || ''),
+      });
+      return {
+        isError: false,
+        content: [
+          {
+            type: 'text',
+            text: cloudAuthResult.ok
+              ? cloudAuthResult.message || `Google Cloud sign-in status: ${cloudAuthResult.status}.`
+              : cloudAuthResult.error || 'Google Cloud sign-in failed.',
+          },
+        ],
+        structuredContent: { cloudAuthResult },
+      };
+    }
+    if (action === 'cancel_login') {
+      const cloudAuthResult = await cancelGcloudLogin();
+      return {
+        isError: false,
+        content: [
+          {
+            type: 'text',
+            text: cloudAuthResult.message || 'Cancelled Google Cloud sign-in.',
           },
         ],
         structuredContent: { cloudAuthResult },
@@ -3177,6 +3200,7 @@ async function onJsonRpcLine(rawLine) {
 }
 
 function cleanupAndExit() {
+  void cancelGcloudLogin();
   for (const session of workspaceSessions.values()) {
     if (session.activeChild) {
       killProcessTree(session.activeChild);

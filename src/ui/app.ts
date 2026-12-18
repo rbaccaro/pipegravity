@@ -220,6 +220,7 @@ const COMMON_GCP_REGIONS = [
 let cloudAccountsLoaded = false;
 let cloudAccountsLoading = false;
 let cloudLoginInFlight = false;
+let cloudLoginPollToken = 0;
 let cloudProjectsLoading = false;
 let cloudCreateProjectInFlight = false;
 let showCreateGcpProject = false;
@@ -2602,8 +2603,73 @@ async function loadCloudProjects(account: string, force = false) {
   }
 }
 
+async function applyCompletedCloudLoginResult(data: CloudAuthResult, fallbackAccount = '') {
+  cloudGcloudInstalled = data.gcloudInstalled !== false;
+  if (Array.isArray(data.accounts)) {
+    cloudAccounts = data.accounts;
+    cloudAccountsLoaded = true;
+  }
+  if (data.status === 'cancelled') {
+    cloudAuthError = '';
+    showToast('Cancelled Google Cloud sign-in.');
+    return;
+  }
+  if (data.ok) {
+    const signedIn = data.signedInAccount || data.account || fallbackAccount;
+    const d = ensureSettingsDraft();
+    const projects = Array.isArray(data.projects) ? data.projects : [];
+    if (signedIn && Array.isArray(data.projects)) {
+      cloudProjectsByAccount[signedIn] = projects;
+    }
+    let nextProjId = d?.gcpProjectId || '';
+    if (!nextProjId && projects.length === 1) {
+      nextProjId = projects[0].projectId;
+    }
+    if (d && signedIn) {
+      d.gcpAccount = signedIn;
+      d.gcpProjectId = nextProjId;
+    }
+    cloudReauthRequired = Boolean(data.reauthRequired);
+    cloudAuthError = data.projectsError || '';
+    if (signedIn) {
+      // Persist the newly connected account immediately so reloads never lose it
+      await saveCloudIdentityOnly(signedIn, nextProjId, d?.gcpRegion || '', { silent: true });
+      if (!Array.isArray(data.projects)) {
+        await loadCloudProjects(signedIn, true);
+      }
+      const resolvedProjects = cloudProjectsByAccount[signedIn] || projects;
+      if (resolvedProjects.length === 0 && !cloudReauthRequired) {
+        showCreateGcpProject = true;
+        showToast(`Connected ${signedIn}. No GCP projects yet — create one below or click Connect.`);
+      } else {
+        showToast(data.message || `Connected and saved ${signedIn}.`);
+      }
+    } else {
+      showToast(data.message || 'Signed in Google account.');
+    }
+  } else {
+    cloudReauthRequired = Boolean(data.reauthRequired);
+    cloudAuthError = data.error || 'Google Cloud sign-in did not complete.';
+    showToast(cloudAuthError);
+  }
+}
+
+async function cancelCloudLogin() {
+  cloudLoginPollToken += 1;
+  cloudLoginInFlight = false;
+  cloudAuthError = '';
+  refreshActiveCloudViews();
+  try {
+    await callAppTool('app_cloud_auth', { action: 'cancel_login' });
+  } catch {
+    // ignore transport hiccup on cancel
+  }
+  showToast('Cancelled Google Cloud sign-in.');
+}
+
 async function triggerCloudLogin(account = '') {
   if (cloudLoginInFlight) return;
+  const myToken = ++cloudLoginPollToken;
   cloudLoginInFlight = true;
   cloudAuthError = '';
   refreshActiveCloudViews();
@@ -2613,52 +2679,78 @@ async function triggerCloudLogin(account = '') {
       action: 'login',
       ...(account ? { account } : {}),
     });
+    if (myToken !== cloudLoginPollToken) return;
     const data = (res.structuredContent as { cloudAuthResult?: CloudAuthResult } | undefined)
       ?.cloudAuthResult;
-    if (data) {
-      cloudGcloudInstalled = data.gcloudInstalled !== false;
-      if (Array.isArray(data.accounts)) {
-        cloudAccounts = data.accounts;
-        cloudAccountsLoaded = true;
+    if (!data) {
+      const firstBlock = res.content?.[0];
+      const errMsg =
+        (firstBlock && 'text' in firstBlock ? firstBlock.text : '') ||
+        'Could not start Google Cloud sign-in.';
+      cloudAuthError = errMsg;
+      showToast(errMsg);
+      return;
+    }
+    cloudGcloudInstalled = data.gcloudInstalled !== false;
+    if (Array.isArray(data.accounts)) {
+      cloudAccounts = data.accounts;
+      cloudAccountsLoaded = true;
+    }
+
+    if (data.status !== 'pending') {
+      await applyCompletedCloudLoginResult(data, account);
+      return;
+    }
+
+    const loginId = data.loginId || '';
+    showToast(
+      data.message ||
+        'Complete Google sign-in in your browser — PipeGravity will connect automatically.',
+    );
+    refreshActiveCloudViews();
+
+    const pollDeadline = Date.now() + 310_000;
+    while (myToken === cloudLoginPollToken && Date.now() < pollDeadline) {
+      await new Promise((r) => window.setTimeout(r, 2000));
+      if (myToken !== cloudLoginPollToken) return;
+
+      const pollRes = await callAppTool('app_cloud_auth', {
+        action: 'login_status',
+        ...(loginId ? { loginId } : {}),
+      });
+      if (myToken !== cloudLoginPollToken) return;
+
+      const pollData = (
+        pollRes.structuredContent as { cloudAuthResult?: CloudAuthResult } | undefined
+      )?.cloudAuthResult;
+      if (!pollData || pollData.status === 'pending') {
+        continue;
       }
-      if (data.ok) {
-        const signedIn = data.signedInAccount || data.account || account;
-        const d = ensureSettingsDraft();
-        const projects = Array.isArray(data.projects) ? data.projects : [];
-        if (signedIn) {
-          cloudProjectsByAccount[signedIn] = projects;
-        }
-        let nextProjId = d?.gcpProjectId || '';
-        if (!nextProjId && projects.length === 1) {
-          nextProjId = projects[0].projectId;
-        }
-        if (d && signedIn) {
-          d.gcpAccount = signedIn;
-          d.gcpProjectId = nextProjId;
-        }
-        cloudReauthRequired = Boolean(data.reauthRequired);
-        cloudAuthError = data.projectsError || '';
-        if (signedIn) {
-          // Persist the newly connected account immediately so reloads never lose it
-          await saveCloudIdentityOnly(signedIn, nextProjId, d?.gcpRegion || '', { silent: true });
-          if (projects.length === 0 && !cloudReauthRequired) {
-            showCreateGcpProject = true;
-            showToast(`Connected ${signedIn}. No GCP projects yet — create one below or click Connect.`);
-          } else {
-            showToast(data.message || `Connected and saved ${signedIn}.`);
-          }
-        } else {
-          showToast(data.message || 'Signed in Google account.');
-        }
-      } else {
-        cloudReauthRequired = Boolean(data.reauthRequired);
-        cloudAuthError = data.error || 'Google Cloud sign-in did not complete.';
-        showToast(cloudAuthError);
+      if (pollData.status === 'idle') {
+        break;
       }
+      await applyCompletedCloudLoginResult(pollData, account);
+      return;
+    }
+
+    if (myToken === cloudLoginPollToken) {
+      cloudAuthError = 'Google sign-in timed out in browser. Click "+ Add" to try again.';
+      showToast(cloudAuthError);
+    }
+  } catch (err) {
+    if (myToken === cloudLoginPollToken) {
+      const errMsg = formatMcpErrorForToast(
+        err,
+        err instanceof Error ? err.message : 'Google Cloud sign-in did not complete.',
+      );
+      cloudAuthError = errMsg;
+      showToast(errMsg);
     }
   } finally {
-    cloudLoginInFlight = false;
-    refreshActiveCloudViews();
+    if (myToken === cloudLoginPollToken) {
+      cloudLoginInFlight = false;
+      refreshActiveCloudViews();
+    }
   }
 }
 
@@ -2703,9 +2795,18 @@ async function createCloudProjectAndSave(account: string, projectId: string, pro
       showToast(`Created and saved GCP project "${createdId}".`);
     } else {
       cloudReauthRequired = Boolean(data?.reauthRequired);
-      cloudAuthError = data?.error || `Could not create GCP project "${cleanId}".`;
+      const firstBlock = res.content?.[0];
+      const fallbackText = firstBlock && 'text' in firstBlock ? firstBlock.text : '';
+      cloudAuthError =
+        data?.error || fallbackText || `Could not create GCP project "${cleanId}".`;
       showToast(cloudAuthError);
     }
+  } catch (err) {
+    cloudAuthError = formatMcpErrorForToast(
+      err,
+      `Could not create GCP project "${cleanId}".`,
+    );
+    showToast(cloudAuthError);
   } finally {
     cloudCreateProjectInFlight = false;
     refreshActiveCloudViews();
@@ -3931,6 +4032,11 @@ function renderSettingsDrawer() {
                   <button id="btn-cloud-login" class="pg-btn" ${cloudLoginInFlight ? 'disabled' : ''} type="button" title="Add or re-authenticate a Google account">
                     ${cloudLoginInFlight ? 'Signing in…' : cloudReauthRequired ? 'Re-auth' : '+ Add'}
                   </button>
+                  ${
+                    cloudLoginInFlight
+                      ? `<button id="btn-cloud-cancel-login" class="pg-btn" type="button" title="Cancel pending browser sign-in">Cancel</button>`
+                      : ''
+                  }
                   <button id="btn-cloud-refresh-accounts" class="pg-btn" ${cloudAccountsLoading ? 'disabled' : ''} type="button" title="Refresh signed-in accounts">↻</button>
                 </div>
               </label>
@@ -4134,6 +4240,9 @@ function renderSettingsDrawer() {
     document.getElementById('btn-cloud-login')?.addEventListener('click', () => {
       const targetReauth = cloudReauthRequired ? draft.gcpAccount : '';
       void triggerCloudLogin(targetReauth);
+    });
+    document.getElementById('btn-cloud-cancel-login')?.addEventListener('click', () => {
+      void cancelCloudLogin();
     });
     document.getElementById('btn-cloud-refresh-accounts')?.addEventListener('click', () => {
       void loadCloudAccounts(true);
