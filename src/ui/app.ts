@@ -4309,6 +4309,8 @@ function renderSettingsDrawer() {
 
   /* ---------------- SCOPE 5: HELP (Compact Updates, Quick Guide & PipeGravity Plugin Feedback) ---------------- */
   const diagCount = snapshot.diagnostics?.totalCount || 0;
+  const staleDiagCount = snapshot.diagnostics?.staleCount || 0;
+  const totalStoredDiagCount = diagCount + staleDiagCount;
   const upd = pluginUpdateInfo || snapshot.updateInfo || null;
   if ((!upd || !upd.checked) && !updateCheckInFlight) {
     updateCheckInFlight = true;
@@ -4495,8 +4497,12 @@ function renderSettingsDrawer() {
         <div class="pg-actions-row">
           <button class="pg-btn" data-fb-kind="pr" type="button">${ICONS.branch} Contribute Plugin PR</button>
           ${
-            diagCount > 0
-              ? `<button id="btn-clear-diagnostics" class="pg-btn" type="button">Clear Diagnostics (${diagCount})</button>`
+            totalStoredDiagCount > 0
+              ? `<button id="btn-clear-diagnostics" class="pg-btn" type="button">${
+                  diagCount === 0 && staleDiagCount > 0
+                    ? `Clear Old Logs (${staleDiagCount})`
+                    : `Clear Diagnostics (${totalStoredDiagCount})`
+                }</button>`
               : `<span class="pg-subtitle" style="font-size:11px;">0 local plugin errors</span>`
           }
         </div>

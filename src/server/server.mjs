@@ -1278,7 +1278,7 @@ async function buildSnapshot(ws, extra = {}) {
       pluginRoot: PLUGIN_ROOT,
       upstreamContribDir: resolveUpstreamContribDir(PLUGIN_ROOT),
       upstreamRepoUrl: UPSTREAM_REPO_URL,
-      diagnostics: readDiagnostics({ limit: 15 }),
+      diagnostics: readDiagnostics({ limit: 15, currentVersion: SERVER_VERSION }),
       stack: {
         projectName: 'New Project',
         framework: 'starter',
@@ -1409,7 +1409,7 @@ async function buildSnapshot(ws, extra = {}) {
     upstreamContribDir: resolveUpstreamContribDir(PLUGIN_ROOT),
     upstreamRepoUrl: UPSTREAM_REPO_URL,
     updateInfo: getCachedUpdateInfo(SERVER_VERSION),
-    diagnostics: readDiagnostics({ limit: 15 }),
+    diagnostics: readDiagnostics({ limit: 15, currentVersion: SERVER_VERSION }),
     stack: {
       ...stack,
       configFileUri: stack.configFilePath ? pathToFileUri(stack.configFilePath) : undefined,
@@ -2854,7 +2854,10 @@ async function handleToolCall(name, args = {}) {
     return {
       isError: false,
       content: [{ type: 'text', text: 'Recorded diagnostic.' }],
-      structuredContent: { entry, diagnostics: readDiagnostics({ limit: 15 }) },
+      structuredContent: {
+        entry,
+        diagnostics: readDiagnostics({ limit: 15, currentVersion: SERVER_VERSION }),
+      },
     };
   }
 

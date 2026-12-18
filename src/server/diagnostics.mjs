@@ -161,6 +161,7 @@ export function recordDiagnostic(
       stack: cleanStack || prev.stack || '',
       framework: framework || prev.framework || '',
       step: step || prev.step || '',
+      version: String(version || prev.version || '0.2.0'),
       lastSeenAt: nowIso,
       occurrences: (Number(prev.occurrences) || 1) + 1,
     };
@@ -200,21 +201,38 @@ export function isPluginErrorCategory(category) {
   return PLUGIN_ERROR_CATEGORIES.has(String(category || ''));
 }
 
+export function normalizePluginVersion(version) {
+  return String(version || '')
+    .trim()
+    .replace(/^v/i, '');
+}
+
 export function readDiagnostics(
-  { limit = 25, pluginOnly = false } = {},
+  { limit = 25, pluginOnly = false, currentVersion = '', includeStaleVersions = false } = {},
   diagFilePath = getDiagnosticsFilePath(),
 ) {
   const all = loadRawEntries(diagFilePath);
+  const targetVersion = normalizePluginVersion(currentVersion);
+  const staleCount = targetVersion
+    ? all.filter((e) => normalizePluginVersion(e.version) !== targetVersion).length
+    : 0;
+  const versionScoped =
+    targetVersion && !includeStaleVersions
+      ? all.filter((e) => normalizePluginVersion(e.version) === targetVersion)
+      : all;
   const filtered = pluginOnly
-    ? all.filter((e) => UPSTREAM_DIAGNOSTIC_CATEGORIES.has(e.category))
-    : all;
+    ? versionScoped.filter((e) => UPSTREAM_DIAGNOSTIC_CATEGORIES.has(e.category))
+    : versionScoped;
   const newestFirst = [...filtered].reverse();
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 25));
-  const pluginErrorsCount = all.filter((e) => PLUGIN_ERROR_CATEGORIES.has(e.category)).length;
+  const pluginErrorsCount = versionScoped.filter((e) =>
+    PLUGIN_ERROR_CATEGORIES.has(e.category),
+  ).length;
 
   return {
-    totalCount: all.length,
+    totalCount: versionScoped.length,
     pluginErrorsCount,
+    staleCount,
     entries: newestFirst.slice(0, safeLimit),
   };
 }
@@ -227,7 +245,7 @@ export function clearDiagnostics(diagFilePath = getDiagnosticsFilePath()) {
   } catch {
     // ignore
   }
-  return { totalCount: 0, pluginErrorsCount: 0, entries: [] };
+  return { totalCount: 0, pluginErrorsCount: 0, staleCount: 0, entries: [] };
 }
 
 /**
@@ -257,8 +275,10 @@ export function formatUpstreamProposalMarkdown({
   if (Array.isArray(diagnostics) && diagnostics.length > 0) {
     sections.push('', '## Sanitized Diagnostic Log Excerpt');
     for (const d of diagnostics.slice(0, 5)) {
+      const entryVersion = normalizePluginVersion(d.version);
+      const versionTag = entryVersion ? ` · \`v${sanitizeDiagnosticText(entryVersion, 32)}\`` : '';
       sections.push(
-        `- **[${sanitizeDiagnosticText(d.category, 40)} · \`${sanitizeDiagnosticText(d.fingerprint, 20)}\` · ${Number(d.occurrences) || 1}x]** ${sanitizeDiagnosticText(d.message, 300)}`,
+        `- **[${sanitizeDiagnosticText(d.category, 40)} · \`${sanitizeDiagnosticText(d.fingerprint, 20)}\`${versionTag} · ${Number(d.occurrences) || 1}x]** ${sanitizeDiagnosticText(d.message, 300)}`,
       );
       if (d.stack) {
         sections.push('  ```text', `  ${sanitizeDiagnosticText(d.stack, 600)}`, '  ```');

@@ -197,6 +197,7 @@ export interface DiagnosticEntry {
   stack: string;
   framework: string;
   step: string;
+  version?: string;
   occurrences: number;
   lastSeenAt: string;
 }
@@ -204,6 +205,7 @@ export interface DiagnosticEntry {
 export interface DiagnosticsReport {
   totalCount: number;
   pluginErrorsCount: number;
+  staleCount?: number;
   entries: DiagnosticEntry[];
 }
 
