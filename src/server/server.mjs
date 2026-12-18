@@ -2662,9 +2662,11 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_list_gcloud_resources') {
-    const wsPath = resolveWorkspace(args.workspacePath) || activeWorkspace || '';
-    const session = wsPath ? getOrCreateSession(wsPath) : null;
-    const savedCloud = session?.stack?.cloud || {};
+    const wsInfo = resolveRequestWorkspaceInfo(args, { passive: true });
+    const wsPath = !wsInfo.unbound && wsInfo.ws ? wsInfo.ws : '';
+    const savedCloud = wsPath
+      ? detectWorkspaceStack(wsPath, getWorkspaceOverrides(wsPath)).cloud || {}
+      : {};
     const account = String(args.account || savedCloud.gcpAccount || '').trim();
     const projectId = String(args.projectId || savedCloud.gcpProjectId || '').trim();
     const region = String(args.region || savedCloud.gcpRegion || '').trim();
