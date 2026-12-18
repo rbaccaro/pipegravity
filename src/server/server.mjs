@@ -38,6 +38,7 @@ import {
 } from './cloud-integrations.mjs';
 import {
   clearDiagnostics,
+  isPluginErrorCategory,
   readDiagnostics,
   recordDiagnostic,
 } from './diagnostics.mjs';
@@ -88,7 +89,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.10';
+const SERVER_VERSION = '0.3.11';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -358,6 +359,47 @@ function resolveRequestWorkspaceInfo(args = {}, { passive = false } = {}) {
 
 function resolveRequestWorkspace(args = {}, options = {}) {
   return resolveRequestWorkspaceInfo(args, options).ws;
+}
+
+const autoReportInFlightKeys = new Set();
+
+/**
+ * Opt-in only (OFF by default): automatically submits a fingerprint-deduplicated
+ * sanitized GitHub issue for new plugin crashes when `persistedState.autoReportCrashes`
+ * is explicitly enabled and `gh` CLI is signed in.
+ */
+function maybeAutoReportCrash(entry) {
+  if (!persistedState.autoReportCrashes) return;
+  if (!entry || !entry.fingerprint || !isPluginErrorCategory(entry.category)) return;
+  const dedupeKey = `${SERVER_VERSION}:${entry.fingerprint}`;
+  const alreadyReported = Array.isArray(persistedState.reportedCrashKeys)
+    ? persistedState.reportedCrashKeys
+    : [];
+  if (alreadyReported.includes(dedupeKey) || autoReportInFlightKeys.has(dedupeKey)) {
+    return;
+  }
+  autoReportInFlightKeys.add(dedupeKey);
+  void submitUpstreamProposalAsync({
+    kind: 'bug',
+    title: `[Auto-Report][${entry.category}]: ${String(entry.message || 'Plugin runtime error').slice(0, 90)}`,
+    description: `Automatically captured sanitized PipeGravity plugin error (opt-in enabled).\n\n- **Category**: \`${entry.category}\`\n- **Fingerprint**: \`${entry.fingerprint}\`\n- **Message**: ${entry.message}`,
+    includeDiagnostics: true,
+    fingerprint: entry.fingerprint,
+    version: SERVER_VERSION,
+  })
+    .then((res) => {
+      if (res?.ok && res.submittedVia === 'gh') {
+        const nextKeys = [...alreadyReported, dedupeKey].slice(-100);
+        persistedState.reportedCrashKeys = nextKeys;
+        savePersistedState(persistedState);
+      }
+    })
+    .catch(() => {
+      // Never interrupt user workflow on auto-report network errors
+    })
+    .finally(() => {
+      autoReportInFlightKeys.delete(dedupeKey);
+    });
 }
 
 function getWorkspaceOverrides(ws) {
@@ -1002,6 +1044,7 @@ const TOOLS = [
         prodUrl: { type: 'string' },
         cloud: CLOUD_CONFIG_SCHEMA,
         autoHeal: { type: 'boolean' },
+        autoReportCrashes: { type: 'boolean' },
         gates: GATES_SCHEMA,
         exportToRepo: { type: 'boolean' },
         resetOverrides: { type: 'boolean' },
@@ -1173,6 +1216,7 @@ async function buildSnapshot(ws, extra = {}) {
       candidateProjects: [],
       hasLocalOverrides: false,
       autoHeal: false,
+      autoReportCrashes: Boolean(persistedState.autoReportCrashes),
       pluginRoot: PLUGIN_ROOT,
       upstreamContribDir: resolveUpstreamContribDir(PLUGIN_ROOT),
       upstreamRepoUrl: UPSTREAM_REPO_URL,
@@ -1301,6 +1345,7 @@ async function buildSnapshot(ws, extra = {}) {
     ],
     hasLocalOverrides: hasWorkspaceOverrides(ws),
     autoHeal: getWorkspaceAutoHeal(ws),
+    autoReportCrashes: Boolean(persistedState.autoReportCrashes),
     pluginRoot: PLUGIN_ROOT,
     upstreamContribDir: resolveUpstreamContribDir(PLUGIN_ROOT),
     upstreamRepoUrl: UPSTREAM_REPO_URL,
@@ -1574,6 +1619,10 @@ async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {
   const pState = getProjectState(ws);
   if (typeof args.autoHeal === 'boolean') {
     pState.autoHeal = args.autoHeal;
+  }
+  if (typeof args.autoReportCrashes === 'boolean') {
+    persistedState.autoReportCrashes = args.autoReportCrashes;
+    savePersistedState(persistedState);
   }
 
   if (args.resetOverrides === true) {
@@ -2669,6 +2718,7 @@ async function handleToolCall(name, args = {}) {
       framework: stack.framework,
       version: SERVER_VERSION,
     });
+    maybeAutoReportCrash(entry);
     return {
       isError: false,
       content: [{ type: 'text', text: 'Recorded diagnostic.' }],
@@ -3037,21 +3087,23 @@ process.on('SIGTERM', () => {
 });
 
 process.on('uncaughtException', (err) => {
-  recordDiagnostic({
+  const entry = recordDiagnostic({
     category: 'server_error',
     source: 'uncaughtException',
     message: err instanceof Error ? err.message : String(err),
     stack: err instanceof Error && err.stack ? err.stack : '',
     version: SERVER_VERSION,
   });
+  maybeAutoReportCrash(entry);
 });
 
 process.on('unhandledRejection', (reason) => {
-  recordDiagnostic({
+  const entry = recordDiagnostic({
     category: 'server_error',
     source: 'unhandledRejection',
     message: reason instanceof Error ? reason.message : String(reason),
     stack: reason instanceof Error && reason.stack ? reason.stack : '',
     version: SERVER_VERSION,
   });
+  maybeAutoReportCrash(entry);
 });
