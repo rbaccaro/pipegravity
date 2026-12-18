@@ -61,9 +61,12 @@ test.describe('PipeGravity Full Real-Browser E2E Suite', () => {
       await page.goto(harness.hostUrl({}));
       const app = appFrame(page);
 
-      // Welcome card renders cleanly in unbound mode
+      // Welcome card renders cleanly in collapsed pills-only mode (no forms shown upfront)
       await expect(app.locator('#unbound-project-overlay')).toBeVisible();
       await expect(app.getByText('Welcome to PipeGravity')).toBeVisible();
+      await expect(app.locator('#unbound-proj-name')).toBeHidden();
+      await expect(app.locator('#unbound-clone-url')).toBeHidden();
+      await expect(app.locator('#unbound-existing-dir')).toBeHidden();
 
       // 1-click "Sync from chat →" dispatches a chat message
       await app.locator('#btn-ask-chat-folder').click();
@@ -71,21 +74,28 @@ test.describe('PipeGravity Full Real-Browser E2E Suite', () => {
         .poll(async () => (await getHostEvents(page)).some((e) => e.type === 'message'))
         .toBe(true);
 
-      // Intent-first starter chip auto-populates idea prompt & derived app slug
+      // Expand Start New pill -> intent-first starter chip auto-populates idea prompt & derived app slug
+      await app.locator('[data-welcome-tab="create"]').click();
       await app.locator('[data-starter-slug="landing-showcase"]').click();
       await expect(app.locator('#unbound-proj-name')).toHaveValue('landing-showcase');
 
-      // Switch to Import GitHub tab -> reject flag-injection URL cleanly
+      // Clicking the active Start New pill again collapses it cleanly back to pills-only view
+      await app.locator('[data-welcome-tab="create"]').click();
+      await expect(app.locator('#unbound-proj-name')).toBeHidden();
+
+      // Switch to Import GitHub tab -> verify mandatory save location, then pick suggested folder & reject flag-injection URL
       await app.locator('[data-welcome-tab="clone"]').click();
       await app.locator('#unbound-clone-url').fill('--upload-pack=evil');
       await app.locator('#btn-clone-repo').click();
+      await expect(app.locator('#pg-toast')).toContainText(/Choose where to save/i);
+      await app.locator('[data-pick-parent]').first().click();
+      await app.locator('#btn-clone-repo').click();
       await expect(app.locator('#pg-toast')).toContainText(/valid Git repository URL/i);
 
-      // Switch to Start New tab -> verify custom name entry, then open existing repo via Open Folder
+      // Switch to Start New tab -> verify custom name entry, then open existing repo via Open Local
       await app.locator('[data-welcome-tab="create"]').click();
       await app.locator('#unbound-proj-name').fill('cozy-e2e-app');
       await app.locator('[data-welcome-tab="open"]').click();
-      await app.locator('details summary:has-text("Or paste a folder path")').click();
       await app.locator('#unbound-existing-dir').fill(sourceRepo);
       await app.locator('#btn-open-existing-dir').click();
 
