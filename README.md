@@ -14,16 +14,25 @@
   - **macOS / Linux:** `curl -fsSL https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/install.sh | bash`
   - **Windows PowerShell:** `irm https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/install.ps1 | iex`
 - **Simple 3-Step First Run (Both App & IDE):**
-  1. Open **PipeGravity** from the chat **Side Pane (`+`)** menu, the **Left Sidebar**, or by typing **"Open PipeGravity"** in chat. *(You can also view or toggle it anytime under **Customizations → Installed**.)*
+  1. Open **PipeGravity** via **`/pipegravity`** or *"Open PipeGravity"* in chat, the chat **Side Pane (`+`)** menu, or the **Left Sidebar**.
   2. Click **✨ Sync from Chat**, pick a recent app, or describe your idea in plain English.
   3. Watch your live preview appear side-by-side—click any element to tweak it, then publish when it looks right.
+  *(Pro tip: drag the Side Pane divider to **50%+ width** or click **Maximize `⤢`** for full-screen preview with floating chat.)*
 
 <details>
-<summary>Developer CLI Install (`agy`)</summary>
+<summary>Developer CLI, Team Install &amp; Managing</summary>
 
 ```bash
+# Antigravity CLI (global)
 agy plugin install https://github.com/rbaccaro/pipegravity
+
+# Team / per-project install (.agents/plugins/pipegravity)
+curl -fsSL https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/install.sh | bash -s -- --local
+# Windows PowerShell: .\scripts\install.ps1 -Local
 ```
+
+- **1-Click Updates:** Open **Settings (`⚙`) → Help** to install SHA-256-verified GitHub Release updates without losing workspace settings.
+- **Manage / Toggle:** View or toggle PipeGravity anytime under **Customizations → Installed** in Antigravity App or IDE.
 
 </details>
 
@@ -42,50 +51,18 @@ agy plugin install https://github.com/rbaccaro/pipegravity
 
 ## Technical Documentation
 
-**License:** [GNU AGPLv3](./LICENSE) · **Node.js:** `>= 20` · **Format:** [Antigravity MCP App](https://github.com/modelcontextprotocol/ext-apps) · **Runtime Deps:** [`0`](#architecture--security)
+**License:** [GNU AGPLv3](./LICENSE) · **Node.js:** `>= 20` · **Format:** [Antigravity MCP App](https://github.com/modelcontextprotocol/ext-apps) · **Runtime Deps:** [`0`](#architecture--security) · **Activation:** Zero Settings required
 
-**PipeGravity** (`pipegravity`) is an open-source (**GNU AGPLv3**), cross-platform (macOS, Linux, Windows), and zero-runtime-dependency **MCP App plugin** for **Google Antigravity** — seamlessly connecting **Live HMR Preview**, **Visual Element Selection**, **OpenSpec**, **Lint & TypeScript**, **Playwright Browser E2E**, **GitHub**, and **Google Cloud / Firebase** with **zero `node_modules` at runtime** and **zero Settings setup**.
-
-### Why Builders Use PipeGravity in Antigravity
+### Workflows & Auto-Detected Integrations
 
 | Workflow | Connected Tools (Auto-Detected) | Experience for Builders |
 | :--- | :--- | :--- |
-| **1. Friendly Launch & Onboarding** | **Built-in Starter Canvas** + Static HTML + 18+ Stacks (Vite, Next.js, Astro, SvelteKit, Nuxt, Remix, Angular, Expo, Rails, Deno, Python, Go, Rust, Hugo, PHP, Monorepos) | Progressive pills-first Welcome screen (**✨ Sync from Chat**, **Recent Apps**, **Open Local · Clone GitHub · Start New**), mandatory destination picker with recent-folder suggestions, and 1-click starter ideas (*Landing Page*, *Interactive App*, *Portfolio*). |
+| **1. Onboarding & Starter Canvas** | **Built-in Starter Canvas** + Static HTML + 18+ Stacks (Vite, Next.js, Astro, SvelteKit, Nuxt, Remix, Angular, Expo, Rails, Deno, Python, Go, Rust, Hugo, PHP, Monorepos) | Progressive pills-first Welcome screen (**✨ Sync from Chat**, **Recent Apps**, **Open Local · Clone GitHub · Start New**), mandatory destination picker with recent-folder suggestions, and 1-click starter ideas (*Landing Page*, *Interactive App*, *Portfolio*). |
 | **2. Visual Preview & `Select`** | Loopback HMR Proxy (`127.0.0.1`) + DOM Inspector | Responsive Desktop / Tablet / Mobile scaling, point-and-click **Select** element-to-chat picker, multi-project port collision protection, and hidden-until-needed runtime **Issues** fixer. |
 | **3. Plan & Spec** | **[OpenSpec](https://github.com/Fission-AI/OpenSpec)** (`openspec/`) | Scaffolds `openspec/project.md` on new apps, surfaces domain specs & active `openspec/changes/*` progress bars (`4/6 tasks`), and supports 1-click **Validate Specs** & **Build Tasks** in chat. |
 | **4. Quality & Browser E2E** | **ESLint**, **Biome**, **Oxlint**, **TypeScript (`tsc`)**, **Ruff**, **Vitest/Jest/Pytest**, **Playwright** | 1-click **Run Checks** & **Playwright E2E** (`PLAYWRIGHT_BASE_URL` wired automatically); transparent per-step log accordions auto-collapse when green and auto-expand with actionable plain-English diagnoses on failure. |
 | **5. Multi-Host Git & Collaboration** | **Git** + **GitHub CLI (`gh`)** + **GitLab / Bitbucket** + **Pre-Stage Secret Scanner** | 1-click **Start Version History**, **↺ History** exact-tree checkpoints, safe **Branches**, per-workspace `githubAccount` (`GH_TOKEN`), **Fork / Sync Upstream**, and **Draft / Ready Pull Requests**. |
 | **6. 4-Stage Publish Pipeline & Cloud Hosting** | **Google Cloud Run (`gcloud`)**, **Firebase Hosting / App Hosting**, Vercel, Cloudflare, Netlify, Fly.io, Railway, Render, Custom | Dynamic 4-stage pipeline (**Preflight → Git Sync → Staging & E2E → Manual Production**), Guided **Ship to Staging**, strict per-workspace multi-account Cloud isolation (`CLOUDSDK_*`), live GCP resource & custom-domain discovery, automatic Production confirmation-flag detection (`--confirm-production` + `PIPEGRAVITY_CONFIRMED_PROD=1`), and 2-step Production / Rollback confirmation. |
-| **7. Settings, Updates & Community Support** | **Settings (`⚙`) → `General · GitHub · Hosting · Quality · Help`** | 5 clean scope tabs to manage App Identity & Preview, `.env` keys, Git remotes/branches, Hosting (`Firebase · Cloud Run · Other Host`), Quality/OpenSpec, 1-click in-app plugin updates, and sanitized GitHub Issues / Discussions / Draft PRs. |
-
----
-
-## Team Install, Updating & Managing
-
-PipeGravity activates **immediately upon installation** — no editing `mcp_config.json` and no API key prompts.
-
-- **Team / Per-Project Install (`.agents/plugins/pipegravity`):**
-  Install inside a repository so collaborators who clone or fork your project get PipeGravity automatically:
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/install.sh | bash -s -- --local
-  ```
-  *(Windows PowerShell: `.\scripts\install.ps1 -Local`)*
-- **1-Click Updates:** Open **Settings (`⚙`) → Help** to check GitHub Releases and install verified (`SHA-256`) updates in 1 click without losing any workspace settings.
-- **Manage / Toggle:** View or toggle PipeGravity anytime under **Customizations → Installed** in Antigravity App or IDE.
-
----
-
-## Friendly Launch & 50/50 Side-by-Side Layout for Non-Tech Builders
-
-1. **Three Easy Ways to Open PipeGravity (App & IDE):**
-   - **In Chat:** Type *"Open PipeGravity"* (or *"Let's preview my app"*) — Antigravity opens the PipeGravity tab automatically in the right-hand Side Pane.
-   - **From the Side Pane `+` Menu:** Click **`+` → PipeGravity** beside any conversation.
-   - **From the Left Sidebar:** Click **PipeGravity** for a full-page workspace view.
-2. **Recommended `50%+` Split Width (or Full-Screen + Floating Chat):**
-   - Drag the vertical divider between **Chat** (left) and **PipeGravity** (right) to **50%–60% width** — Antigravity remembers your preferred split.
-   - Or click Antigravity's **Maximize (`⤢`)** button in the Side Pane header to expand your live preview full-screen while keeping the **floating chat bar** right at the bottom.
-3. **Friendly Starter Canvas (Even in an Empty Folder):**
-   - Opening a brand-new folder? Expand **✨ Start New** and pick one of the **1-Click Starter Ideas** (**✨ Landing Page**, **🧩 Interactive App**, or **📋 Portfolio**), choose your save folder, and watch Live Preview update automatically as soon as Antigravity writes your first files.
 
 ---
 
