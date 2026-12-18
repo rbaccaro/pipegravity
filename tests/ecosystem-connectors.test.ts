@@ -16,6 +16,7 @@ import {
   parseGcloudRunJobsJson,
   parseGcloudRunServicesJson,
   parseGcloudSqlInstancesJson,
+  revokeGcloudAccount,
 } from '../src/server/cloud-integrations.mjs';
 import { detectWorkspaceStack, writeProjectConfigFile } from '../src/server/detector.mjs';
 import { parseGhAuthStatusAccounts } from '../src/server/git-ops.mjs';
@@ -534,8 +535,55 @@ console.log(JSON.stringify({
       });
       expect(reauth.ok).toBe(false);
       expect(reauth.reauthRequired).toBe(true);
+
+      // 6. Revoking an account purges its cached resource discovery entries
+      delete process.env.PG_MOCK_MODE;
+      const beforeRevokeCalls = fs.readFileSync(logPath, 'utf8').trim().split('\n').length;
+      const rev = await revokeGcloudAccount('dev@example.com', { gcloudBin: mockGcloud });
+      expect(rev.ok).toBe(true);
+      const afterRevokeRes = await listGcloudProjectResources({
+        account: 'dev@example.com',
+        projectId: 'demo-proj-1',
+        workspacePath: ws,
+        gcloudBin: mockGcloud,
+        firebaseBin: mockFirebase,
+      });
+      expect(afterRevokeRes.cached).not.toBe(true);
+      expect(fs.readFileSync(logPath, 'utf8').trim().split('\n').length).toBeGreaterThan(
+        beforeRevokeCalls + 2,
+      );
     } finally {
       delete process.env.PG_MOCK_MODE;
     }
+  });
+
+  it('cleanly disconnects workspace cloud config & unbinds stageUrl/prodUrl without snapping back', () => {
+    const ws = makeTempDir('cloud-disconnect');
+    writeProjectConfigFile(ws, {
+      projectName: 'disconnect-app',
+      stageUrl: 'https://stage.example.com',
+      prodUrl: 'https://prod.example.com',
+      cloud: {
+        gcpAccount: 'dev@example.com',
+        gcpProjectId: 'demo-proj-1',
+        gcpRegion: 'us-west1',
+      },
+      gates: {},
+    });
+
+    const connected = detectWorkspaceStack(ws);
+    expect(connected.cloud?.gcpAccount).toBe('dev@example.com');
+    expect(connected.stageUrl).toBe('https://stage.example.com');
+    expect(connected.prodUrl).toBe('https://prod.example.com');
+
+    // Workspace-only disconnect via overrides clears cloud + URLs cleanly even when .pipegravity.json exists
+    const disconnected = detectWorkspaceStack(ws, {
+      stageUrl: '',
+      prodUrl: '',
+      cloud: { gcpAccount: '', gcpProjectId: '', gcpRegion: '' },
+    });
+    expect(disconnected.cloud).toEqual({ gcpAccount: '', gcpProjectId: '', gcpRegion: '' });
+    expect(disconnected.stageUrl).toBe('');
+    expect(disconnected.prodUrl).toBe('');
   });
 });

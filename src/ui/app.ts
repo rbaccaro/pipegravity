@@ -28,7 +28,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.15' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.16' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -154,6 +154,7 @@ let cloneRepoUrlDraft = '';
 let cloneInFlight = false;
 let manualFolderOverlayMode: 'choose' | 'create' | 'clone' | null = null;
 let welcomeTab: 'create' | 'open' | 'clone' = 'create';
+let welcomeTabTouched = false;
 let folderBrowserTarget: 'open_existing' | 'new_parent' | null = null;
 let folderBrowserData: BrowseFoldersResult | null = null;
 let folderBrowserLoading = false;
@@ -224,8 +225,20 @@ let cloudLoginInFlight = false;
 let cloudLoginPollToken = 0;
 let cloudLoginAuthUrl = '';
 let confirmRevokeCloudAccount = '';
+let confirmDisconnectCloudApp = false;
+let disconnectAlsoClearUrls = false;
+let confirmUnbindUrlTarget: '' | 'stage' | 'prod' = '';
+let pendingCloudBind: {
+  target: 'stage' | 'prod';
+  url: string;
+  region: string;
+  reason: 'duplicate' | 'replace';
+  existingUrl: string;
+} | null = null;
 let cloudRevokeInFlight = false;
 let cloudProjectsLoading = false;
+let cloudProjectsLoadingAccount = '';
+let cloudProjectsReqToken = 0;
 let cloudCreateProjectInFlight = false;
 let showCreateGcpProject = false;
 let showManualGcpProject = false;
@@ -234,12 +247,16 @@ let newGcpProjectIdDraft = '';
 let cloudGcloudInstalled = true;
 let cloudAccounts: CloudAccountItem[] = [];
 const cloudProjectsByAccount: Record<string, CloudProjectItem[]> = {};
+const cloudProjectsAttempted = new Set<string>();
 const cloudResourcesByKey: Record<string, CloudResourcesResult> = {};
+const cloudResourcesAttempted = new Set<string>();
 let cloudResourcesLoadingKey = '';
+let cloudResourcesReqToken = 0;
 let cloudResourcesError = '';
 let cloudResourceBindingInFlight = '';
 let cloudAuthError = '';
 let cloudReauthRequired = false;
+let pendingCloudViewRefresh = false;
 
 interface SettingsFormDraft {
   workspace: string;
@@ -328,7 +345,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.15 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.16 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -1029,12 +1046,25 @@ function renderUnboundProjectOverlay() {
           <div class="pg-card-head">
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="pg-logo-dot" style="width:12px;height:12px;"></span>
-              <strong style="font-size:15px;">Choose Your App</strong>
+              <strong style="font-size:15px;">Welcome to PipeGravity</strong>
             </div>
           </div>
           <div class="pg-subtitle" style="margin-top:-6px;">
-            Select which open project to preview side-by-side in this window:
+            Live preview, visual editing, checks &amp; publishing right beside your chat.
           </div>
+          ${
+            allowMsg
+              ? `<div class="pg-welcome-hero">
+                   <button id="btn-ask-chat-folder" class="pg-pub-cta-pill" style="width:100%;" type="button">
+                     ${ICONS.sparkles} Sync from Chat
+                   </button>
+                   <div class="pg-subtitle" style="font-size:11px;text-align:center;">
+                     Connect to the app you're working on in this conversation.
+                   </div>
+                 </div>
+                 <div class="pg-welcome-divider">or pick an open app</div>`
+              : `<div class="pg-subtitle" style="margin-top:-2px;">Select an open project to preview in this window:</div>`
+          }
           <div style="display:flex;flex-direction:column;gap:7px;">
             ${openIdeProjects
               .map(
@@ -1045,18 +1075,13 @@ function renderUnboundProjectOverlay() {
                     <div class="pg-subtitle" style="font-family:var(--pg-mono);font-size:10.5px;">${escapeHtml(formatShortFolderPath(item.workspace))}</div>
                   </div>
                   <span class="pg-badge">${escapeHtml(formatFriendlyStackLabel(item.framework))}</span>
-                  <button class="pg-btn primary" data-open-folder="${escapeHtml(item.workspace)}" type="button">Open</button>
+                  <button class="pg-btn ${allowMsg ? '' : 'primary'}" data-open-folder="${escapeHtml(item.workspace)}" type="button">Open</button>
                 </div>`,
               )
               .join('')}
           </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;padding-top:4px;border-top:1px solid var(--pg-border);">
-            <button id="btn-step0-more-options" class="pg-pub-link-btn" type="button">+ Start a new app or open another folder…</button>
-            ${
-              allowMsg
-                ? `<button id="btn-ask-chat-folder" class="pg-pub-link-btn" type="button">Sync from chat →</button>`
-                : ''
-            }
+          <div style="display:flex;justify-content:flex-start;align-items:center;padding-top:4px;border-top:1px solid var(--pg-border);">
+            <button id="btn-step0-more-options" class="pg-pub-link-btn" type="button">+ Start a new app, open another folder, or import GitHub…</button>
           </div>
         </div>
       </div>
@@ -1082,6 +1107,15 @@ function renderUnboundProjectOverlay() {
     return;
   }
 
+  if (
+    isUnbound &&
+    manualFolderOverlayMode === null &&
+    !welcomeTabTouched &&
+    (snapshot.recentProjects?.length || 0) > 0
+  ) {
+    welcomeTab = 'open';
+  }
+
   const activeTab: 'create' | 'open' | 'clone' =
     manualFolderOverlayMode === 'choose'
       ? 'open'
@@ -1090,6 +1124,7 @@ function renderUnboundProjectOverlay() {
         : manualFolderOverlayMode === 'clone'
           ? 'clone'
           : welcomeTab;
+  const showChatSyncHero = Boolean(allowMsg && isUnbound);
 
   // Auto-load the visual folder browser when viewing "Open"
   if (activeTab === 'open' && !folderBrowserData && !folderBrowserLoading) {
@@ -1135,15 +1170,31 @@ function renderUnboundProjectOverlay() {
         </div>
         <div class="pg-subtitle" style="margin-top:-6px;">
           ${
-            activeTab === 'create'
-              ? allowMsg
-                ? 'Describe your idea in plain English to create a project and see it live beside chat.'
-                : 'Create a clean app folder with live preview &amp; version history ready.'
-              : activeTab === 'clone'
-                ? 'Import any GitHub repository (owner/repo or URL) into a local folder.'
-                : 'Open an existing app folder from your computer.'
+            showChatSyncHero
+              ? 'Live preview, visual editing, checks &amp; publishing right beside your chat.'
+              : activeTab === 'create'
+                ? allowMsg
+                  ? 'Describe your idea in plain English to create a project and see it live beside chat.'
+                  : 'Create a clean app folder with live preview &amp; version history ready.'
+                : activeTab === 'clone'
+                  ? 'Import any GitHub repository (owner/repo or URL) into a local folder.'
+                  : 'Open an existing app folder from your computer.'
           }
         </div>
+
+        ${
+          showChatSyncHero
+            ? `<div class="pg-welcome-hero">
+                 <button id="btn-ask-chat-folder" class="pg-pub-cta-pill" style="width:100%;" type="button">
+                   ${ICONS.sparkles} Sync from Chat
+                 </button>
+                 <div class="pg-subtitle" style="font-size:11px;text-align:center;">
+                   Connect to the app you're working on in this conversation and launch Live Preview.
+                 </div>
+               </div>
+               <div class="pg-welcome-divider">or start another way</div>`
+            : ''
+        }
 
         <div class="pg-choice-pills cols-3" role="tablist" aria-label="Onboarding mode">
           <button class="pg-choice-pill ${activeTab === 'create' ? 'active' : ''}" data-welcome-tab="create" type="button">${ICONS.sparkles} Start New</button>
@@ -1175,7 +1226,7 @@ function renderUnboundProjectOverlay() {
             </label>
           </div>
           ${locationPickerRow}
-          <button id="btn-create-unbound-proj" class="pg-pub-cta-pill" style="width:100%;" type="button">
+          <button id="btn-create-unbound-proj" class="${showChatSyncHero ? 'pg-btn primary' : 'pg-pub-cta-pill'}" style="width:100%;justify-content:center;" type="button">
             ${ICONS.sparkles} <span id="step0-create-cta-text">${allowMsg && starterIdeaDraft.trim() ? 'Create & Start Building' : 'Create & Launch Preview'}</span>
           </button>
         `
@@ -1187,7 +1238,7 @@ function renderUnboundProjectOverlay() {
             </label>
           </div>
           ${locationPickerRow}
-          <button id="btn-clone-repo" class="pg-pub-cta-pill" style="width:100%;" ${cloneInFlight ? 'disabled' : ''} type="button">
+          <button id="btn-clone-repo" class="${showChatSyncHero ? 'pg-btn primary' : 'pg-pub-cta-pill'}" style="width:100%;justify-content:center;" ${cloneInFlight ? 'disabled' : ''} type="button">
             ${ICONS.github} ${cloneInFlight ? 'Importing repository…' : 'Import &amp; Launch Preview'}
           </button>
         `
@@ -1245,14 +1296,6 @@ function renderUnboundProjectOverlay() {
         `
         }
 
-        ${
-          allowMsg && isUnbound
-            ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:6px;border-top:1px solid var(--pg-border);font-size:11.5px;">
-                 <span class="pg-subtitle" style="font-size:11.5px;">Already opened a folder in this chat?</span>
-                 <button id="btn-ask-chat-folder" class="pg-pub-link-btn" type="button">${ICONS.sparkles} Sync from chat →</button>
-               </div>`
-            : ''
-        }
       </div>
     </div>
   `;
@@ -1261,6 +1304,7 @@ function renderUnboundProjectOverlay() {
     btn.addEventListener('click', () => {
       const nextTab = (btn as HTMLElement).dataset.welcomeTab as 'create' | 'open' | 'clone';
       welcomeTab = nextTab;
+      welcomeTabTouched = true;
       if (manualFolderOverlayMode !== null) {
         manualFolderOverlayMode =
           nextTab === 'open' ? 'choose' : nextTab === 'clone' ? 'clone' : 'create';
@@ -2538,12 +2582,56 @@ function renderHistoryDrawer() {
   });
 }
 
-function refreshActiveCloudViews() {
+function flushPendingCloudViewRefresh() {
+  if (!pendingCloudViewRefresh) return;
+  const setEl = document.getElementById('drawer-settings');
+  if (activeDrawer === 'settings' && hasFocusedFormControl(setEl)) return;
+  pendingCloudViewRefresh = false;
   if (activeDrawer === 'settings' && settingsScope === 'hosting') {
+    const bodyEl = document.getElementById('drawer-settings-body');
+    const prevScroll = bodyEl ? bodyEl.scrollTop : 0;
+    const openDetails = captureOpenDetailsSummaries(setEl);
     renderSettingsDrawer();
+    restoreOpenDetailsSummaries(setEl, openDetails);
+    if (bodyEl) bodyEl.scrollTop = prevScroll;
   }
   if (publishPopoverOpen) {
     renderPublishPopover();
+  }
+}
+
+function refreshActiveCloudViews(opts: { deferIfFocused?: boolean } = {}) {
+  if (activeDrawer === 'settings' && settingsScope === 'hosting') {
+    const setEl = document.getElementById('drawer-settings');
+    if (opts.deferIfFocused && hasFocusedFormControl(setEl)) {
+      pendingCloudViewRefresh = true;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && !activeEl.dataset.pgBlurHooked) {
+        activeEl.dataset.pgBlurHooked = '1';
+        activeEl.addEventListener(
+          'blur',
+          () => {
+            delete activeEl.dataset.pgBlurHooked;
+            window.setTimeout(() => flushPendingCloudViewRefresh(), 0);
+          },
+          { once: true },
+        );
+      }
+    } else {
+      pendingCloudViewRefresh = false;
+      const bodyEl = document.getElementById('drawer-settings-body');
+      const prevScroll = bodyEl ? bodyEl.scrollTop : 0;
+      const openDetails = captureOpenDetailsSummaries(setEl);
+      renderSettingsDrawer();
+      restoreOpenDetailsSummaries(setEl, openDetails);
+      if (bodyEl) bodyEl.scrollTop = prevScroll;
+    }
+  }
+  if (publishPopoverOpen) {
+    const popEl = document.getElementById('publish-popover');
+    if (!(opts.deferIfFocused && hasFocusedFormControl(popEl))) {
+      renderPublishPopover();
+    }
   }
 }
 
@@ -2575,19 +2663,28 @@ async function loadCloudAccounts(force = false) {
     cloudAccountsLoaded = true;
   } finally {
     cloudAccountsLoading = false;
-    refreshActiveCloudViews();
+    refreshActiveCloudViews({ deferIfFocused: !force });
   }
 }
 
-async function loadCloudProjects(account: string, force = false) {
+async function loadCloudProjects(
+  account: string,
+  force = false,
+  opts: { skipInitialRender?: boolean } = {},
+) {
   const clean = String(account || '').trim();
   if (!clean) return;
-  if (cloudProjectsLoading) return;
+  if (cloudProjectsLoading && cloudProjectsLoadingAccount === clean && !force) return;
   if (cloudProjectsByAccount[clean] && !force) return;
+  const reqToken = ++cloudProjectsReqToken;
+  cloudProjectsAttempted.add(clean);
   cloudProjectsLoading = true;
+  cloudProjectsLoadingAccount = clean;
   cloudAuthError = '';
   cloudReauthRequired = false;
-  refreshActiveCloudViews();
+  if (!opts.skipInitialRender) {
+    refreshActiveCloudViews({ deferIfFocused: !force });
+  }
   try {
     const res = await callAppTool('app_cloud_auth', { action: 'list_projects', account: clean });
     const data = (res.structuredContent as { cloudAuthResult?: CloudAuthResult } | undefined)
@@ -2596,18 +2693,29 @@ async function loadCloudProjects(account: string, force = false) {
       cloudGcloudInstalled = data.gcloudInstalled !== false;
       if (data.ok) {
         cloudProjectsByAccount[clean] = Array.isArray(data.projects) ? data.projects : [];
-        cloudReauthRequired = false;
-        cloudAuthError = '';
-      } else {
+        if (reqToken === cloudProjectsReqToken) {
+          cloudReauthRequired = false;
+          cloudAuthError = '';
+        }
+      } else if (reqToken === cloudProjectsReqToken) {
         cloudReauthRequired = Boolean(data.reauthRequired);
         cloudAuthError = data.error || `Could not list GCP projects for ${clean}.`;
       }
+    } else if (reqToken === cloudProjectsReqToken) {
+      const firstBlock = res.content?.[0];
+      const errText = firstBlock && 'text' in firstBlock ? firstBlock.text : '';
+      cloudAuthError = errText || `Could not list GCP projects for ${clean}. Click ↻ to retry.`;
     }
   } catch {
-    cloudAuthError = `Could not list GCP projects for ${clean}.`;
+    if (reqToken === cloudProjectsReqToken) {
+      cloudAuthError = `Could not list GCP projects for ${clean}.`;
+    }
   } finally {
-    cloudProjectsLoading = false;
-    refreshActiveCloudViews();
+    if (reqToken === cloudProjectsReqToken) {
+      cloudProjectsLoading = false;
+      cloudProjectsLoadingAccount = '';
+      refreshActiveCloudViews({ deferIfFocused: !force });
+    }
   }
 }
 
@@ -2615,23 +2723,46 @@ function cloudResourceCacheKey(account: string, projectId: string): string {
   return `${account.trim()}::${projectId.trim()}`;
 }
 
+function normalizeCloudUrl(raw: string): string {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  if (/^https?:\/\//i.test(text)) return text.replace(/\/+$/, '');
+  return `https://${text.replace(/^\/+/, '').replace(/\/+$/, '')}`;
+}
+
+function purgeCloudResourcesForAccount(account: string) {
+  const prefix = `${String(account || '').trim()}::`;
+  if (prefix === '::') return;
+  for (const k of Object.keys(cloudResourcesByKey)) {
+    if (k.startsWith(prefix)) delete cloudResourcesByKey[k];
+  }
+  for (const k of Array.from(cloudResourcesAttempted)) {
+    if (k.startsWith(prefix)) cloudResourcesAttempted.delete(k);
+  }
+}
+
 async function loadCloudResources(
   account: string,
   projectId: string,
   region = '',
   forceRefresh = false,
+  opts: { skipInitialRender?: boolean } = {},
 ) {
   const cleanAcct = String(account || '').trim();
   const cleanProj = String(projectId || '').trim();
   const cleanReg = String(region || '').trim();
   if (!cleanAcct || !cleanProj) return;
   const key = cloudResourceCacheKey(cleanAcct, cleanProj);
-  if (cloudResourcesLoadingKey === key) return;
+  if (cloudResourcesLoadingKey === key && !forceRefresh) return;
   if (cloudResourcesByKey[key] && !forceRefresh) return;
 
+  const reqToken = ++cloudResourcesReqToken;
+  cloudResourcesAttempted.add(key);
   cloudResourcesLoadingKey = key;
   cloudResourcesError = '';
-  refreshActiveCloudViews();
+  if (!opts.skipInitialRender) {
+    refreshActiveCloudViews({ deferIfFocused: !forceRefresh });
+  }
   try {
     const res = await callAppTool('app_list_gcloud_resources', {
       account: cleanAcct,
@@ -2645,23 +2776,33 @@ async function loadCloudResources(
       cloudGcloudInstalled = data.gcloudInstalled !== false;
       if (data.ok) {
         cloudResourcesByKey[key] = data;
-        cloudReauthRequired = false;
-        cloudResourcesError = '';
-      } else {
+        if (reqToken === cloudResourcesReqToken) {
+          cloudReauthRequired = false;
+          cloudResourcesError = '';
+        }
+      } else if (reqToken === cloudResourcesReqToken) {
         cloudReauthRequired = Boolean(data.reauthRequired);
         cloudResourcesError = data.error || `Could not list resources for ${cleanProj}.`;
       }
+    } else if (reqToken === cloudResourcesReqToken) {
+      const firstBlock = res.content?.[0];
+      const rawText = firstBlock && 'text' in firstBlock ? String(firstBlock.text || '') : '';
+      cloudResourcesError = /unknown tool|not found/i.test(rawText)
+        ? 'Refresh the PipeGravity MCP server (or reload window) to activate live resource discovery, then click ↻.'
+        : rawText || `Could not list cloud resources for ${cleanProj}. Click ↻ to retry.`;
     }
   } catch (err) {
-    cloudResourcesError = formatMcpErrorForToast(
-      err,
-      `Could not list cloud resources for ${cleanProj}.`,
-    );
-  } finally {
-    if (cloudResourcesLoadingKey === key) {
-      cloudResourcesLoadingKey = '';
+    if (reqToken === cloudResourcesReqToken) {
+      cloudResourcesError = formatMcpErrorForToast(
+        err,
+        `Could not list cloud resources for ${cleanProj}.`,
+      );
     }
-    refreshActiveCloudViews();
+  } finally {
+    if (reqToken === cloudResourcesReqToken && cloudResourcesLoadingKey === key) {
+      cloudResourcesLoadingKey = '';
+      refreshActiveCloudViews({ deferIfFocused: !forceRefresh });
+    }
   }
 }
 
@@ -2669,17 +2810,24 @@ async function bindDiscoveredCloudResource(
   target: 'stage' | 'prod',
   url: string,
   region = '',
+  opts: { clearOpposite?: boolean } = {},
 ) {
-  const cleanUrl = String(url || '').trim();
+  const cleanUrl = normalizeCloudUrl(url);
   const cleanReg = String(region || '').trim();
   if (!cleanUrl || cloudResourceBindingInFlight) return;
   cloudResourceBindingInFlight = `${target}::${cleanUrl}`;
+  pendingCloudBind = null;
+  confirmUnbindUrlTarget = '';
   refreshActiveCloudViews();
   try {
     const d = ensureSettingsDraft();
     const currentReg = (d?.gcpRegion || snapshot?.stack.cloud?.gcpRegion || '').trim();
     const payload: Record<string, unknown> =
       target === 'stage' ? { stageUrl: cleanUrl } : { prodUrl: cleanUrl };
+    if (opts.clearOpposite) {
+      if (target === 'stage') payload.prodUrl = '';
+      else payload.stageUrl = '';
+    }
     if (cleanReg && !currentReg) {
       payload.cloud = {
         gcpAccount: (d?.gcpAccount || snapshot?.stack.cloud?.gcpAccount || '').trim(),
@@ -2701,10 +2849,11 @@ async function bindDiscoveredCloudResource(
       });
       ensureSettingsDraft(true);
     }
+    const label = target === 'stage' ? 'Staging' : 'Production';
     showToast(
-      target === 'stage'
-        ? `Bound ${formatDisplayHost(cleanUrl)} as Staging URL.`
-        : `Bound ${formatDisplayHost(cleanUrl)} as Production URL.`,
+      opts.clearOpposite
+        ? `Moved ${formatDisplayHost(cleanUrl)} to ${label} URL.`
+        : `Bound ${formatDisplayHost(cleanUrl)} as ${label} URL.`,
     );
   } catch (err) {
     showToast(formatMcpErrorForToast(err, 'Could not bind cloud resource URL.'));
@@ -2712,6 +2861,77 @@ async function bindDiscoveredCloudResource(
     cloudResourceBindingInFlight = '';
     refreshActiveCloudViews();
   }
+}
+
+async function unbindCloudUrl(target: 'stage' | 'prod') {
+  if (cloudResourceBindingInFlight) return;
+  cloudResourceBindingInFlight = `unbind::${target}`;
+  confirmUnbindUrlTarget = '';
+  pendingCloudBind = null;
+  refreshActiveCloudViews();
+  try {
+    const payload = target === 'stage' ? { stageUrl: '' } : { prodUrl: '' };
+    const res = await callAppTool('app_save_settings', payload);
+    if (res.isError) {
+      showToast('Could not clear bound URL.');
+      return;
+    }
+    if (res.structuredContent) {
+      applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot, {
+        allowWorkspaceSwitch: true,
+      });
+      ensureSettingsDraft(true);
+    }
+    showToast(target === 'stage' ? 'Unbound Staging URL.' : 'Unbound Production URL.');
+  } catch (err) {
+    showToast(formatMcpErrorForToast(err, 'Could not clear bound URL.'));
+  } finally {
+    cloudResourceBindingInFlight = '';
+    refreshActiveCloudViews();
+  }
+}
+
+async function disconnectCloudFromWorkspace(clearUrls = false) {
+  confirmDisconnectCloudApp = false;
+  confirmRevokeCloudAccount = '';
+  pendingCloudBind = null;
+  confirmUnbindUrlTarget = '';
+  showManualGcpProject = false;
+  showCreateGcpProject = false;
+  showCustomGcpRegion = false;
+  cloudReauthRequired = false;
+  cloudAuthError = '';
+  cloudResourcesError = '';
+  const payload: Record<string, unknown> = {
+    cloud: {
+      gcpAccount: '',
+      gcpProjectId: '',
+      gcpRegion: '',
+    },
+  };
+  if (clearUrls) {
+    payload.stageUrl = '';
+    payload.prodUrl = '';
+  }
+  const res = await callAppTool('app_save_settings', payload);
+  if (res.isError) {
+    showToast('Could not disconnect Google Cloud from this app.');
+    refreshActiveCloudViews();
+    return;
+  }
+  if (res.structuredContent) {
+    applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot, {
+      allowWorkspaceSwitch: true,
+    });
+    ensureSettingsDraft(true);
+  }
+  disconnectAlsoClearUrls = false;
+  showToast(
+    clearUrls
+      ? 'Disconnected Google Cloud and cleared bound URLs for this app (local gcloud sign-in kept).'
+      : 'Disconnected Google Cloud from this app (local gcloud sign-in kept for other apps).',
+  );
+  refreshActiveCloudViews();
 }
 
 async function applyCompletedCloudLoginResult(data: CloudAuthResult, fallbackAccount = '') {
@@ -2728,11 +2948,18 @@ async function applyCompletedCloudLoginResult(data: CloudAuthResult, fallbackAcc
   if (data.ok) {
     const signedIn = data.signedInAccount || data.account || fallbackAccount;
     const d = ensureSettingsDraft();
+    const prevAccount = (d?.gcpAccount || snapshot?.stack.cloud?.gcpAccount || '').trim();
+    const prevProjectId = (d?.gcpProjectId || snapshot?.stack.cloud?.gcpProjectId || '').trim();
     const projects = Array.isArray(data.projects) ? data.projects : [];
     if (signedIn && Array.isArray(data.projects)) {
       cloudProjectsByAccount[signedIn] = projects;
     }
-    let nextProjId = d?.gcpProjectId || '';
+    // Never carry over another Google account's project ID when switching to a different account
+    const sameAccount = Boolean(signedIn && prevAccount && signedIn === prevAccount);
+    const projectStillOwned = Boolean(
+      prevProjectId && projects.some((p) => p.projectId === prevProjectId),
+    );
+    let nextProjId = sameAccount || projectStillOwned ? prevProjectId : '';
     if (!nextProjId && projects.length === 1) {
       nextProjId = projects[0].projectId;
     }
@@ -2742,7 +2969,10 @@ async function applyCompletedCloudLoginResult(data: CloudAuthResult, fallbackAcc
     }
     cloudReauthRequired = Boolean(data.reauthRequired);
     cloudAuthError = data.projectsError || '';
+    cloudResourcesError = '';
+    pendingCloudBind = null;
     if (signedIn) {
+      purgeCloudResourcesForAccount(signedIn);
       // Persist the newly connected account immediately so reloads never lose it
       await saveCloudIdentityOnly(signedIn, nextProjId, d?.gcpRegion || '', { silent: true });
       if (!Array.isArray(data.projects)) {
@@ -2754,6 +2984,9 @@ async function applyCompletedCloudLoginResult(data: CloudAuthResult, fallbackAcc
         showToast(`Connected ${signedIn}. No GCP projects yet — create one below or click Connect.`);
       } else {
         showToast(data.message || `Connected and saved ${signedIn}.`);
+      }
+      if (nextProjId && !cloudReauthRequired) {
+        void loadCloudResources(signedIn, nextProjId, d?.gcpRegion || '', true);
       }
     } else {
       showToast(data.message || 'Signed in Google account.');
@@ -2801,6 +3034,11 @@ async function revokeCloudAccount(account: string) {
       }
       if (data.ok) {
         delete cloudProjectsByAccount[clean];
+        cloudProjectsAttempted.delete(clean);
+        purgeCloudResourcesForAccount(clean);
+        cloudReauthRequired = false;
+        cloudResourcesError = '';
+        pendingCloudBind = null;
         const d = ensureSettingsDraft();
         if (d && d.gcpAccount === clean) {
           d.gcpAccount = '';
@@ -3030,7 +3268,9 @@ async function saveCloudIdentityOnly(
       showToast('Saved workspace Google Cloud settings.');
     }
   }
-  refreshActiveCloudViews();
+  if (!res.structuredContent) {
+    refreshActiveCloudViews();
+  }
 }
 
 function buildCloudSetupPrompt(provider: 'firebase' | 'cloudrun'): string {
@@ -3150,9 +3390,9 @@ function captureCurrentSettingsInputs() {
   const gcpAcct = readInput('set-gcp-account');
   if (gcpAcct !== null) settingsDraft.gcpAccount = gcpAcct;
   const gcpProj = readInput('set-gcp-project');
-  if (gcpProj !== null) settingsDraft.gcpProjectId = gcpProj;
+  if (gcpProj !== null && gcpProj !== '__manual__') settingsDraft.gcpProjectId = gcpProj;
   const gcpReg = readInput('set-gcp-region');
-  if (gcpReg !== null) settingsDraft.gcpRegion = gcpReg;
+  if (gcpReg !== null && gcpReg !== '__custom__') settingsDraft.gcpRegion = gcpReg;
   const stgCmd = readInput('set-g-stage');
   if (stgCmd !== null) settingsDraft.deployStage = stgCmd;
   const prdCmd = readInput('set-g-prod');
@@ -4033,9 +4273,11 @@ function renderSettingsDrawer() {
     const activeProvider: 'firebase' | 'cloudrun' | 'custom' =
       selectedHostingProvider !== null
         ? selectedHostingProvider
-        : s.ecosystem.cloud.activeProvider === 'cloudrun' || s.ecosystem.cloud.gcloud.hasCloudRunConfig
+        : s.ecosystem.cloud.activeProvider === 'google-cloud-run' ||
+            s.ecosystem.cloud.gcloud.hasCloudRunConfig
           ? 'cloudrun'
-          : s.ecosystem.cloud.activeProvider === 'firebase' || s.ecosystem.cloud.firebase.configured
+          : s.ecosystem.cloud.activeProvider.startsWith('firebase') ||
+              s.ecosystem.cloud.firebase.configured
             ? 'firebase'
             : (draft.prodUrl || draft.deployProd) && !draft.gcpAccount && !draft.gcpProjectId
               ? 'custom'
@@ -4047,19 +4289,23 @@ function renderSettingsDrawer() {
       } else if (
         draft.gcpAccount &&
         !cloudProjectsByAccount[draft.gcpAccount] &&
+        !cloudProjectsAttempted.has(draft.gcpAccount) &&
         !cloudProjectsLoading &&
         !cloudReauthRequired
       ) {
-        void loadCloudProjects(draft.gcpAccount, false);
+        void loadCloudProjects(draft.gcpAccount, false, { skipInitialRender: true });
       }
       if (draft.gcpAccount && draft.gcpProjectId && !cloudReauthRequired) {
         const resKey = cloudResourceCacheKey(draft.gcpAccount, draft.gcpProjectId);
         if (
           !cloudResourcesByKey[resKey] &&
+          !cloudResourcesAttempted.has(resKey) &&
           cloudResourcesLoadingKey !== resKey &&
           !cloudResourcesError
         ) {
-          void loadCloudResources(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion, false);
+          void loadCloudResources(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion, false, {
+            skipInitialRender: true,
+          });
         }
       }
     }
@@ -4070,11 +4316,12 @@ function renderSettingsDrawer() {
         : '';
     const discoveredResources = activeResKey ? cloudResourcesByKey[activeResKey] || null : null;
     const isResourcesLoading = Boolean(activeResKey && cloudResourcesLoadingKey === activeResKey);
-    const totalDiscoveredCount = discoveredResources
-      ? discoveredResources.services.length +
-        discoveredResources.hostingSites.length +
-        discoveredResources.jobs.length +
-        discoveredResources.sqlInstances.length
+    const scopedDiscoveredCount = discoveredResources
+      ? activeProvider === 'firebase'
+        ? discoveredResources.hostingSites.length
+        : discoveredResources.services.length +
+          discoveredResources.jobs.length +
+          discoveredResources.sqlInstances.length
       : 0;
 
     const accountOptions = Array.from(
@@ -4125,6 +4372,7 @@ function renderSettingsDrawer() {
                      <div class="pg-actions-row" style="flex-shrink:0;">
                        <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(draft.prodUrl)}" type="button" title="Copy Production URL">${ICONS.copy}</button>
                        <button class="pg-header-icon-btn" data-ext-url="${escapeHtml(draft.prodUrl)}" type="button" title="Open Production">${ICONS.external}</button>
+                       <button class="pg-header-icon-btn" data-req-unbind-url="prod" type="button" title="Unbind Production URL from this app">×</button>
                      </div>
                    </div>`
                 : ''
@@ -4139,6 +4387,27 @@ function renderSettingsDrawer() {
                      <div class="pg-actions-row" style="flex-shrink:0;">
                        <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(draft.stageUrl)}" type="button" title="Copy Preview URL">${ICONS.copy}</button>
                        <button class="pg-header-icon-btn" data-ext-url="${escapeHtml(draft.stageUrl)}" type="button" title="Open Preview">${ICONS.external}</button>
+                       <button class="pg-header-icon-btn" data-req-unbind-url="stage" type="button" title="Unbind Staging URL from this app">×</button>
+                     </div>
+                   </div>`
+                : ''
+            }
+            ${
+              draft.prodUrl &&
+              draft.stageUrl &&
+              normalizeCloudUrl(draft.prodUrl) === normalizeCloudUrl(draft.stageUrl)
+                ? `<div class="pg-subtitle" style="color:var(--pg-warning);font-size:11px;padding:2px 2px 0;">
+                     Staging and Production currently point to the same URL. Unbind one or pick a separate service below.
+                   </div>`
+                : ''
+            }
+            ${
+              confirmUnbindUrlTarget
+                ? `<div class="pg-confirm-box" style="margin-top:4px;">
+                     <span>Unbind <strong>${confirmUnbindUrlTarget === 'prod' ? 'Production' : 'Staging'}</strong> URL from this app? (Your live cloud service stays untouched.)</span>
+                     <div class="pg-actions-row">
+                       <button id="btn-confirm-unbind-url" class="pg-btn danger" type="button">Unbind ${confirmUnbindUrlTarget === 'prod' ? 'Production' : 'Staging'}</button>
+                       <button id="btn-cancel-unbind-url" class="pg-btn" type="button">Cancel</button>
                      </div>
                    </div>`
                 : ''
@@ -4153,40 +4422,61 @@ function renderSettingsDrawer() {
 
       <div class="pg-subcard">
         <div class="pg-card-head">
-          <strong style="font-size:12.5px;">Choose Where to Host</strong>
+          <strong style="font-size:12.5px;">Hosting Provider</strong>
           ${
             s.ecosystem.cloud.providerLabel
               ? `<span class="pg-badge success">${escapeHtml(s.ecosystem.cloud.providerLabel)}</span>`
-              : `<span class="pg-badge">Step 1</span>`
+              : `<span class="pg-badge">Choose host</span>`
           }
         </div>
-        <div class="pg-provider-grid" role="radiogroup" aria-label="Hosting provider">
-          <button class="pg-provider-card ${activeProvider === 'firebase' ? 'active' : ''}" data-hosting-provider="firebase" type="button">
-            <div>
-              <div class="pg-provider-card-title">${ICONS.zap}<span>Firebase Hosting</span></div>
-              <div class="pg-provider-card-sub">Websites &amp; frontend apps — fast global CDN + preview links.</div>
-            </div>
-            <span class="pg-badge ${activeProvider === 'firebase' ? 'success' : ''}">Recommended</span>
+        <div class="pg-host-subtabs" role="tablist" aria-label="Hosting provider">
+          <button class="pg-host-subtab ${activeProvider === 'firebase' ? 'active' : ''}" role="tab" aria-selected="${activeProvider === 'firebase' ? 'true' : 'false'}" data-hosting-provider="firebase" type="button">
+            ${ICONS.zap}<span>Firebase</span>${s.ecosystem.cloud.firebase.configured ? '<span class="pg-host-dot" title="Detected in this workspace"></span>' : ''}
           </button>
-          <button class="pg-provider-card ${activeProvider === 'cloudrun' ? 'active' : ''}" data-hosting-provider="cloudrun" type="button">
-            <div>
-              <div class="pg-provider-card-title">${ICONS.cloud}<span>Google Cloud Run</span></div>
-              <div class="pg-provider-card-sub">Full-stack apps with Node, Python, Go servers or APIs.</div>
-            </div>
-            <span class="pg-badge">Full-Stack</span>
+          <button class="pg-host-subtab ${activeProvider === 'cloudrun' ? 'active' : ''}" role="tab" aria-selected="${activeProvider === 'cloudrun' ? 'true' : 'false'}" data-hosting-provider="cloudrun" type="button">
+            ${ICONS.cloud}<span>Cloud Run</span>${s.ecosystem.cloud.activeProvider === 'google-cloud-run' || s.ecosystem.cloud.gcloud.hasCloudRunConfig ? '<span class="pg-host-dot" title="Detected in this workspace"></span>' : ''}
           </button>
-          <button class="pg-provider-card ${activeProvider === 'custom' ? 'active' : ''}" data-hosting-provider="custom" type="button">
-            <div>
-              <div class="pg-provider-card-title">${ICONS.globe}<span>Other Host / Custom URL</span></div>
-              <div class="pg-provider-card-sub">Vercel, Netlify, Cloudflare, Fly.io, or your own deploy command.</div>
-            </div>
-            <span class="pg-badge">Custom</span>
+          <button class="pg-host-subtab ${activeProvider === 'custom' ? 'active' : ''}" role="tab" aria-selected="${activeProvider === 'custom' ? 'true' : 'false'}" data-hosting-provider="custom" type="button">
+            ${ICONS.globe}<span>Other Host</span>${(draft.prodUrl || draft.deployProd) && !draft.gcpAccount && !draft.gcpProjectId ? '<span class="pg-host-dot" title="Custom host configured"></span>' : ''}
           </button>
+        </div>
+        <div class="pg-subtitle" style="margin-top:-2px;">
+          ${
+            activeProvider === 'firebase'
+              ? 'Websites &amp; frontend apps — fast global CDN + instant preview links.'
+              : activeProvider === 'cloudrun'
+                ? 'Full-stack Node, Python, Go servers, APIs, background jobs &amp; Cloud SQL.'
+                : 'Vercel, Netlify, Cloudflare Pages, Fly.io, or your own custom deploy CLI.'
+          }
         </div>
 
         ${
-          activeProvider !== 'custom'
+          activeProvider === 'custom'
             ? `
+          <div style="border-top:1px solid var(--pg-border);padding-top:10px;display:flex;flex-direction:column;gap:8px;">
+            <div class="pg-field-grid">
+              <label class="pg-field-label">Live Website URL (Production)
+                <input id="set-prod-url" class="pg-input mono" type="text" placeholder="https://example.com" value="${escapeHtml(draft.prodUrl)}" />
+              </label>
+              <label class="pg-field-label">Preview / Staging URL
+                <input id="set-stage-url" class="pg-input mono" type="text" placeholder="https://preview.example.com" value="${escapeHtml(draft.stageUrl)}" />
+              </label>
+              <label class="pg-field-label">Publish Production Command
+                <input id="set-g-prod" class="pg-input mono" type="text" placeholder="npx vercel --prod" value="${escapeHtml(draft.deployProd)}" />
+              </label>
+              <label class="pg-field-label">Deploy Preview Command
+                <input id="set-g-stage" class="pg-input mono" type="text" placeholder="npx vercel" value="${escapeHtml(draft.deployStage)}" />
+              </label>
+              <label class="pg-field-label">Rollback Command (Optional)
+                <input id="set-g-rollback" class="pg-input mono" type="text" value="${escapeHtml(draft.rollbackProd)}" />
+              </label>
+            </div>
+            <div class="pg-actions-row">
+              <button id="btn-save-settings" class="pg-btn primary" type="button">Save Hosting Settings</button>
+              <button id="btn-export-config" class="pg-btn" type="button">Export JSON</button>
+            </div>
+          </div>`
+            : `
           <div style="border-top:1px solid var(--pg-border);padding-top:10px;display:flex;flex-direction:column;gap:8px;">
             <div class="pg-card-head">
               <strong style="font-size:12px;">Google Cloud Account for This App</strong>
@@ -4225,12 +4515,32 @@ function renderSettingsDrawer() {
                   </button>
                   ${
                     !cloudLoginInFlight && draft.gcpAccount
-                      ? `<button id="btn-cloud-req-revoke" class="pg-btn" ${cloudRevokeInFlight ? 'disabled' : ''} type="button" title="Remove this Google account from local gcloud">Remove</button>`
+                      ? `<button id="btn-cloud-req-disconnect" class="pg-btn" type="button" title="Disconnect Google Cloud from this app only (keeps your gcloud sign-in)">Disconnect</button>
+                         <button id="btn-cloud-req-revoke" class="pg-btn" ${cloudRevokeInFlight ? 'disabled' : ''} type="button" title="Sign this Google account out of gcloud on your entire machine">Revoke</button>`
                       : ''
                   }
                   <button id="btn-cloud-refresh-accounts" class="pg-btn" ${cloudAccountsLoading ? 'disabled' : ''} type="button" title="Refresh signed-in accounts">↻</button>
                 </div>
               </label>
+              ${
+                confirmDisconnectCloudApp && draft.gcpAccount
+                  ? `<div class="pg-confirm-box">
+                       <span>Disconnect <strong>${escapeHtml(draft.gcpAccount)}</strong> from <strong>${escapeHtml(formatDisplayProjectName(s.projectName))}</strong> only? Keeps your <code>gcloud</code> sign-in active for other apps.</span>
+                       ${
+                         draft.stageUrl || draft.prodUrl
+                           ? `<label style="display:flex;align-items:center;gap:6px;font-size:11px;cursor:pointer;margin-top:2px;">
+                                <input id="chk-disconnect-clear-urls" type="checkbox" ${disconnectAlsoClearUrls ? 'checked' : ''} />
+                                Also clear bound Staging / Production URLs for this app
+                              </label>`
+                           : ''
+                       }
+                       <div class="pg-actions-row">
+                         <button id="btn-cloud-confirm-disconnect" class="pg-btn primary" type="button">Disconnect from App</button>
+                         <button id="btn-cloud-cancel-disconnect" class="pg-btn" type="button">Cancel</button>
+                       </div>
+                     </div>`
+                  : ''
+              }
               ${
                 cloudLoginInFlight
                   ? `<div class="pg-subcard" style="background:var(--pg-bg-elevated);padding:8px 10px;gap:6px;">
@@ -4255,9 +4565,10 @@ function renderSettingsDrawer() {
               ${
                 confirmRevokeCloudAccount && confirmRevokeCloudAccount === draft.gcpAccount
                   ? `<div class="pg-confirm-box">
-                       <span>Remove <strong>${escapeHtml(confirmRevokeCloudAccount)}</strong> from local <code>gcloud</code> accounts?</span>
+                       <span><strong>Machine-wide sign-out:</strong> Revoke <strong>${escapeHtml(confirmRevokeCloudAccount)}</strong> from <code>gcloud</code> on your entire computer? This affects other apps using it. To unlink only this app, use <strong>Disconnect from App</strong>.</span>
                        <div class="pg-actions-row">
-                         <button id="btn-cloud-confirm-revoke" class="pg-btn danger" ${cloudRevokeInFlight ? 'disabled' : ''} type="button">${cloudRevokeInFlight ? 'Removing…' : 'Remove Account'}</button>
+                         <button id="btn-cloud-confirm-revoke" class="pg-btn danger" ${cloudRevokeInFlight ? 'disabled' : ''} type="button">${cloudRevokeInFlight ? 'Revoking…' : 'Revoke from Machine'}</button>
+                         <button id="btn-cloud-switch-to-disconnect" class="pg-btn" type="button">Disconnect from App Instead</button>
                          <button id="btn-cloud-cancel-revoke" class="pg-btn" type="button">Cancel</button>
                        </div>
                      </div>`
@@ -4324,21 +4635,25 @@ function renderSettingsDrawer() {
                   : ''
               }
 
-              <label class="pg-field-label">3. Region
-                <select id="set-gcp-region-select" class="pg-input mono">
-                  <option value="">Select region (default: us-west1)…</option>
-                  ${COMMON_GCP_REGIONS.map(
-                    (r) => `<option value="${r}" ${r === draft.gcpRegion ? 'selected' : ''}>${r}</option>`,
-                  ).join('')}
-                  <option value="__custom__" ${showCustomRegionInput ? 'selected' : ''}>Custom region…</option>
-                </select>
-              </label>
               ${
-                showCustomRegionInput
-                  ? `<div class="pg-actions-row" style="gap:6px;">
-                      <input id="set-gcp-region" class="pg-input mono" style="flex:1;" type="text" placeholder="us-west1" value="${escapeHtml(draft.gcpRegion)}" />
-                      <button id="btn-save-cloud-region" class="pg-btn primary" type="button">Save Region</button>
-                    </div>`
+                activeProvider === 'cloudrun'
+                  ? `<label class="pg-field-label">3. Region
+                       <select id="set-gcp-region-select" class="pg-input mono">
+                         <option value="">Select region (default: us-west1)…</option>
+                         ${COMMON_GCP_REGIONS.map(
+                           (r) => `<option value="${r}" ${r === draft.gcpRegion ? 'selected' : ''}>${r}</option>`,
+                         ).join('')}
+                         <option value="__custom__" ${showCustomRegionInput ? 'selected' : ''}>Custom region…</option>
+                       </select>
+                     </label>
+                     ${
+                       showCustomRegionInput
+                         ? `<div class="pg-actions-row" style="gap:6px;">
+                              <input id="set-gcp-region" class="pg-input mono" style="flex:1;" type="text" placeholder="us-west1" value="${escapeHtml(draft.gcpRegion)}" />
+                              <button id="btn-save-cloud-region" class="pg-btn primary" type="button">Save Region</button>
+                            </div>`
+                         : ''
+                     }`
                   : ''
               }
             </div>
@@ -4359,7 +4674,7 @@ function renderSettingsDrawer() {
                 ? `
               <div style="border-top:1px solid var(--pg-border);padding-top:10px;margin-top:2px;display:flex;flex-direction:column;gap:8px;">
                 <div class="pg-card-head">
-                  <strong style="font-size:12px;">Existing Cloud Resources</strong>
+                  <strong style="font-size:12px;">${activeProvider === 'firebase' ? 'Existing Firebase Hosting Sites' : 'Existing Cloud Resources'}</strong>
                   <div class="pg-actions-row" style="gap:6px;">
                     ${
                       isResourcesLoading
@@ -4367,15 +4682,15 @@ function renderSettingsDrawer() {
                         : cloudReauthRequired
                           ? `<span class="pg-badge warning">Re-auth needed</span>`
                           : discoveredResources
-                            ? `<span class="pg-badge ${totalDiscoveredCount > 0 ? 'success' : ''}">${totalDiscoveredCount} found</span>`
+                            ? `<span class="pg-badge ${scopedDiscoveredCount > 0 ? 'success' : ''}">${scopedDiscoveredCount} found</span>`
                             : ''
                     }
-                    <button id="btn-cloud-refresh-resources" class="pg-btn" ${isResourcesLoading ? 'disabled' : ''} type="button" title="Refresh Cloud Run, Cloud SQL &amp; Hosting resources">↻</button>
+                    <button id="btn-cloud-refresh-resources" class="pg-btn" ${isResourcesLoading ? 'disabled' : ''} type="button" title="${activeProvider === 'firebase' ? 'Refresh Firebase Hosting sites' : 'Refresh Cloud Run &amp; Cloud SQL resources'}">↻</button>
                   </div>
                 </div>
                 ${
                   isResourcesLoading
-                    ? `<div class="pg-subtitle">Scanning Cloud Run services, jobs, Cloud SQL &amp; Hosting sites in <code>${escapeHtml(draft.gcpProjectId)}</code>…</div>`
+                    ? `<div class="pg-subtitle">${activeProvider === 'firebase' ? `Scanning Firebase Hosting sites in <code>${escapeHtml(draft.gcpProjectId)}</code>…` : `Scanning Cloud Run services, jobs &amp; Cloud SQL in <code>${escapeHtml(draft.gcpProjectId)}</code>…`}</div>`
                     : cloudReauthRequired
                       ? `<div class="pg-subcard" style="background:var(--pg-bg-elevated);padding:8px 10px;gap:6px;">
                            <div class="pg-subtitle" style="color:var(--pg-warning);">Session expired for <strong>${escapeHtml(draft.gcpAccount)}</strong>. Re-authenticate to load existing resources.</div>
@@ -4385,19 +4700,27 @@ function renderSettingsDrawer() {
                          </div>`
                       : cloudResourcesError
                         ? `<div class="pg-subtitle" style="color:var(--pg-danger);">${escapeHtml(cloudResourcesError)}</div>`
-                        : discoveredResources && totalDiscoveredCount === 0
-                          ? `<div class="pg-subtitle">No deployed Cloud Run services, jobs, Cloud SQL instances, or Hosting sites found in <code>${escapeHtml(draft.gcpProjectId)}</code> yet.</div>`
+                        : discoveredResources && scopedDiscoveredCount === 0
+                          ? `<div class="pg-subtitle">${activeProvider === 'firebase' ? `No Firebase Hosting sites found in <code>${escapeHtml(draft.gcpProjectId)}</code> yet.` : `No deployed Cloud Run services, jobs, or Cloud SQL instances found in <code>${escapeHtml(draft.gcpProjectId)}</code> yet.`}</div>`
                           : discoveredResources
                             ? `
                               ${
-                                discoveredResources.services.length > 0
+                                activeProvider === 'cloudrun' && discoveredResources.services.length > 0
                                   ? `<div style="display:flex;flex-direction:column;gap:6px;">
                                        <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud Run Services (${discoveredResources.services.length})</div>
                                        ${discoveredResources.services
                                          .map((svc) => {
-                                           const primaryUrl = svc.customDomains.length > 0 ? `https://${svc.customDomains[0]}` : svc.url;
-                                           const isStage = Boolean(primaryUrl && draft.stageUrl === primaryUrl);
-                                           const isProd = Boolean(primaryUrl && draft.prodUrl === primaryUrl);
+                                           const primaryUrl = normalizeCloudUrl(
+                                             svc.customDomains.length > 0 ? svc.customDomains[0] : svc.url,
+                                           );
+                                           const isStage = Boolean(
+                                             primaryUrl &&
+                                               normalizeCloudUrl(draft.stageUrl) === primaryUrl,
+                                           );
+                                           const isProd = Boolean(
+                                             primaryUrl &&
+                                               normalizeCloudUrl(draft.prodUrl) === primaryUrl,
+                                           );
                                            return `<div class="pg-pub-url-row" style="flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px;">
                                              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;">
                                                <div style="min-width:0;flex:1;">
@@ -4413,8 +4736,8 @@ function renderSettingsDrawer() {
                                              ${
                                                primaryUrl
                                                  ? `<div class="pg-actions-row" style="gap:5px;flex-wrap:wrap;">
-                                                      <button class="pg-btn ${isStage ? 'primary' : ''}" data-bind-cloud-target="stage" data-bind-cloud-url="${escapeHtml(primaryUrl)}" data-bind-cloud-region="${escapeHtml(svc.region)}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button">${isStage ? 'Staging ✓' : 'Use as Staging'}</button>
-                                                      <button class="pg-btn ${isProd ? 'primary' : ''}" data-bind-cloud-target="prod" data-bind-cloud-url="${escapeHtml(primaryUrl)}" data-bind-cloud-region="${escapeHtml(svc.region)}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button">${isProd ? 'Production ✓' : 'Use as Production'}</button>
+                                                      <button class="pg-btn ${isStage ? 'primary' : ''}" data-bind-cloud-target="stage" data-bind-cloud-url="${escapeHtml(primaryUrl)}" data-bind-cloud-region="${escapeHtml(svc.region)}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isStage ? 'Click to unbind Staging URL' : 'Bind as Staging URL'}">${isStage ? 'Staging ✓' : 'Use as Staging'}</button>
+                                                      <button class="pg-btn ${isProd ? 'primary' : ''}" data-bind-cloud-target="prod" data-bind-cloud-url="${escapeHtml(primaryUrl)}" data-bind-cloud-region="${escapeHtml(svc.region)}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isProd ? 'Click to unbind Production URL' : 'Bind as Production URL'}">${isProd ? 'Production ✓' : 'Use as Production'}</button>
                                                       <button class="pg-btn" data-ext-url="${escapeHtml(primaryUrl)}" type="button" title="Open live URL">Open ↗</button>
                                                     </div>`
                                                  : ''
@@ -4426,25 +4749,30 @@ function renderSettingsDrawer() {
                                   : ''
                               }
                               ${
-                                discoveredResources.hostingSites.length > 0
+                                activeProvider === 'firebase' && discoveredResources.hostingSites.length > 0
                                   ? `<div style="display:flex;flex-direction:column;gap:6px;">
                                        <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Firebase Hosting Sites (${discoveredResources.hostingSites.length})</div>
                                        ${discoveredResources.hostingSites
                                          .map((site) => {
-                                           const isStage = Boolean(site.url && draft.stageUrl === site.url);
-                                           const isProd = Boolean(site.url && draft.prodUrl === site.url);
+                                           const siteUrl = normalizeCloudUrl(site.url);
+                                           const isStage = Boolean(
+                                             siteUrl && normalizeCloudUrl(draft.stageUrl) === siteUrl,
+                                           );
+                                           const isProd = Boolean(
+                                             siteUrl && normalizeCloudUrl(draft.prodUrl) === siteUrl,
+                                           );
                                            return `<div class="pg-pub-url-row" style="flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px;">
                                              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;">
                                                <div style="min-width:0;flex:1;">
                                                  <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;">${escapeHtml(site.siteId)}</strong>
-                                                 <div class="pg-subtitle mono" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(site.url)}">${escapeHtml(formatDisplayHost(site.url))}</div>
+                                                 <div class="pg-subtitle mono" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(siteUrl)}">${escapeHtml(formatDisplayHost(siteUrl))}</div>
                                                </div>
                                                <span class="pg-badge" style="flex-shrink:0;">Hosting</span>
                                              </div>
                                              <div class="pg-actions-row" style="gap:5px;flex-wrap:wrap;">
-                                               <button class="pg-btn ${isStage ? 'primary' : ''}" data-bind-cloud-target="stage" data-bind-cloud-url="${escapeHtml(site.url)}" data-bind-cloud-region="" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button">${isStage ? 'Staging ✓' : 'Use as Staging'}</button>
-                                               <button class="pg-btn ${isProd ? 'primary' : ''}" data-bind-cloud-target="prod" data-bind-cloud-url="${escapeHtml(site.url)}" data-bind-cloud-region="" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button">${isProd ? 'Production ✓' : 'Use as Production'}</button>
-                                               <button class="pg-btn" data-ext-url="${escapeHtml(site.url)}" type="button" title="Open live URL">Open ↗</button>
+                                               <button class="pg-btn ${isStage ? 'primary' : ''}" data-bind-cloud-target="stage" data-bind-cloud-url="${escapeHtml(siteUrl)}" data-bind-cloud-region="" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isStage ? 'Click to unbind Staging URL' : 'Bind as Staging URL'}">${isStage ? 'Staging ✓' : 'Use as Staging'}</button>
+                                               <button class="pg-btn ${isProd ? 'primary' : ''}" data-bind-cloud-target="prod" data-bind-cloud-url="${escapeHtml(siteUrl)}" data-bind-cloud-region="" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isProd ? 'Click to unbind Production URL' : 'Bind as Production URL'}">${isProd ? 'Production ✓' : 'Use as Production'}</button>
+                                               <button class="pg-btn" data-ext-url="${escapeHtml(siteUrl)}" type="button" title="Open live URL">Open ↗</button>
                                              </div>
                                            </div>`;
                                          })
@@ -4453,7 +4781,7 @@ function renderSettingsDrawer() {
                                   : ''
                               }
                               ${
-                                discoveredResources.jobs.length > 0
+                                activeProvider === 'cloudrun' && discoveredResources.jobs.length > 0
                                   ? `<div style="display:flex;flex-direction:column;gap:4px;">
                                        <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud Run Jobs (${discoveredResources.jobs.length})</div>
                                        ${discoveredResources.jobs
@@ -4471,7 +4799,7 @@ function renderSettingsDrawer() {
                                   : ''
                               }
                               ${
-                                discoveredResources.sqlInstances.length > 0
+                                activeProvider === 'cloudrun' && discoveredResources.sqlInstances.length > 0
                                   ? `<div style="display:flex;flex-direction:column;gap:4px;">
                                        <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud SQL Instances (${discoveredResources.sqlInstances.length})</div>
                                        ${discoveredResources.sqlInstances
@@ -4492,7 +4820,29 @@ function renderSettingsDrawer() {
                             : ''
                 }
                 ${
-                  discoveredResources && discoveredResources.warnings.length > 0
+                  pendingCloudBind
+                    ? `<div class="pg-confirm-box">
+                         ${
+                           pendingCloudBind.reason === 'duplicate'
+                             ? `<span><strong>${escapeHtml(formatDisplayHost(pendingCloudBind.url))}</strong> is already bound as <strong>${pendingCloudBind.target === 'prod' ? 'Staging' : 'Production'}</strong>. Move it to <strong>${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</strong> (recommended), or use the same URL for both?</span>
+                                <div class="pg-actions-row">
+                                  <button id="btn-cloud-bind-move" class="pg-btn primary" type="button">Move to ${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</button>
+                                  <button id="btn-cloud-bind-both" class="pg-btn" type="button">Use for Both</button>
+                                  <button id="btn-cloud-bind-cancel" class="pg-btn" type="button">Cancel</button>
+                                </div>`
+                             : `<span>Replace current <strong>${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</strong> (<code>${escapeHtml(formatDisplayHost(pendingCloudBind.existingUrl))}</code>) with <code>${escapeHtml(formatDisplayHost(pendingCloudBind.url))}</code>?</span>
+                                <div class="pg-actions-row">
+                                  <button id="btn-cloud-bind-confirm" class="pg-btn ${pendingCloudBind.target === 'prod' ? 'danger' : 'primary'}" type="button">Replace ${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</button>
+                                  <button id="btn-cloud-bind-cancel" class="pg-btn" type="button">Cancel</button>
+                                </div>`
+                         }
+                       </div>`
+                    : ''
+                }
+                ${
+                  activeProvider === 'cloudrun' &&
+                  discoveredResources &&
+                  discoveredResources.warnings.length > 0
                     ? `<details class="pg-details" style="margin-top:0;">
                          <summary style="font-size:11px;">Discovery notes (${discoveredResources.warnings.length})</summary>
                          <div class="pg-subtitle" style="margin-top:4px;font-size:10.5px;display:flex;flex-direction:column;gap:2px;">
@@ -4505,34 +4855,8 @@ function renderSettingsDrawer() {
                 : ''
             }
           </div>`
-            : ''
         }
       </div>
-
-      <details class="pg-details" ${activeProvider === 'custom' ? 'open' : ''}>
-        <summary>Custom URLs &amp; Deploy Commands${activeProvider === 'custom' ? '' : ' (Advanced)'}</summary>
-        <div class="pg-field-grid" style="margin-top:6px;">
-          <label class="pg-field-label">Live Website URL (Production)
-            <input id="set-prod-url" class="pg-input mono" type="text" placeholder="https://example.com" value="${escapeHtml(draft.prodUrl)}" />
-          </label>
-          <label class="pg-field-label">Preview / Staging URL
-            <input id="set-stage-url" class="pg-input mono" type="text" placeholder="https://preview.example.com" value="${escapeHtml(draft.stageUrl)}" />
-          </label>
-          <label class="pg-field-label">Publish Production Command
-            <input id="set-g-prod" class="pg-input mono" type="text" value="${escapeHtml(draft.deployProd)}" />
-          </label>
-          <label class="pg-field-label">Deploy Preview Command
-            <input id="set-g-stage" class="pg-input mono" type="text" value="${escapeHtml(draft.deployStage)}" />
-          </label>
-          <label class="pg-field-label">Rollback Command (Optional)
-            <input id="set-g-rollback" class="pg-input mono" type="text" value="${escapeHtml(draft.rollbackProd)}" />
-          </label>
-        </div>
-        <div class="pg-actions-row" style="margin-top:8px;">
-          <button id="btn-save-settings" class="pg-btn primary" type="button">Save Hosting Settings</button>
-          <button id="btn-export-config" class="pg-btn" type="button">Export JSON</button>
-        </div>
-      </details>
     `;
 
     body.querySelectorAll('[data-hosting-provider]').forEach((btn) => {
@@ -4567,16 +4891,61 @@ function renderSettingsDrawer() {
       });
     });
 
+    body.querySelectorAll('[data-req-unbind-url]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = (btn as HTMLElement).dataset.reqUnbindUrl === 'prod' ? 'prod' : 'stage';
+        confirmUnbindUrlTarget = target;
+        pendingCloudBind = null;
+        renderSettingsDrawer();
+      });
+    });
+    document.getElementById('btn-confirm-unbind-url')?.addEventListener('click', () => {
+      if (confirmUnbindUrlTarget) {
+        void unbindCloudUrl(confirmUnbindUrlTarget);
+      }
+    });
+    document.getElementById('btn-cancel-unbind-url')?.addEventListener('click', () => {
+      confirmUnbindUrlTarget = '';
+      renderSettingsDrawer();
+    });
+
     const acctSel = document.getElementById('set-gcp-account') as HTMLSelectElement | null;
     acctSel?.addEventListener('change', () => {
-      draft.gcpAccount = acctSel.value.trim();
+      const prevAccount = draft.gcpAccount.trim();
+      const nextAccount = acctSel.value.trim();
+      confirmRevokeCloudAccount = '';
+      confirmDisconnectCloudApp = false;
+      pendingCloudBind = null;
+      confirmUnbindUrlTarget = '';
       cloudReauthRequired = false;
       cloudAuthError = '';
       cloudResourcesError = '';
-      void saveCloudIdentityOnly(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion);
-      if (draft.gcpAccount) {
-        void loadCloudProjects(draft.gcpAccount, false);
+
+      if (!nextAccount) {
+        // Selecting empty clears account + project cleanly for this workspace only
+        draft.gcpAccount = '';
+        draft.gcpProjectId = '';
+        showManualGcpProject = false;
+        showCreateGcpProject = false;
+        void saveCloudIdentityOnly('', '', draft.gcpRegion);
+        return;
       }
+
+      draft.gcpAccount = nextAccount;
+      if (prevAccount && prevAccount !== nextAccount) {
+        // Never leak the previous account's GCP project into a different Google account
+        const knownForNext = cloudProjectsByAccount[nextAccount] || [];
+        const stillOwned = Boolean(
+          draft.gcpProjectId && knownForNext.some((p) => p.projectId === draft.gcpProjectId),
+        );
+        if (!stillOwned) {
+          draft.gcpProjectId = '';
+        }
+        showManualGcpProject = false;
+        showCreateGcpProject = false;
+      }
+      void saveCloudIdentityOnly(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion);
+      void loadCloudProjects(draft.gcpAccount, false);
     });
     const projSel = document.getElementById('set-gcp-project-select') as HTMLSelectElement | null;
     const projInp = document.getElementById('set-gcp-project') as HTMLInputElement | null;
@@ -4630,11 +4999,38 @@ function renderSettingsDrawer() {
     document.getElementById('btn-cloud-cancel-login')?.addEventListener('click', () => {
       void cancelCloudLogin();
     });
+    document.getElementById('btn-cloud-req-disconnect')?.addEventListener('click', () => {
+      if (draft.gcpAccount) {
+        confirmDisconnectCloudApp = true;
+        confirmRevokeCloudAccount = '';
+        renderSettingsDrawer();
+      }
+    });
+    const chkClearUrls = document.getElementById(
+      'chk-disconnect-clear-urls',
+    ) as HTMLInputElement | null;
+    chkClearUrls?.addEventListener('change', () => {
+      disconnectAlsoClearUrls = chkClearUrls.checked;
+    });
+    document.getElementById('btn-cloud-confirm-disconnect')?.addEventListener('click', () => {
+      void disconnectCloudFromWorkspace(disconnectAlsoClearUrls);
+    });
+    document.getElementById('btn-cloud-cancel-disconnect')?.addEventListener('click', () => {
+      confirmDisconnectCloudApp = false;
+      disconnectAlsoClearUrls = false;
+      renderSettingsDrawer();
+    });
     document.getElementById('btn-cloud-req-revoke')?.addEventListener('click', () => {
       if (draft.gcpAccount) {
         confirmRevokeCloudAccount = draft.gcpAccount;
+        confirmDisconnectCloudApp = false;
         renderSettingsDrawer();
       }
+    });
+    document.getElementById('btn-cloud-switch-to-disconnect')?.addEventListener('click', () => {
+      confirmRevokeCloudAccount = '';
+      confirmDisconnectCloudApp = true;
+      renderSettingsDrawer();
     });
     document.getElementById('btn-cloud-cancel-revoke')?.addEventListener('click', () => {
       confirmRevokeCloudAccount = '';
@@ -4699,10 +5095,81 @@ function renderSettingsDrawer() {
       btn.addEventListener('click', () => {
         const el = btn as HTMLElement;
         const target = el.dataset.bindCloudTarget === 'prod' ? 'prod' : 'stage';
-        const url = el.dataset.bindCloudUrl || '';
+        const url = normalizeCloudUrl(el.dataset.bindCloudUrl || '');
         const region = el.dataset.bindCloudRegion || '';
-        if (url) void bindDiscoveredCloudResource(target, url, region);
+        if (!url) return;
+
+        const currentTargetUrl = normalizeCloudUrl(
+          target === 'prod' ? draft.prodUrl : draft.stageUrl,
+        );
+        const oppositeTargetUrl = normalizeCloudUrl(
+          target === 'prod' ? draft.stageUrl : draft.prodUrl,
+        );
+
+        // Clicking an already-bound button toggles unbind safely
+        if (currentTargetUrl === url) {
+          if (target === 'prod') {
+            confirmUnbindUrlTarget = 'prod';
+            pendingCloudBind = null;
+            renderSettingsDrawer();
+          } else {
+            void unbindCloudUrl('stage');
+          }
+          return;
+        }
+
+        // Guard 1: Prevent accidental duplicate Staging === Production
+        if (oppositeTargetUrl && oppositeTargetUrl === url) {
+          pendingCloudBind = {
+            target,
+            url,
+            region,
+            reason: 'duplicate',
+            existingUrl: oppositeTargetUrl,
+          };
+          confirmUnbindUrlTarget = '';
+          renderSettingsDrawer();
+          return;
+        }
+
+        // Guard 2: Confirm before overwriting a different existing URL
+        if (currentTargetUrl && currentTargetUrl !== url) {
+          pendingCloudBind = {
+            target,
+            url,
+            region,
+            reason: 'replace',
+            existingUrl: currentTargetUrl,
+          };
+          confirmUnbindUrlTarget = '';
+          renderSettingsDrawer();
+          return;
+        }
+
+        void bindDiscoveredCloudResource(target, url, region);
       });
+    });
+    document.getElementById('btn-cloud-bind-move')?.addEventListener('click', () => {
+      if (pendingCloudBind) {
+        const { target, url, region } = pendingCloudBind;
+        void bindDiscoveredCloudResource(target, url, region, { clearOpposite: true });
+      }
+    });
+    document.getElementById('btn-cloud-bind-both')?.addEventListener('click', () => {
+      if (pendingCloudBind) {
+        const { target, url, region } = pendingCloudBind;
+        void bindDiscoveredCloudResource(target, url, region);
+      }
+    });
+    document.getElementById('btn-cloud-bind-confirm')?.addEventListener('click', () => {
+      if (pendingCloudBind) {
+        const { target, url, region } = pendingCloudBind;
+        void bindDiscoveredCloudResource(target, url, region);
+      }
+    });
+    document.getElementById('btn-cloud-bind-cancel')?.addEventListener('click', () => {
+      pendingCloudBind = null;
+      renderSettingsDrawer();
     });
     document.getElementById('btn-save-cloud-region')?.addEventListener('click', () => {
       const regVal = (regInp?.value ?? draft.gcpRegion ?? '').trim();
@@ -4766,7 +5233,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:12px;height:12px;"></span>
           <strong style="font-size:13px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.15</span>
+          <span class="pg-badge">v0.3.16</span>
         </div>
         <div class="pg-actions-row">
           <span class="pg-badge ${hasUpdate ? 'warning' : upd?.checked && upd.ok ? 'success' : ''}">
@@ -5164,6 +5631,20 @@ function resetPreviewStateForWorkspaceSwitch(nextWs: string) {
   const routeInp = document.getElementById('route-input') as HTMLInputElement | null;
   if (routeInp) routeInp.value = '/';
   $('selection-bar').classList.remove('visible');
+  // Reset workspace-scoped Hosting & Cloud UI flags so another workspace never inherits stale forms/confirmations
+  selectedHostingProvider = null;
+  confirmRevokeCloudAccount = '';
+  confirmDisconnectCloudApp = false;
+  disconnectAlsoClearUrls = false;
+  confirmUnbindUrlTarget = '';
+  pendingCloudBind = null;
+  showCreateGcpProject = false;
+  showManualGcpProject = false;
+  showCustomGcpRegion = false;
+  newGcpProjectIdDraft = '';
+  cloudAuthError = '';
+  cloudResourcesError = '';
+  cloudReauthRequired = false;
   renderErrorsUI();
 }
 
@@ -5295,10 +5776,13 @@ function applySnapshot(
   if (activeDrawer === 'settings') {
     const setEl = document.getElementById('drawer-settings');
     if (!(opts.fromPoll && hasFocusedFormControl(setEl))) {
+      const setBodyEl = document.getElementById('drawer-settings-body');
+      const prevSetScroll = setBodyEl ? setBodyEl.scrollTop : 0;
       captureCurrentSettingsInputs();
       const openSetDetails = captureOpenDetailsSummaries(setEl);
       renderSettingsDrawer();
       restoreOpenDetailsSummaries(setEl, openSetDetails);
+      if (setBodyEl) setBodyEl.scrollTop = prevSetScroll;
     }
   }
 

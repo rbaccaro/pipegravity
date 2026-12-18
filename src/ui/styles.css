@@ -1547,6 +1547,86 @@ html[data-theme='light'] .pg-file-chip {
   line-height: 1.35;
 }
 
+.pg-host-subtabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--pg-bg);
+  border: 1px solid var(--pg-border);
+}
+
+.pg-host-subtab {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--pg-text-secondary);
+  font: 600 11.5px/1.2 var(--pg-font);
+  padding: 7px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.pg-host-subtab:hover {
+  color: var(--pg-text);
+  background: var(--pg-bg-muted);
+}
+
+.pg-host-subtab.active {
+  color: var(--pg-text);
+  background: var(--pg-bg-elevated);
+  border-color: var(--pg-border-strong);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+
+.pg-host-subtab svg {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.pg-host-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--pg-success);
+  flex-shrink: 0;
+}
+
+.pg-welcome-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--pg-bg-elevated);
+  border: 1px solid var(--pg-border-strong);
+}
+
+.pg-welcome-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--pg-text-secondary);
+  font-size: 11px;
+  margin: 2px 0;
+}
+
+.pg-welcome-divider::before,
+.pg-welcome-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--pg-border);
+}
+
 .pg-guide-list {
   display: flex;
   flex-direction: column;

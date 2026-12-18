@@ -398,6 +398,12 @@ export async function revokeGcloudAccount(account, { gcloudBin = 'gcloud' } = {}
     };
   }
 
+  for (const key of Array.from(cloudResourcesCache.keys())) {
+    if (key.startsWith(`${cleanAccount}::`)) {
+      cloudResourcesCache.delete(key);
+    }
+  }
+
   return {
     ok: true,
     gcloudInstalled: true,
