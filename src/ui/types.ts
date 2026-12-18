@@ -256,6 +256,7 @@ export interface PipeGravitySnapshot {
   upstreamContribDir?: string;
   upstreamRepoUrl?: string;
   updateInfo?: PluginUpdateInfo;
+  autoReportCrashes?: boolean;
   diagnostics?: DiagnosticsReport;
   initialTab?: string;
   stack: DetectedStack;

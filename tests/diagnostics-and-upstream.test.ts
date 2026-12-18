@@ -9,7 +9,11 @@ import {
   recordDiagnostic,
   sanitizeDiagnosticText,
 } from '../src/server/diagnostics.mjs';
-import { buildAgnosticProposalPreview } from '../src/server/upstream-contribute.mjs';
+import {
+  buildAgnosticProposalPreview,
+  parseExistingIssueSearchJson,
+} from '../src/server/upstream-contribute.mjs';
+import { loadPersistedState } from '../src/server/detector.mjs';
 
 const tempDirs: string[] = [];
 
@@ -140,5 +144,61 @@ describe('Silent Secret-Safe Diagnostic Ring Buffer & Agnostic Upstream Proposal
     const upToDate = await checkForPluginUpdate('0.3.3', { force: true, fetchImpl: mockFetchSame });
     expect(upToDate.ok).toBe(true);
     expect(upToDate.updateAvailable).toBe(false);
+  });
+
+  it('filters upstream diagnostics strictly to plugin categories, parses GitHub dedupe search JSON, and defaults autoReportCrashes to false', () => {
+    const dir = makeTempDir();
+    const diagFile = path.join(dir, 'diagnostics.jsonl');
+
+    recordDiagnostic(
+      { category: 'app_runtime_error', source: 'ui', message: 'User app TypeError in Checkout.tsx' },
+      diagFile,
+    );
+    recordDiagnostic(
+      { category: 'step_failure', source: 'pipeline', message: 'npm test failed in user repo' },
+      diagFile,
+    );
+    const serverRec = recordDiagnostic(
+      { category: 'server_error', source: 'server', message: 'Bridge proxy crashed on EADDRINUSE' },
+      diagFile,
+    );
+
+    const pluginOnly = readDiagnostics({ limit: 10, pluginOnly: true }, diagFile);
+    expect(pluginOnly.entries).toHaveLength(1);
+    expect(pluginOnly.entries[0].category).toBe('server_error');
+
+    const preview = buildAgnosticProposalPreview({
+      kind: 'bug',
+      title: '[Bug]: Proxy crash',
+      description: 'Proxy crashed on port conflict',
+      includeDiagnostics: true,
+      diagFilePath: diagFile,
+    });
+    expect(preview.primaryFingerprint).toBe(serverRec?.fingerprint);
+    expect(preview.body).toContain('Bridge proxy crashed on EADDRINUSE');
+    expect(preview.body).not.toContain('Checkout.tsx');
+    expect(preview.body).not.toContain('npm test failed in user repo');
+
+    // Fingerprint deduplication JSON parser
+    const matched = parseExistingIssueSearchJson(
+      JSON.stringify([
+        {
+          number: 42,
+          url: 'https://github.com/rbaccaro/pipegravity/issues/42',
+          title: '[Auto-Report][server_error]: Bridge proxy crashed',
+        },
+      ]),
+    );
+    expect(matched).toEqual({
+      number: 42,
+      url: 'https://github.com/rbaccaro/pipegravity/issues/42',
+      title: '[Auto-Report][server_error]: Bridge proxy crashed',
+    });
+    expect(parseExistingIssueSearchJson('[]')).toBeNull();
+
+    // Opt-in autoReportCrashes must strictly default to false (zero telemetry)
+    const freshState = loadPersistedState(path.join(dir, 'nonexistent-state.json'));
+    expect(freshState.autoReportCrashes).toBe(false);
+    expect(freshState.reportedCrashKeys).toEqual([]);
   });
 });

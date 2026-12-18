@@ -56,6 +56,10 @@ export function loadPersistedState(stateFilePath = getStateFilePath()) {
             ? raw.recentWorkspaces.filter((w) => typeof w === 'string')
             : [],
           autoHeal: Boolean(raw.autoHeal),
+          autoReportCrashes: Boolean(raw.autoReportCrashes),
+          reportedCrashKeys: Array.isArray(raw.reportedCrashKeys)
+            ? raw.reportedCrashKeys.filter((k) => typeof k === 'string').slice(-100)
+            : [],
           workspaceOverrides:
             raw.workspaceOverrides && typeof raw.workspaceOverrides === 'object'
               ? raw.workspaceOverrides
@@ -72,6 +76,8 @@ export function loadPersistedState(stateFilePath = getStateFilePath()) {
     lastWorkspace: null,
     recentWorkspaces: [],
     autoHeal: false,
+    autoReportCrashes: false,
+    reportedCrashKeys: [],
     workspaceOverrides: {},
     stepHistory: {},
   };

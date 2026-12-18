@@ -27,7 +27,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.10' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.11' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -112,6 +112,8 @@ let pluginUpdateInFlight = false;
 let pluginUpdateInfo: PipeGravitySnapshot['updateInfo'] | null = null;
 let activePluginError: { message: string; stack: string; category: string } | null = null;
 const dismissedPluginErrorKeys = new Set<string>();
+const seenServerDiagFingerprints = new Set<string>();
+let initializedServerDiagFingerprints = false;
 const buildSpecSentUntil: Record<string, number> = {};
 let widthTipDismissed = false;
 
@@ -228,7 +230,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.10 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.11 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -3894,7 +3896,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:13px;height:13px;"></span>
           <strong style="font-size:13.5px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.10</span>
+          <span class="pg-badge">v0.3.11</span>
         </div>
         <span class="pg-badge success">AGPL-3.0-only</span>
       </div>
@@ -3978,9 +3980,8 @@ function renderSettingsDrawer() {
             .filter(
               (e) =>
                 e.category === 'ui_error' ||
-                e.source === 'ui' ||
-                e.source === 'server' ||
-                e.source === 'proxy',
+                e.category === 'server_error' ||
+                e.category === 'proxy_error',
             )
             .slice(0, 2)
             .map(
@@ -4056,6 +4057,22 @@ function renderSettingsDrawer() {
         </div>`
           : ''
       }
+    </div>
+
+    <div class="pg-subcard">
+      <div class="pg-switch-row">
+        <div>
+          <strong style="font-size:12.5px;">Auto-Report Plugin Crashes</strong>
+          <div class="pg-subtitle">
+            ${
+              g.ghAuthenticated
+                ? 'Opt-in (OFF by default): auto-files fingerprint-deduplicated crash issues to GitHub.'
+                : 'Opt-in (OFF by default): sign in to GitHub CLI (gh) to enable.'
+            }
+          </div>
+        </div>
+        <input id="toggle-auto-report-crashes" class="pg-toggle-input" type="checkbox" ${snapshot.autoReportCrashes ? 'checked' : ''} ${!g.ghAuthenticated ? 'disabled' : ''} aria-label="Auto-Report Plugin Crashes to GitHub" />
+      </div>
     </div>
 
     <div class="pg-actions-row" style="justify-content:space-between;align-items:center;">
@@ -4162,8 +4179,25 @@ function renderSettingsDrawer() {
     void openUrlOrPane(discUrl);
   });
 
+  const autoReportToggle = document.getElementById('toggle-auto-report-crashes') as HTMLInputElement | null;
+  autoReportToggle?.addEventListener('change', async () => {
+    const enabled = Boolean(autoReportToggle.checked);
+    const res = await callAppTool('app_save_settings', { autoReportCrashes: enabled });
+    if (res.structuredContent) {
+      applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+    }
+    showToast(
+      enabled
+        ? 'Opt-in crash auto-reporting enabled (fingerprint-deduplicated).'
+        : 'Crash auto-reporting turned off.',
+    );
+  });
+
   const pluginDiagEntries = (snapshot.diagnostics?.entries || []).filter(
-    (e) => e.category === 'ui_error' || e.source === 'ui' || e.source === 'server' || e.source === 'proxy',
+    (e) =>
+      e.category === 'ui_error' ||
+      e.category === 'server_error' ||
+      e.category === 'proxy_error',
   );
 
   body.querySelectorAll('[data-diag-fix-pr]').forEach((btn) => {
@@ -4348,6 +4382,24 @@ function applySnapshot(
   const prevDevPort = snapshot?.preview.devPort ?? 0;
   const prevRunStatus = snapshot?.currentRun?.status;
   snapshot = next;
+
+  // Surface any NEW server_error / proxy_error recorded during this session in #plugin-error-banner
+  const diagEntries = next.diagnostics?.entries || [];
+  if (!initializedServerDiagFingerprints) {
+    initializedServerDiagFingerprints = true;
+    for (const d of diagEntries) {
+      if (d.fingerprint) seenServerDiagFingerprints.add(d.fingerprint);
+    }
+  } else {
+    for (const d of diagEntries) {
+      if (!d.fingerprint || seenServerDiagFingerprints.has(d.fingerprint)) continue;
+      seenServerDiagFingerprints.add(d.fingerprint);
+      if (d.category === 'server_error' || d.category === 'proxy_error') {
+        surfacePluginRuntimeError(d.category, d.message, d.stack || '');
+        break;
+      }
+    }
+  }
 
   if (prevRunStatus === 'running' && next.currentRun?.status === 'passed') {
     forceExpandConsole = false;

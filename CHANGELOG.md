@@ -4,6 +4,16 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.11] - 2026-12-17
+
+### Added & Hardened
+
+- **Server/Proxy Crash Banner, Plugin-Only Filtering, GitHub Fingerprint Deduplication & Opt-In Auto-Reporting (`src/server/diagnostics.mjs`, `src/server/upstream-contribute.mjs`, `src/server/server.mjs`, `src/ui/app.ts`):**
+  - Surfaces newly recorded `server_error` and `proxy_error` diagnostics in `#plugin-error-banner` (in addition to `ui_error`).
+  - Strictly filters `Captured Plugin Error(s)` and upstream issue diagnostic excerpts to plugin categories (`ui_error`, `server_error`, `proxy_error`, `preview_boot_error`, `mcp_timeout`) so user-app errors never leak into PipeGravity reports.
+  - Deduplicates bug reports against open GitHub issues on `rbaccaro/pipegravity` by 12-char `fingerprint`, commenting `+1 deduplicated occurrence` on existing issues instead of filing duplicates.
+  - Adds an explicit opt-in **Auto-Report Plugin Crashes** toggle in `Settings → About` (strictly `OFF` by default for zero telemetry, requires `gh` sign-in, rate-limited to once per `${version}:${fingerprint}`).
+
 ## [0.3.10] - 2026-12-17
 
 ### Fixed (Community Issues #28, #29, #30, #31)

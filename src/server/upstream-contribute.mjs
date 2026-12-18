@@ -6,6 +6,7 @@ import { checkGhStatus, runProcessAsync } from './git-ops.mjs';
 import { buildChildEnv } from './platform.mjs';
 import {
   formatUpstreamProposalMarkdown,
+  isPluginErrorCategory,
   readDiagnostics,
   sanitizeDiagnosticText,
 } from './diagnostics.mjs';
@@ -33,12 +34,16 @@ export function buildAgnosticProposalPreview({
   description = '',
   projectName = '',
   includeDiagnostics = true,
-  version = '0.3.10',
+  version = '0.3.11',
   diagFilePath = '',
 } = {}) {
   const diagReport = includeDiagnostics
-    ? readDiagnostics({ limit: 5 }, diagFilePath || undefined)
+    ? readDiagnostics({ limit: 5, pluginOnly: true }, diagFilePath || undefined)
     : { entries: [] };
+  const primaryFingerprint =
+    diagReport.entries.find((e) => isPluginErrorCategory(e.category))?.fingerprint ||
+    diagReport.entries[0]?.fingerprint ||
+    '';
 
   const cleanTitle =
     anonymizeProjectSpecifics(title, projectName).slice(0, 120) ||
@@ -67,7 +72,62 @@ export function buildAgnosticProposalPreview({
   return {
     title: cleanTitle,
     body: `${baseMd}\n${guardrailSection}`,
+    primaryFingerprint,
   };
+}
+
+/**
+ * Parses `gh issue list --json number,url,title` output to find an existing open issue
+ * matching a diagnostic fingerprint.
+ * @param {string} rawStdout
+ * @returns {{ number: number, url: string, title: string } | null}
+ */
+export function parseExistingIssueSearchJson(rawStdout) {
+  const text = String(rawStdout || '').trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    const first = parsed[0];
+    if (first && typeof first.url === 'string' && first.url.startsWith('https://')) {
+      return {
+        number: Number(first.number) || 0,
+        url: first.url,
+        title: String(first.title || ''),
+      };
+    }
+  } catch {
+    // ignore malformed output
+  }
+  return null;
+}
+
+async function findExistingUpstreamIssueByFingerprint(fingerprint) {
+  const cleanFp = String(fingerprint || '').trim();
+  if (!cleanFp || !/^[a-f0-9]{8,20}$/i.test(cleanFp)) return null;
+  const searchRes = await runProcessAsync(
+    'gh',
+    [
+      'issue',
+      'list',
+      '--repo',
+      UPSTREAM_REPO_SLUG,
+      '--state',
+      'open',
+      '--search',
+      cleanFp,
+      '--json',
+      'number,url,title',
+      '--limit',
+      '5',
+    ],
+    {
+      env: buildChildEnv(),
+      timeoutMs: 12000,
+    },
+  );
+  if (searchRes.status !== 0) return null;
+  return parseExistingIssueSearchJson(searchRes.stdout);
 }
 
 /**
@@ -81,7 +141,7 @@ export function submitUpstreamProposal({
   description = '',
   projectName = '',
   includeDiagnostics = true,
-  version = '0.3.10',
+  version = '0.3.11',
   diagFilePath = '',
 } = {}) {
   const preview = buildAgnosticProposalPreview({
@@ -181,7 +241,8 @@ export async function submitUpstreamProposalAsync({
   description = '',
   projectName = '',
   includeDiagnostics = true,
-  version = '0.3.10',
+  fingerprint = '',
+  version = '0.3.11',
   diagFilePath = undefined,
 }) {
   const preview = buildAgnosticProposalPreview({
@@ -196,6 +257,33 @@ export async function submitUpstreamProposalAsync({
 
   const gh = checkGhStatus(false);
   if (gh.installed && gh.authenticated) {
+    // Deduplicate bug reports against existing open GitHub issues by 12-char fingerprint
+    const targetFp = String(fingerprint || (kind === 'bug' ? preview.primaryFingerprint : '')).trim();
+    if (kind === 'bug' && targetFp) {
+      const existing = await findExistingUpstreamIssueByFingerprint(targetFp);
+      if (existing && existing.number > 0) {
+        const commentBody = [
+          `+1 deduplicated occurrence of fingerprint \`${targetFp}\`:`,
+          `- **PipeGravity**: \`v${sanitizeDiagnosticText(version, 32)}\``,
+          `- **Platform**: \`${process.platform}-${process.arch}\` · **Node**: \`${process.version}\``,
+        ].join('\n');
+        await runProcessAsync(
+          'gh',
+          ['issue', 'comment', String(existing.number), '--repo', UPSTREAM_REPO_SLUG, '--body', commentBody],
+          { env: buildChildEnv(), timeoutMs: 15000 },
+        );
+        return {
+          ok: true,
+          submittedVia: 'gh',
+          deduplicated: true,
+          url: existing.url,
+          title: existing.title || preview.title,
+          body: preview.body,
+          message: `Matched existing open issue #${existing.number} (fingerprint ${targetFp}) and added occurrence note.`,
+        };
+      }
+    }
+
     const labelArgs =
       kind === 'bug'
         ? ['--label', 'bug', '--label', 'triage']

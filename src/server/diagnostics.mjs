@@ -187,15 +187,30 @@ export function recordDiagnostic(
   return record;
 }
 
+export const PLUGIN_ERROR_CATEGORIES = new Set(['server_error', 'ui_error', 'proxy_error']);
+export const UPSTREAM_DIAGNOSTIC_CATEGORIES = new Set([
+  'server_error',
+  'ui_error',
+  'proxy_error',
+  'preview_boot_error',
+  'mcp_timeout',
+]);
+
+export function isPluginErrorCategory(category) {
+  return PLUGIN_ERROR_CATEGORIES.has(String(category || ''));
+}
+
 export function readDiagnostics(
-  { limit = 25 } = {},
+  { limit = 25, pluginOnly = false } = {},
   diagFilePath = getDiagnosticsFilePath(),
 ) {
   const all = loadRawEntries(diagFilePath);
-  const newestFirst = [...all].reverse();
+  const filtered = pluginOnly
+    ? all.filter((e) => UPSTREAM_DIAGNOSTIC_CATEGORIES.has(e.category))
+    : all;
+  const newestFirst = [...filtered].reverse();
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 25));
-  const pluginCategories = new Set(['server_error', 'ui_error', 'proxy_error']);
-  const pluginErrorsCount = all.filter((e) => pluginCategories.has(e.category)).length;
+  const pluginErrorsCount = all.filter((e) => PLUGIN_ERROR_CATEGORIES.has(e.category)).length;
 
   return {
     totalCount: all.length,
