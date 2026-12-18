@@ -79,6 +79,8 @@ export interface CloudProjectItem {
 
 export interface CloudAuthResult {
   ok: boolean;
+  status?: 'idle' | 'pending' | 'completed' | 'failed' | 'cancelled';
+  loginId?: string;
   gcloudInstalled: boolean;
   accounts?: CloudAccountItem[];
   projects?: CloudProjectItem[];
