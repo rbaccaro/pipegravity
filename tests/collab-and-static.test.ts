@@ -261,4 +261,47 @@ describe('Beginner Git Collaboration, Static Server & Marketplace Manifest Valid
     expect(result.errors).toEqual([]);
     expect(result.ok).toBe(true);
   });
+
+  it('never treats a nested folder inside a parent Git repo as its own repo (#28) and counts untracked files accurately with -uall (#31)', () => {
+    const parentDir = makeTempDir('parent-git');
+    const childDir = path.join(parentDir, 'child-app');
+    fs.mkdirSync(childDir, { recursive: true });
+    fs.writeFileSync(path.join(parentDir, 'stray.txt'), 'parent secret file\n');
+    fs.writeFileSync(path.join(childDir, 'index.html'), '<h1>Child App</h1>\n');
+
+    // Initialize parent repo
+    const parentInit = initGitRepository(parentDir, {
+      userName: 'Parent Dev',
+      userEmail: 'parent@example.com',
+      createGitignore: false,
+    });
+    expect(parentInit.ok).toBe(true);
+
+    // Child folder inside parent repo must NOT report isRepo=true (#28)
+    const beforeChildSnap = readGitSnapshot(childDir);
+    expect(beforeChildSnap.isRepo).toBe(false);
+
+    // Initializing Git in child folder creates its own isolated repo
+    const childInit = initGitRepository(childDir, {
+      userName: 'Child Dev',
+      userEmail: 'child@example.com',
+      createGitignore: false,
+    });
+    expect(childInit.ok).toBe(true);
+    expect(readGitSnapshot(childDir).isRepo).toBe(true);
+
+    // Untracked nested directories expand to individual files via -uall (#31)
+    fs.mkdirSync(path.join(childDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(childDir, 'src', 'a.ts'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(childDir, 'src', 'b.ts'), 'export const b = 2;\n');
+    const dirtySnap = readGitSnapshot(childDir);
+    expect(dirtySnap.dirtyCount).toBe(2);
+    expect(dirtySnap.changedFiles.map((f) => f.file).sort()).toEqual(['src/a.ts', 'src/b.ts']);
+
+    // Saving a checkpoint in childDir never stages parentDir/stray.txt
+    const cp = saveCheckpoint(childDir, 'child checkpoint');
+    expect(cp.ok).toBe(true);
+    const parentLog = readGitSnapshot(parentDir);
+    expect(parentLog.changedFiles.some((f) => f.file === 'stray.txt')).toBe(false);
+  });
 });

@@ -27,7 +27,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.9' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.10' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -112,6 +112,7 @@ let pluginUpdateInFlight = false;
 let pluginUpdateInfo: PipeGravitySnapshot['updateInfo'] | null = null;
 let activePluginError: { message: string; stack: string; category: string } | null = null;
 const dismissedPluginErrorKeys = new Set<string>();
+const buildSpecSentUntil: Record<string, number> = {};
 let widthTipDismissed = false;
 
 // Multi-account Google Cloud discovery state (strictly per-workspace selection)
@@ -227,7 +228,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.9 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.10 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -356,6 +357,10 @@ async function sendPromptToAgent(
     return;
   }
 
+  const finalPrompt = /reply in the user'?s.*language/i.test(prompt)
+    ? prompt
+    : `${prompt}\n\n(Reply in the user's conversation language.)`;
+
   if (opts.background) {
     try {
       const sendRawRequest = app.request.bind(app) as unknown as (
@@ -369,7 +374,7 @@ async function sendPromptToAgent(
           method: 'ui/message',
           params: {
             role: 'user',
-            content: [{ type: 'text', text: prompt }],
+            content: [{ type: 'text', text: finalPrompt }],
             _meta: {
               'com.google.antigravity/message': {
                 target: 'new',
@@ -402,7 +407,7 @@ async function sendPromptToAgent(
     await app.sendMessage(
       {
         role: 'user',
-        content: [{ type: 'text', text: prompt }],
+        content: [{ type: 'text', text: finalPrompt }],
       },
       { timeout: UI_MESSAGE_TIMEOUT_MS },
     );
@@ -685,7 +690,8 @@ function updateViewportLayout() {
 }
 
 function formatDuration(ms?: number): string {
-  if (!ms || ms < 0) return '';
+  if (ms === undefined || ms === null || ms < 0) return '';
+  if (ms < 100) return '<0.1s';
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
@@ -1170,7 +1176,11 @@ function renderUnboundProjectOverlay() {
       folderBrowserTarget = null;
       applySnapshot(createdSnap, { allowWorkspaceSwitch: true });
       ensureSettingsDraft(true);
-      showToast(`Created ${formatDisplayProjectName(createdSnap.stack.projectName)}!`);
+      showToast(
+        canSendMessage()
+          ? `Created ${formatDisplayProjectName(createdSnap.stack.projectName)}!`
+          : `Created ${formatDisplayProjectName(createdSnap.stack.projectName)} — open ${createdSnap.workspace} as a Project in Antigravity to chat with the agent about it.`,
+      );
       if (canUpdateContext() && createdSnap.workspace) {
         await safeUpdateModelContext({
           content: [
@@ -1793,6 +1803,8 @@ function renderPublishPopover() {
   pop.querySelector('#pub-clear-recheck')?.addEventListener('click', () => {
     capturedErrors = [];
     renderErrorsUI();
+    selectedElement = null;
+    $('selection-bar').classList.remove('visible');
     postToPreviewBridge({ cmd: 'navigate', action: 'reload' });
     showToast('Cleared preview errors & reloaded preview.');
   });
@@ -3386,7 +3398,15 @@ function renderSettingsDrawer() {
         <div class="pg-card-head">
           <strong style="font-size:12.5px;">OpenSpec Planning</strong>
           <span class="pg-badge ${ospec.initialized ? 'success' : ''}">
-            ${ospec.initialized ? `${ospec.specsCount} spec${ospec.specsCount === 1 ? '' : 's'}` : 'Optional'}
+            ${
+              ospec.initialized
+                ? `${ospec.specsCount} spec${ospec.specsCount === 1 ? '' : 's'}${
+                    ospec.activeChanges.length > 0
+                      ? ` · ${ospec.activeChanges.length} change${ospec.activeChanges.length === 1 ? '' : 's'}`
+                      : ''
+                  }`
+                : 'Optional'
+            }
           </span>
         </div>
         ${
@@ -3405,7 +3425,12 @@ function renderSettingsDrawer() {
                       ${ch.tasksUri ? `<button class="pg-file-chip" data-file-uri="${escapeHtml(ch.tasksUri)}" type="button">tasks.md</button>` : ''}
                       ${
                         allowMsg && ch.tasksDone < ch.tasksTotal
-                          ? `<button class="pg-pill-btn primary" data-build-spec="${escapeHtml(ch.id)}" type="button">${ICONS.sparkles} Build Tasks</button>`
+                          ? (() => {
+                              const sentRecently = (buildSpecSentUntil[ch.id] || 0) > Date.now();
+                              return `<button class="pg-pill-btn primary" data-build-spec="${escapeHtml(ch.id)}" ${sentRecently ? 'disabled' : ''} type="button">${
+                                sentRecently ? 'Sent ✓' : `${ICONS.sparkles} Build Tasks`
+                              }</button>`;
+                            })()
                           : ''
                       }
                     </div>
@@ -3487,6 +3512,14 @@ function renderSettingsDrawer() {
     body.querySelectorAll('[data-build-spec]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = (btn as HTMLElement).dataset.buildSpec || '';
+        if (!id || (buildSpecSentUntil[id] || 0) > Date.now()) return;
+        buildSpecSentUntil[id] = Date.now() + 4500;
+        renderSettingsDrawer();
+        window.setTimeout(() => {
+          if (activeDrawer === 'settings' && settingsScope === 'checks') {
+            renderSettingsDrawer();
+          }
+        }, 4600);
         void sendPromptToAgent(
           `Please implement the remaining tasks in \`${ospec.dirName || 'openspec'}/changes/${id}/\` inside \`${snapshot?.workspace || ''}\`.`,
           `Asked agent to build "${id}".`,
@@ -3861,7 +3894,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:13px;height:13px;"></span>
           <strong style="font-size:13.5px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.9</span>
+          <span class="pg-badge">v0.3.10</span>
         </div>
         <span class="pg-badge success">AGPL-3.0-only</span>
       </div>
@@ -4516,6 +4549,8 @@ function setupDomListeners() {
     }
     capturedErrors = [];
     renderErrorsUI();
+    selectedElement = null;
+    $('selection-bar').classList.remove('visible');
     const iframe = $('preview-iframe') as HTMLIFrameElement;
     if (iframe.contentWindow && snapshot?.preview.bridgeUrl && loadedBridgeOrigin === snapshot.preview.bridgeUrl) {
       postToPreviewBridge({ cmd: 'navigate', action: 'reload' });
@@ -4534,6 +4569,8 @@ function setupDomListeners() {
     ($('route-input') as HTMLInputElement).value = currentRoute;
     capturedErrors = [];
     renderErrorsUI();
+    selectedElement = null;
+    $('selection-bar').classList.remove('visible');
     if (snapshot?.preview.bridgeUrl) {
       const iframe = $('preview-iframe') as HTMLIFrameElement;
       iframe.src = `${snapshot.preview.bridgeUrl}${currentRoute}`;
@@ -4582,6 +4619,8 @@ function setupDomListeners() {
   $('btn-clear-errors').addEventListener('click', () => {
     capturedErrors = [];
     renderErrorsUI();
+    selectedElement = null;
+    $('selection-bar').classList.remove('visible');
   });
 
   $('btn-popout').addEventListener('click', () => {
@@ -4607,6 +4646,10 @@ function setupDomListeners() {
         'Sent starter idea to Antigravity chat!',
       );
     } else if (data.type === 'route' && typeof data.route === 'string') {
+      if (data.route !== currentRoute) {
+        selectedElement = null;
+        $('selection-bar').classList.remove('visible');
+      }
       currentRoute = data.route;
       const routeInp = $('route-input') as HTMLInputElement;
       if (document.activeElement !== routeInp) {
@@ -4623,7 +4666,7 @@ function setupDomListeners() {
 
       const label = `<${el.tag}${el.id ? `#${el.id}` : ''}> on ${el.route}`;
       $('selection-summary').textContent = canUpdateContext()
-        ? `Selected for next message: ${label}`
+        ? `Attached to chat: ${label}`
         : `Selected: ${label} (${el.selector})`;
       $('selection-bar').classList.add('visible');
 
