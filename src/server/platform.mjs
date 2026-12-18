@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -148,6 +150,66 @@ export function killProcessTree(child) {
   if (typeof timer.unref === 'function') timer.unref();
 }
 
+/**
+ * Awaits clean termination of a spawned child process and its entire process group
+ * (`process.kill(-pid)` on POSIX, `taskkill /T /F` on Windows) so child processes
+ * (`tsx`/`vite`/`node`) never stay orphaned on old ports.
+ */
+export async function killProcessTreeAsync(child, timeoutMs = 2000) {
+  if (!child || typeof child.pid !== 'number') return;
+  const pid = child.pid;
+  const alreadyExited = child.exitCode !== null || child.signalCode !== null;
+  if (alreadyExited) return;
+
+  const waitForExit = new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    child.once('exit', done);
+    child.once('close', done);
+    const t = setTimeout(done, Math.max(300, timeoutMs));
+    if (typeof t.unref === 'function') t.unref();
+  });
+
+  if (IS_WINDOWS) {
+    killProcessTree(child);
+    await waitForExit;
+    return;
+  }
+
+  try {
+    process.kill(-pid, 'SIGTERM');
+  } catch {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+
+  const gracefulWait = Promise.race([
+    waitForExit,
+    new Promise((r) => setTimeout(r, Math.min(1000, timeoutMs))),
+  ]);
+  await gracefulWait;
+
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    await Promise.race([waitForExit, new Promise((r) => setTimeout(r, 400))]);
+  }
+}
+
 export function stripAnsi(input) {
   // eslint-disable-next-line no-control-regex
   return String(input || '').replace(/\x1B\[[0-9;]*[A-Za-z]/g, '');
@@ -283,12 +345,253 @@ function listListeningPidsForPort(port) {
   return Array.from(pids);
 }
 
+function canonicalizeDirSafe(dirPath) {
+  if (!dirPath || typeof dirPath !== 'string') return '';
+  try {
+    return fs.realpathSync(dirPath);
+  } catch {
+    return path.resolve(dirPath);
+  }
+}
+
+function isPathInsideWorkspace(candidatePath, workspaceDir) {
+  if (!candidatePath || !workspaceDir) return false;
+  const canonCand = canonicalizeDirSafe(candidatePath);
+  const canonWs = canonicalizeDirSafe(workspaceDir);
+  if (!canonCand || !canonWs) return false;
+  if (IS_WINDOWS) {
+    const a = canonCand.toLowerCase();
+    const b = canonWs.toLowerCase();
+    return a === b || a.startsWith(`${b}\\`);
+  }
+  return canonCand === canonWs || canonCand.startsWith(`${canonWs}${path.sep}`);
+}
+
+/**
+ * Inspects a local PID's working directory (`cwd`) and command line (`args`) cross-platform.
+ * @param {number} pid
+ * @returns {{ cwd: string, cmdline: string }}
+ */
+export function getProcessWorkspaceHints(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return { cwd: '', cmdline: '' };
+  const env = buildChildEnv();
+  let cwd = '';
+  let cmdline = '';
+
+  if (IS_WINDOWS) {
+    try {
+      const ps = spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue).CommandLine`,
+        ],
+        { env, encoding: 'utf8', windowsHide: true, timeout: 2500 },
+      );
+      if (ps.status === 0 && ps.stdout) cmdline = ps.stdout.trim();
+    } catch {
+      // ignore
+    }
+    return { cwd, cmdline };
+  }
+
+  // Linux fast path: /proc/<pid>/cwd & /proc/<pid>/cmdline
+  if (process.platform === 'linux') {
+    try {
+      cwd = fs.realpathSync(`/proc/${pid}/cwd`);
+    } catch {
+      // fall through to lsof
+    }
+    try {
+      const raw = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      cmdline = raw.replace(/\0+/g, ' ').trim();
+    } catch {
+      // fall through to ps
+    }
+  }
+
+  // macOS (and Linux fallback): lsof -a -p <pid> -d cwd -Fn
+  if (!cwd) {
+    try {
+      const lsofRes = spawnSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], {
+        env,
+        encoding: 'utf8',
+        timeout: 2000,
+      });
+      if (lsofRes.status === 0 && lsofRes.stdout) {
+        const line = lsofRes.stdout
+          .split(/\r?\n/)
+          .find((l) => l.startsWith('n') && l.length > 1);
+        if (line) cwd = line.slice(1).trim();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!cmdline) {
+    try {
+      const psRes = spawnSync('ps', ['-o', 'args=', '-p', String(pid)], {
+        env,
+        encoding: 'utf8',
+        timeout: 2000,
+      });
+      if (psRes.status === 0 && psRes.stdout) {
+        cmdline = psRes.stdout.trim();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return { cwd, cmdline };
+}
+
+/**
+ * Verifies whether a process listening on `port` belongs to `workspaceDir` by checking
+ * each listener PID's working directory (`cwd`) and command line.
+ * Never assumes ownership when `port` is occupied by another workspace.
+ *
+ * @param {number} port
+ * @param {string} workspaceDir
+ * @param {number} [probeTimeoutMs]
+ * @returns {Promise<{ listening: boolean, ownedByWorkspace: boolean, pids: number[] }>}
+ */
+export async function inspectPortOwnership(port, workspaceDir, probeTimeoutMs = 300) {
+  const listening = await isPortListening(port, probeTimeoutMs);
+  if (!listening) {
+    return { listening: false, ownedByWorkspace: false, pids: [] };
+  }
+
+  const pids = listListeningPidsForPort(port);
+  if (pids.length === 0 || !workspaceDir) {
+    return { listening: true, ownedByWorkspace: false, pids };
+  }
+
+  const canonWs = canonicalizeDirSafe(workspaceDir);
+  const rawWs = path.resolve(workspaceDir);
+  const normCmp = (s) => (IS_WINDOWS ? s.toLowerCase() : s);
+
+  for (const pid of pids) {
+    const { cwd, cmdline } = getProcessWorkspaceHints(pid);
+    if (cwd && isPathInsideWorkspace(cwd, workspaceDir)) {
+      return { listening: true, ownedByWorkspace: true, pids };
+    }
+    if (cmdline) {
+      const cmdNorm = normCmp(cmdline);
+      if (
+        (canonWs && cmdNorm.includes(normCmp(canonWs))) ||
+        (rawWs && cmdNorm.includes(normCmp(rawWs)))
+      ) {
+        return { listening: true, ownedByWorkspace: true, pids };
+      }
+    }
+  }
+
+  return { listening: true, ownedByWorkspace: false, pids };
+}
+
+/**
+ * Deterministically hashes `workspaceDir` into the `3100–3999` range and finds the first
+ * truly unused loopback port not in `excludePorts`, falling back to an OS ephemeral port.
+ *
+ * @param {string} workspaceDir
+ * @param {Set<number> | number[]} [excludePorts]
+ * @returns {Promise<number>}
+ */
+export async function findWorkspacePreviewPort(workspaceDir, excludePorts = []) {
+  const excluded = new Set(Array.isArray(excludePorts) ? excludePorts : Array.from(excludePorts || []));
+  const canonWs = canonicalizeDirSafe(workspaceDir) || String(workspaceDir || 'workspace');
+  const hashInt = crypto.createHash('sha256').update(canonWs).digest().readUInt32BE(0);
+  const startOffset = hashInt % 900; // 3100..3999
+
+  for (let i = 0; i < 60; i += 1) {
+    const candidate = 3100 + ((startOffset + i) % 900);
+    if (excluded.has(candidate)) continue;
+    if ((await canBindLoopback(candidate)) && !(await isPortListening(candidate, 120))) {
+      return candidate;
+    }
+  }
+  return bindEphemeralPort();
+}
+
+/**
+ * Builds a port-overridden dev command + `PORT` env when PipeGravity auto-assigns a
+ * collision-free port for a workspace whose default `devPort` is owned by another project.
+ *
+ * @param {string} devCommand
+ * @param {string} framework
+ * @param {number} targetPort
+ * @param {number} defaultPort
+ * @returns {{ command: string, extraEnv: Record<string, string> }}
+ */
+export function buildPreviewCommandForPort(devCommand, framework, targetPort, defaultPort) {
+  const cleanCmd = String(devCommand || '').trim();
+  if (!cleanCmd || !targetPort || targetPort === defaultPort) {
+    return { command: cleanCmd, extraEnv: {} };
+  }
+
+  const extraEnv = { PORT: String(targetPort) };
+  const isNpmRun = /^npm\s+run\s+/i.test(cleanCmd);
+  const hasExplicitPortFlag = /(?:^|\s)(?:--port|-p)(?:=|\s+)\d+\b/.test(cleanCmd);
+
+  if (hasExplicitPortFlag) {
+    const rewritten = cleanCmd.replace(
+      /((?:^|\s)(?:--port|-p)(?:=|\s+))\d+\b/,
+      `$1${targetPort}`,
+    );
+    return { command: rewritten, extraEnv };
+  }
+
+  const isViteFamily =
+    framework === 'vite' ||
+    framework === 'sveltekit' ||
+    framework === 'remix' ||
+    framework === 'astro' ||
+    /\bvite\b/i.test(cleanCmd);
+
+  if (isViteFamily) {
+    const flagStr = `--port ${targetPort} --strictPort`;
+    return {
+      command: isNpmRun ? `${cleanCmd} -- ${flagStr}` : `${cleanCmd} ${flagStr}`,
+      extraEnv,
+    };
+  }
+
+  const isNext = framework === 'nextjs' || /\bnext\s+dev\b/i.test(cleanCmd);
+  if (isNext) {
+    const flagStr = `-p ${targetPort}`;
+    return {
+      command: isNpmRun ? `${cleanCmd} -- ${flagStr}` : `${cleanCmd} ${flagStr}`,
+      extraEnv,
+    };
+  }
+
+  if (framework === 'angular' || /\bng\s+serve\b/i.test(cleanCmd)) {
+    const flagStr = `--port ${targetPort}`;
+    return {
+      command: isNpmRun ? `${cleanCmd} -- ${flagStr}` : `${cleanCmd} ${flagStr}`,
+      extraEnv,
+    };
+  }
+
+  return { command: cleanCmd, extraEnv };
+}
+
 /**
  * Safely terminates local unprivileged processes listening on `port` (`>= 1024`)
  * when the user explicitly stops or restarts the preview server.
+ * When `workspaceDir` is provided, only terminates listeners verified to belong to that workspace.
  */
-export async function terminateLocalPortListeners(port, timeoutMs = 2000) {
+export async function terminateLocalPortListeners(port, timeoutMs = 2000, { workspaceDir = '' } = {}) {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) return false;
+  if (workspaceDir) {
+    const ownership = await inspectPortOwnership(port, workspaceDir, 200);
+    if (!ownership.listening) return true;
+    if (!ownership.ownedByWorkspace) return false;
+  }
   const pids = listListeningPidsForPort(port);
   if (pids.length === 0) {
     return !(await isPortListening(port, 200));
@@ -308,10 +611,34 @@ export async function terminateLocalPortListeners(port, timeoutMs = 2000) {
     }
   } else {
     for (const pid of pids) {
+      // Kill process group when safe so child processes (tsx/vite/node) don't stay orphaned
+      let killedGroup = false;
       try {
-        process.kill(pid, 'SIGTERM');
+        const pgRes = spawnSync('ps', ['-o', 'pgid=', '-p', String(pid)], {
+          env: buildChildEnv(),
+          encoding: 'utf8',
+          timeout: 1500,
+        });
+        const pgid = Number.parseInt(String(pgRes.stdout || '').trim(), 10);
+        const selfPgRes = spawnSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], {
+          env: buildChildEnv(),
+          encoding: 'utf8',
+          timeout: 1500,
+        });
+        const selfPgid = Number.parseInt(String(selfPgRes.stdout || '').trim(), 10);
+        if (Number.isInteger(pgid) && pgid > 1 && pgid !== selfPgid) {
+          process.kill(-pgid, 'SIGTERM');
+          killedGroup = true;
+        }
       } catch {
-        // ignore
+        // fallback to single pid below
+      }
+      if (!killedGroup) {
+        try {
+          process.kill(pid, 'SIGTERM');
+        } catch {
+          // ignore
+        }
       }
     }
   }
