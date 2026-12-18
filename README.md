@@ -5,17 +5,21 @@
 <!-- Visual-First Demo Slot: replace or pair with a short looping GIF in docs/images/ anytime -->
 ![PipeGravity split-screen chat, live visual preview, and Settings drawer](docs/images/pipegravity-preview.png)
 
-## Up and Running in 10 Seconds (No Coding Required)
+## Up and Running in 10 Seconds (Works in Antigravity App & IDE)
 
-- **Option 1 (One-Click):** [⚡ Open in Antigravity](antigravity://plugin/pipegravity?marketplace=antigravity-plugins-partners)
-- **Option 2 (Visual Install):** Open Antigravity → `Customizations` → `Plugins` → `+ Install from URL` and paste `https://github.com/rbaccaro/pipegravity`.
-- **Simple 3-Step First Run:**
-  1. Click the **PipeGravity** plugin icon (in the Side Pane `+` menu or Left Sidebar).
-  2. Describe your idea in plain English in chat.
+- **Option 1 — No Terminal Needed (Paste into Antigravity Chat):**
+  Open any chat in **Antigravity App** or **Antigravity IDE** and paste:
+  > `Install the PipeGravity plugin from https://github.com/rbaccaro/pipegravity`
+- **Option 2 — One-Line Installer (macOS / Linux / Windows):**
+  - **macOS / Linux:** `curl -fsSL https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/install.sh | bash`
+  - **Windows PowerShell:** `irm https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/install.ps1 | iex`
+- **Simple 3-Step First Run (Both App & IDE):**
+  1. Open **PipeGravity** from the chat **Side Pane (`+`)** menu, the **Left Sidebar**, or by typing **"Open PipeGravity"** in chat. *(You can also view or toggle it anytime under **Customizations → Installed**.)*
+  2. Click **✨ Sync from Chat**, pick a recent app, or describe your idea in plain English.
   3. Watch your live preview appear side-by-side—click any element to tweak it, then publish when it looks right.
 
 <details>
-<summary>Developer CLI Install</summary>
+<summary>Developer CLI Install (`agy`)</summary>
 
 ```bash
 agy plugin install https://github.com/rbaccaro/pipegravity
