@@ -201,4 +201,75 @@ describe('Silent Secret-Safe Diagnostic Ring Buffer & Agnostic Upstream Proposal
     expect(freshState.autoReportCrashes).toBe(false);
     expect(freshState.reportedCrashKeys).toEqual([]);
   });
+
+  it('filters out stale diagnostics from older plugin versions after an upgrade and refreshes version on recurrence', () => {
+    const dir = makeTempDir();
+    const diagFile = path.join(dir, 'diagnostics.jsonl');
+
+    // Record an error on an older plugin version (e.g. v0.3.12)
+    recordDiagnostic(
+      {
+        category: 'ui_error',
+        source: 'ui',
+        message: 'MCP error 4: [deadline_exceeded] failed to call MCP tool app_cloud_auth',
+        version: '0.3.12',
+      },
+      diagFile,
+    );
+
+    // After upgrading to v0.3.13, stale v0.3.12 errors must not surface as active plugin errors
+    const afterUpgrade = readDiagnostics({ limit: 15, currentVersion: 'v0.3.13' }, diagFile);
+    expect(afterUpgrade.totalCount).toBe(0);
+    expect(afterUpgrade.pluginErrorsCount).toBe(0);
+    expect(afterUpgrade.staleCount).toBe(1);
+    expect(afterUpgrade.entries).toHaveLength(0);
+
+    // Upstream bug proposals on v0.3.13 must not attach stale v0.3.12 stack traces
+    const cleanPreview = buildAgnosticProposalPreview({
+      kind: 'bug',
+      title: '[Bug]: Unrelated UI layout glitch',
+      description: 'Button wraps awkwardly on narrow side pane.',
+      includeDiagnostics: true,
+      version: '0.3.13',
+      diagFilePath: diagFile,
+    });
+    expect(cleanPreview.primaryFingerprint).toBe('');
+    expect(cleanPreview.body).not.toContain('app_cloud_auth');
+
+    // Opt-in includeStaleVersions preserves access to historical logs when explicitly requested
+    const withStale = readDiagnostics(
+      { limit: 15, currentVersion: '0.3.13', includeStaleVersions: true },
+      diagFile,
+    );
+    expect(withStale.totalCount).toBe(1);
+    expect(withStale.staleCount).toBe(1);
+
+    // If the same error genuinely recurs on v0.3.13, its version updates and it surfaces again
+    recordDiagnostic(
+      {
+        category: 'ui_error',
+        source: 'ui',
+        message: 'MCP error 4: [deadline_exceeded] failed to call MCP tool app_cloud_auth',
+        version: '0.3.13',
+      },
+      diagFile,
+    );
+    const afterRecurrence = readDiagnostics({ limit: 15, currentVersion: '0.3.13' }, diagFile);
+    expect(afterRecurrence.totalCount).toBe(1);
+    expect(afterRecurrence.pluginErrorsCount).toBe(1);
+    expect(afterRecurrence.staleCount).toBe(0);
+    expect(afterRecurrence.entries[0].version).toBe('0.3.13');
+    expect(afterRecurrence.entries[0].occurrences).toBe(2);
+
+    const recurrencePreview = buildAgnosticProposalPreview({
+      kind: 'bug',
+      title: '[Bug]: Cloud auth timeout still happening',
+      description: 'Reproduced on v0.3.13.',
+      includeDiagnostics: true,
+      version: '0.3.13',
+      diagFilePath: diagFile,
+    });
+    expect(recurrencePreview.body).toContain('app_cloud_auth');
+    expect(recurrencePreview.body).toContain('`v0.3.13`');
+  });
 });

@@ -34,11 +34,14 @@ export function buildAgnosticProposalPreview({
   description = '',
   projectName = '',
   includeDiagnostics = true,
-  version = '0.3.13',
+  version = '',
   diagFilePath = '',
 } = {}) {
   const diagReport = includeDiagnostics
-    ? readDiagnostics({ limit: 5, pluginOnly: true }, diagFilePath || undefined)
+    ? readDiagnostics(
+        { limit: 5, pluginOnly: true, currentVersion: version },
+        diagFilePath || undefined,
+      )
     : { entries: [] };
   const primaryFingerprint =
     diagReport.entries.find((e) => isPluginErrorCategory(e.category))?.fingerprint ||
@@ -58,7 +61,7 @@ export function buildAgnosticProposalPreview({
     title: cleanTitle,
     description: cleanDesc,
     diagnostics: diagReport.entries,
-    version,
+    version: version || '0.3.13',
   });
 
   const guardrailSection = [
