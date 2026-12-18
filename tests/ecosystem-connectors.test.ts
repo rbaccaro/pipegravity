@@ -17,6 +17,7 @@ import {
   parseGcloudRunServicesJson,
   parseGcloudSqlInstancesJson,
   revokeGcloudAccount,
+  sortCustomDomains,
 } from '../src/server/cloud-integrations.mjs';
 import { detectWorkspaceStack, writeProjectConfigFile } from '../src/server/detector.mjs';
 import { parseGhAuthStatusAccounts } from '../src/server/git-ops.mjs';
@@ -70,7 +71,17 @@ describe('OpenSpec, Lint, Playwright & Google Cloud / Firebase Connectors', () =
     const res = inspectOpenSpec(ws);
     expect(res.initialized).toBe(true);
     expect(res.dirName).toBe('openspec');
+    expect(res.hasProjectContext).toBe(false);
+    expect(res.projectContextUri).toBeNull();
     expect(res.specsCount).toBe(1);
+    expect(res.specs).toEqual([
+      {
+        id: 'auth',
+        title: 'Auth Spec',
+        fileUri: expect.stringContaining('openspec/specs/auth/spec.md'),
+        relPath: 'openspec/specs/auth/spec.md',
+      },
+    ]);
     expect(res.activeChanges).toHaveLength(1);
     expect(res.activeChanges[0].id).toBe('add-checkout');
     expect(res.activeChanges[0].title).toBe('Streamlined Stripe Checkout');
@@ -78,6 +89,38 @@ describe('OpenSpec, Lint, Playwright & Google Cloud / Firebase Connectors', () =
     expect(res.activeChanges[0].tasksTotal).toBe(3);
     expect(res.activeChanges[0].proposalUri).toContain('file://');
     expect(res.activeChanges[0].tasksUri).toContain('file://');
+
+    // Add openspec/project.md, a second domain spec, and package.json validate:specs script
+    fs.writeFileSync(path.join(ws, 'openspec', 'project.md'), '# Project Context\n');
+    fs.mkdirSync(path.join(ws, 'openspec', 'specs', 'billing'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, 'openspec', 'specs', 'billing', 'spec.md'),
+      '# Billing Domain\n',
+    );
+    fs.writeFileSync(
+      path.join(ws, 'package.json'),
+      JSON.stringify({ name: 'spec-app', scripts: { 'validate:specs': 'openspec validate --all --strict' } }),
+    );
+    fs.writeFileSync(path.join(ws, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n');
+
+    const res2 = inspectOpenSpec(ws);
+    expect(res2.hasProjectContext).toBe(true);
+    expect(res2.projectContextUri).toContain('openspec/project.md');
+    expect(res2.specsCount).toBe(2);
+    expect(res2.specs.map((s) => s.id)).toEqual(['auth', 'billing']);
+    expect(res2.validateCommand).toBe('pnpm run validate:specs');
+
+    // Local node_modules/.bin/openspec fallback uses --all --strict when no package script exists
+    const wsLocal = makeTempDir('openspec-local-bin');
+    fs.mkdirSync(path.join(wsLocal, 'openspec', 'specs'), { recursive: true });
+    fs.mkdirSync(path.join(wsLocal, 'node_modules', '.bin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(wsLocal, 'node_modules', '.bin', process.platform === 'win32' ? 'openspec.cmd' : 'openspec'),
+      '#!/bin/sh\nexit 0\n',
+      { mode: 0o755 },
+    );
+    const resLocal = inspectOpenSpec(wsLocal);
+    expect(resLocal.validateCommand).toMatch(/openspec validate --all --strict$/);
   });
 
   it('auto-detects Biome, TypeScript, Playwright E2E, and Firebase Hosting preview/prod commands', () => {
@@ -183,6 +226,8 @@ describe('OpenSpec, Lint, Playwright & Google Cloud / Firebase Connectors', () =
       gcpAccount: 'student@university.edu',
       gcpProjectId: 'uni-portal-prod',
       gcpRegion: 'us-west1',
+      stageService: '',
+      prodService: '',
     });
     expect(stackA.ecosystem.cloud.gcloud.projectId).toBe('uni-portal-prod');
     expect(buildCloudStepEnv(stackA.cloud)).toEqual({
@@ -196,6 +241,8 @@ describe('OpenSpec, Lint, Playwright & Google Cloud / Firebase Connectors', () =
       gcpAccount: '',
       gcpProjectId: '',
       gcpRegion: '',
+      stageService: '',
+      prodService: '',
     });
     expect(buildCloudStepEnv(stackB.cloud)).toEqual({});
   });
@@ -403,8 +450,20 @@ if (args[0] === 'run' && args[1] === 'services') {
   }]));
   process.exit(0);
 }
-if (args[0] === 'run' && args[1] === 'domain-mappings') {
-  console.log('[]');
+if (args[0] === 'beta' && args[1] === 'run' && args[2] === 'domain-mappings') {
+  if (mode === 'partial') {
+    console.error('ERROR: (gcloud.beta) Component beta is not installed.');
+    process.exit(1);
+  }
+  const hasRegion = args.some((a) => a.startsWith('--region='));
+  if (!hasRegion) {
+    console.error('ERROR: --region is required for beta run domain-mappings list');
+    process.exit(1);
+  }
+  console.log(JSON.stringify([
+    { metadata: { name: 'www.example.org', labels: { 'cloud.googleapis.com/location': 'us-west1' } }, spec: { routeName: 'api-stage' } },
+    { metadata: { name: 'example.org', labels: { 'cloud.googleapis.com/location': 'us-west1' } }, spec: { routeName: 'api-stage' } }
+  ]));
   process.exit(0);
 }
 if (args[0] === 'run' && args[1] === 'jobs') {
@@ -471,6 +530,12 @@ console.log(JSON.stringify({
     expect(full.ok).toBe(true);
     expect(full.services).toHaveLength(1);
     expect(full.services[0].url).toBe('https://api-stage-123.a.run.app');
+    expect(full.services[0].customDomains).toEqual(['example.org', 'www.example.org']);
+    expect(sortCustomDomains(['www.demo.io', 'sub.demo.io', 'demo.io'])).toEqual([
+      'demo.io',
+      'sub.demo.io',
+      'www.demo.io',
+    ]);
     expect(full.jobs).toHaveLength(1);
     expect(full.sqlInstances).toHaveLength(1);
     expect(full.hostingSites).toHaveLength(1);
@@ -557,7 +622,7 @@ console.log(JSON.stringify({
     }
   });
 
-  it('cleanly disconnects workspace cloud config & unbinds stageUrl/prodUrl without snapping back', () => {
+  it('cleanly disconnects workspace cloud config, preserves/unlinks stageService & prodService, and unbinds stageUrl/prodUrl without snapping back', () => {
     const ws = makeTempDir('cloud-disconnect');
     writeProjectConfigFile(ws, {
       projectName: 'disconnect-app',
@@ -567,22 +632,38 @@ console.log(JSON.stringify({
         gcpAccount: 'dev@example.com',
         gcpProjectId: 'demo-proj-1',
         gcpRegion: 'us-west1',
+        stageService: 'web-stage',
+        prodService: 'web-prod',
       },
       gates: {},
     });
 
     const connected = detectWorkspaceStack(ws);
     expect(connected.cloud?.gcpAccount).toBe('dev@example.com');
+    expect(connected.cloud?.stageService).toBe('web-stage');
+    expect(connected.cloud?.prodService).toBe('web-prod');
     expect(connected.stageUrl).toBe('https://stage.example.com');
     expect(connected.prodUrl).toBe('https://prod.example.com');
 
-    // Workspace-only disconnect via overrides clears cloud + URLs cleanly even when .pipegravity.json exists
+    // Workspace-only disconnect via overrides clears cloud + services + URLs cleanly even when .pipegravity.json exists
     const disconnected = detectWorkspaceStack(ws, {
       stageUrl: '',
       prodUrl: '',
-      cloud: { gcpAccount: '', gcpProjectId: '', gcpRegion: '' },
+      cloud: {
+        gcpAccount: '',
+        gcpProjectId: '',
+        gcpRegion: '',
+        stageService: '',
+        prodService: '',
+      },
     });
-    expect(disconnected.cloud).toEqual({ gcpAccount: '', gcpProjectId: '', gcpRegion: '' });
+    expect(disconnected.cloud).toEqual({
+      gcpAccount: '',
+      gcpProjectId: '',
+      gcpRegion: '',
+      stageService: '',
+      prodService: '',
+    });
     expect(disconnected.stageUrl).toBe('');
     expect(disconnected.prodUrl).toBe('');
   });

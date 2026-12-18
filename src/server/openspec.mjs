@@ -60,22 +60,114 @@ function checkGlobalOpenspecCli() {
   return available;
 }
 
-function countSpecFiles(dir, depth = 0) {
-  if (depth > 3 || !fs.existsSync(dir)) return 0;
-  let count = 0;
+function collectSpecFiles(specsDir, workspaceDir, depth = 0, out = []) {
+  if (depth > 3 || !fs.existsSync(specsDir)) return out;
   try {
-    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, ent.name);
+    for (const ent of fs.readdirSync(specsDir, { withFileTypes: true })) {
+      if (ent.name.startsWith('.')) continue;
+      const full = path.join(specsDir, ent.name);
       if (ent.isDirectory()) {
-        count += countSpecFiles(full, depth + 1);
+        collectSpecFiles(full, workspaceDir, depth + 1, out);
       } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.md')) {
-        count += 1;
+        const baseNoExt = ent.name.replace(/\.md$/i, '');
+        const parentName = path.basename(path.dirname(full));
+        const isGenericName = /^(?:spec|index|readme)$/i.test(baseNoExt);
+        const id =
+          isGenericName && parentName && parentName !== 'specs'
+            ? parentName
+            : baseNoExt;
+        const relPath = path.relative(workspaceDir, full).split(path.sep).join('/');
+        out.push({
+          id,
+          title: extractMarkdownTitle(full, id),
+          fileUri: pathToFileUri(full),
+          relPath,
+        });
       }
     }
   } catch {
     // ignore
   }
-  return count;
+  return out;
+}
+
+function detectPackageManagerForScript(workspaceDir) {
+  if (fs.existsSync(path.join(workspaceDir, 'pnpm-lock.yaml'))) return 'pnpm';
+  if (fs.existsSync(path.join(workspaceDir, 'yarn.lock'))) return 'yarn';
+  if (
+    fs.existsSync(path.join(workspaceDir, 'bun.lock')) ||
+    fs.existsSync(path.join(workspaceDir, 'bun.lockb'))
+  ) {
+    return 'bun';
+  }
+  return 'npm';
+}
+
+function detectPackageValidateSpecsCommand(workspaceDir) {
+  const pkgPath = path.join(workspaceDir, 'package.json');
+  if (!fs.existsSync(pkgPath)) return '';
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    const scripts = pkg?.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
+    const scriptKey = scripts['validate:specs']
+      ? 'validate:specs'
+      : scripts['openspec:validate']
+        ? 'openspec:validate'
+        : '';
+    if (!scriptKey) return '';
+    const pm = detectPackageManagerForScript(workspaceDir);
+    return `${pm} run ${scriptKey}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Scaffolds a lightweight, project-agnostic OpenSpec structure (`openspec/project.md`,
+ * `openspec/specs/`, `openspec/changes/`) for newly created workspaces without overwriting
+ * existing files.
+ */
+export function scaffoldOpenSpecWorkspace(targetDir, projectName = '') {
+  const openspecDir = path.join(targetDir, 'openspec');
+  const specsDir = path.join(openspecDir, 'specs');
+  const changesDir = path.join(openspecDir, 'changes');
+  const projectMdPath = path.join(openspecDir, 'project.md');
+
+  fs.mkdirSync(specsDir, { recursive: true });
+  fs.mkdirSync(changesDir, { recursive: true });
+
+  if (!fs.existsSync(projectMdPath)) {
+    const safeName = String(projectName || path.basename(targetDir) || 'My App')
+      .replace(/[\r\n]+/g, ' ')
+      .trim();
+    fs.writeFileSync(
+      projectMdPath,
+      [
+        `# ${safeName} — Project Context`,
+        '',
+        '## Purpose',
+        `Living specification and project context for **${safeName}**. Keep this file updated as the app evolves so every collaborator and AI session stays aligned.`,
+        '',
+        '## Tech Stack',
+        '- Frontend / Runtime: *(auto-detected as you build)*',
+        '- Styling & UI: *(update when you choose a framework or design system)*',
+        '- Testing & Verification: *(lint, unit tests, Playwright E2E)*',
+        '',
+        '## Architecture Rules',
+        '- Keep local UI preview lightweight and runnable with zero external database prerequisites.',
+        '- Never commit secrets, `.env` files, or credentials.',
+        '- Verify changes visually in Live Preview before opening a PR or publishing.',
+        '',
+        '## Conventions',
+        '- Track non-trivial features in `openspec/changes/<change-id>/` (`proposal.md`, `tasks.md`).',
+        '- Document durable domain behavior under `openspec/specs/`.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+  }
+
+  return { openspecDir, projectMdPath };
 }
 
 function extractMarkdownTitle(filePath, fallbackId) {
@@ -143,11 +235,14 @@ export function inspectOpenSpec(workspaceDir) {
   const hasLocalBin = fs.existsSync(localBin);
   const hasGlobalBin = checkGlobalOpenspecCli();
   const cliAvailable = hasGlobalBin || hasLocalBin;
-  const validateCommand = hasGlobalBin
-    ? 'openspec validate'
-    : hasLocalBin
-      ? 'npx openspec validate'
-      : '';
+  const pkgValidateCmd = detectPackageValidateSpecsCommand(workspaceDir);
+  const validateCommand = pkgValidateCmd
+    ? pkgValidateCmd
+    : hasGlobalBin
+      ? 'openspec validate --all --strict'
+      : hasLocalBin
+        ? 'npx openspec validate --all --strict'
+        : '';
 
   if (!rootDir) {
     return {
@@ -155,12 +250,22 @@ export function inspectOpenSpec(workspaceDir) {
       dirName: null,
       cliAvailable,
       validateCommand: '',
+      hasProjectContext: false,
+      projectContextUri: null,
       specsCount: 0,
+      specs: [],
       activeChanges: [],
     };
   }
 
-  const specsCount = countSpecFiles(path.join(rootDir, 'specs'));
+  const projectContextPath = path.join(rootDir, 'project.md');
+  const hasProjectContext = fs.existsSync(projectContextPath);
+  const projectContextUri = hasProjectContext ? pathToFileUri(projectContextPath) : null;
+
+  const specs = collectSpecFiles(path.join(rootDir, 'specs'), workspaceDir).sort(
+    (a, b) => a.id.localeCompare(b.id) || a.relPath.localeCompare(b.relPath),
+  );
+  const specsCount = specs.length;
   const changesRoot = path.join(rootDir, 'changes');
   const activeChanges = [];
 
@@ -204,7 +309,10 @@ export function inspectOpenSpec(workspaceDir) {
     dirName,
     cliAvailable,
     validateCommand,
+    hasProjectContext,
+    projectContextUri,
     specsCount,
+    specs,
     activeChanges,
   };
 }

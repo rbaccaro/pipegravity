@@ -41,8 +41,11 @@ PipeGravity (`pipegravity_pipegravity`) embeds a streamlined visual **`Preview`*
 
 - **Visual Element Context Pills (`Selected UI Element in PipeGravity Live Preview`):**
   When the user clicks an element with **Select** in PipeGravity, their next prompt includes its route, CSS selector, HTML tag, classes, text snippet, and `data-*` attributes. Edit only the targeted component cleanly and let HMR update the live preview.
-- **OpenSpec Spec-Driven Requests (`openspec/`):**
-  When the user clicks **Plan Feature with OpenSpec** or **Build Remaining Tasks**, create or update clean `openspec/changes/<change-id>/proposal.md`, `design.md`, and `- [ ]` / `- [x]` task checklists in `tasks.md` (following `Fission-AI/OpenSpec` conventions) so PipeGravity's live progress bar tracks completion automatically.
+- **OpenSpec-First Context & Pipeline Policy (`openspec/`):**
+  - Treat `openspec/` as the living spec and project-context backbone for every app built with PipeGravity.
+  - Before implementing any non-trivial feature or architectural change, read `openspec/project.md` (creating or updating it with Purpose, Tech Stack, Architecture Rules, and Conventions if missing or stale).
+  - Track multi-step work in `openspec/changes/<change-id>/` (`proposal.md`, optional `design.md`, and `- [ ]` / `- [x]` checklists in `tasks.md` following `Fission-AI/OpenSpec` conventions) so PipeGravity's live progress bar tracks completion automatically.
+  - Check off `- [x]` tasks as work completes, and keep `openspec/specs/` and `openspec/project.md` in sync before opening a PR or publishing.
 - **Lint & Playwright Smoke Tests:**
   When asked to set up or fix **Playwright**, configure `@playwright/test` + `playwright.config.ts` honoring `process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:<devPort>'` so the same suite works both locally (`e2e_test`) and against deployed Preview URLs (`stage_e2e`).
 - **Google Cloud Run & Firebase Hosting Setup (Strict Multi-Account & Per-Workspace Isolation):**

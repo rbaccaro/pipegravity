@@ -659,6 +659,13 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(createdSnap.git.isRepo).toBe(true);
     expect(createdSnap.preview.running).toBe(true);
     expect(await (await fetch(createdSnap.preview.bridgeUrl)).text()).toContain('Bakery App');
+    // Verify app_create_project scaffolds lightweight agnostic openspec/ context from day 1
+    expect(fs.existsSync(path.join(createdSnap.workspace, 'openspec', 'project.md'))).toBe(true);
+    expect(fs.existsSync(path.join(createdSnap.workspace, 'openspec', 'specs'))).toBe(true);
+    expect(fs.existsSync(path.join(createdSnap.workspace, 'openspec', 'changes'))).toBe(true);
+    expect(
+      fs.readFileSync(path.join(createdSnap.workspace, 'openspec', 'project.md'), 'utf8'),
+    ).toContain('Bakery App');
 
     // 3. Chat configures oldAppTwo with its own isolated projectName, prodUrl & autoHeal: true
     const cfgTwo = await client.request('tools/call', {
@@ -1081,6 +1088,8 @@ describe('MCP Stdio Server End-to-End Integration', () => {
       gcpAccount: 'researcher@ucr.edu',
       gcpProjectId: 'ucr-lab-prod',
       gcpRegion: 'us-west1',
+      stageService: '',
+      prodService: '',
     });
 
     // Verify .pipegravity.json exported the cloud block

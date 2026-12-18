@@ -1143,6 +1143,28 @@ export function parseGcloudRunDomainMappingsJson(rawStdout) {
 }
 
 /**
+ * Sorts custom domains so apex / shorter non-`www.` domains precede `www.` variants
+ * (e.g., `example.com` before `www.example.com`).
+ * @param {string[]} domains
+ * @returns {string[]}
+ */
+export function sortCustomDomains(domains) {
+  const unique = Array.from(
+    new Set((Array.isArray(domains) ? domains : []).map((d) => String(d || '').trim()).filter(Boolean)),
+  );
+  return unique.sort((a, b) => {
+    const aWww = /^www\./i.test(a) ? 1 : 0;
+    const bWww = /^www\./i.test(b) ? 1 : 0;
+    if (aWww !== bWww) return aWww - bWww;
+    const aDots = a.split('.').length;
+    const bDots = b.split('.').length;
+    if (aDots !== bDots) return aDots - bDots;
+    if (a.length !== b.length) return a.length - b.length;
+    return a.localeCompare(b);
+  });
+}
+
+/**
  * Parses `gcloud run services list --platform=managed --format=json --quiet` output.
  * @param {string} rawStdout
  * @param {Array<{ domain: string, serviceName: string, region: string }>} [domainMappings]
@@ -1190,9 +1212,11 @@ export function parseGcloudRunServicesJson(rawStdout, domainMappings = []) {
           '',
       ).trim();
 
-      const customDomains = mappings
-        .filter((m) => m.serviceName === name && (!m.region || !region || m.region === region))
-        .map((m) => m.domain);
+      const customDomains = sortCustomDomains(
+        mappings
+          .filter((m) => m.serviceName === name && (!m.region || !region || m.region === region))
+          .map((m) => m.domain),
+      );
 
       out.push({
         name,
@@ -1474,11 +1498,6 @@ export async function listGcloudProjectResources({
       timeoutMs: probeTimeout,
       gcloudBin,
     }),
-    runGcloudAsync(['run', 'domain-mappings', 'list', '--platform=managed', ...baseFlags], {
-      extraEnv,
-      timeoutMs: probeTimeout,
-      gcloudBin,
-    }),
     runGcloudAsync(['run', 'jobs', 'list', ...baseFlags], {
       extraEnv,
       timeoutMs: probeTimeout,
@@ -1513,10 +1532,9 @@ export async function listGcloudProjectResources({
   };
 
   const servicesRes = unwrap(0);
-  const domainsRes = unwrap(1);
-  const jobsRes = unwrap(2);
-  const sqlRes = unwrap(3);
-  const firebaseRes = hasFirebaseMarker ? unwrap(4) : null;
+  const jobsRes = unwrap(1);
+  const sqlRes = unwrap(2);
+  const firebaseRes = hasFirebaseMarker ? unwrap(3) : null;
 
   if (servicesRes?.notInstalled && jobsRes?.notInstalled && sqlRes?.notInstalled) {
     return {
@@ -1538,14 +1556,55 @@ export async function listGcloudProjectResources({
   let reauthRequired = false;
   const warnings = [];
 
-  const domainMappings = domainsRes?.ok ? parseGcloudRunDomainMappingsJson(domainsRes.stdout) : [];
-  if (domainsRes && !domainsRes.ok && detectGcloudReauthRequired(domainsRes.stderr, domainsRes.stdout)) {
-    reauthRequired = true;
-  }
-
   let services = [];
   if (servicesRes?.ok) {
-    services = parseGcloudRunServicesJson(servicesRes.stdout, domainMappings);
+    const rawServices = parseGcloudRunServicesJson(servicesRes.stdout, []);
+    const uniqueRegions = Array.from(
+      new Set(
+        [...rawServices.map((s) => s.region), ...(cleanRegion ? [cleanRegion] : [])].filter(
+          (r) => r && VALID_GCP_REGION_RE.test(r),
+        ),
+      ),
+    );
+
+    const allDomainMappings = [];
+    if (uniqueRegions.length > 0) {
+      const domainSettled = await Promise.allSettled(
+        uniqueRegions.map((reg) =>
+          runGcloudAsync(
+            [
+              'beta',
+              'run',
+              'domain-mappings',
+              'list',
+              '--platform=managed',
+              `--region=${reg}`,
+              ...baseFlags,
+            ],
+            {
+              extraEnv,
+              timeoutMs: Math.min(probeTimeout, 10000),
+              gcloudBin,
+            },
+          ).then((res) => ({ reg, res })),
+        ),
+      );
+      for (const entry of domainSettled) {
+        if (entry.status !== 'fulfilled') continue;
+        const { reg, res } = entry.value;
+        if (res?.ok) {
+          const parsed = parseGcloudRunDomainMappingsJson(res.stdout).map((m) => ({
+            ...m,
+            region: m.region || reg,
+          }));
+          allDomainMappings.push(...parsed);
+        } else if (res && detectGcloudReauthRequired(res.stderr, res.stdout)) {
+          reauthRequired = true;
+        }
+        // Gracefully ignore missing `beta` component or domain-mapping API errors
+      }
+    }
+    services = parseGcloudRunServicesJson(servicesRes.stdout, allDomainMappings);
   } else if (servicesRes) {
     const info = classifyGcloudResourceError('Cloud Run Services', servicesRes);
     if (info.reauthRequired) reauthRequired = true;
