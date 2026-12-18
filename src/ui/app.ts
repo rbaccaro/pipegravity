@@ -28,7 +28,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.18' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.19' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -153,8 +153,7 @@ let existingFolderDraft = '';
 let cloneRepoUrlDraft = '';
 let cloneInFlight = false;
 let manualFolderOverlayMode: 'choose' | 'create' | 'clone' | null = null;
-let welcomeTab: 'create' | 'open' | 'clone' = 'create';
-let welcomeTabTouched = false;
+let welcomeTab: 'create' | 'open' | 'clone' | null = null;
 let folderBrowserTarget: 'open_existing' | 'new_parent' | null = null;
 let folderBrowserData: BrowseFoldersResult | null = null;
 let folderBrowserLoading = false;
@@ -349,7 +348,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.18 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.19 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -1032,9 +1031,6 @@ function renderUnboundProjectOverlay() {
   }
 
   const suggestedParent = snapshot.suggestedParentDir || '';
-  if (!newProjectParentDraft && suggestedParent) {
-    newProjectParentDraft = suggestedParent;
-  }
   const allowMsg = canSendMessage();
   const openIdeProjects = snapshot.openIdeProjects || [];
   const showMultiIdePickerOnly =
@@ -1099,7 +1095,7 @@ function renderUnboundProjectOverlay() {
     });
     document.getElementById('btn-step0-more-options')?.addEventListener('click', () => {
       forceStep0TabsWhenMultiIde = true;
-      welcomeTab = 'create';
+      welcomeTab = null;
       renderUnboundProjectOverlay();
     });
     document.getElementById('btn-ask-chat-folder')?.addEventListener('click', () => {
@@ -1111,16 +1107,7 @@ function renderUnboundProjectOverlay() {
     return;
   }
 
-  if (
-    isUnbound &&
-    manualFolderOverlayMode === null &&
-    !welcomeTabTouched &&
-    (snapshot.recentProjects?.length || 0) > 0
-  ) {
-    welcomeTab = 'open';
-  }
-
-  const activeTab: 'create' | 'open' | 'clone' =
+  const activeTab: 'create' | 'open' | 'clone' | null =
     manualFolderOverlayMode === 'choose'
       ? 'open'
       : manualFolderOverlayMode === 'create'
@@ -1130,30 +1117,41 @@ function renderUnboundProjectOverlay() {
           : welcomeTab;
   const showChatSyncHero = Boolean(allowMsg && isUnbound);
 
-  // Auto-load the visual folder browser when viewing "Open"
-  if (activeTab === 'open' && !folderBrowserData && !folderBrowserLoading) {
-    const startDir =
-      existingFolderDraft.trim() ||
-      (snapshot.workspace ? snapshot.workspace.replace(/[\\/][^\\/]+$/, '') : '') ||
-      suggestedParent ||
-      undefined;
-    void loadFolderBrowser(startDir, 'open_existing');
-  }
+  const suggestedParentDirs = Array.from(
+    new Set(
+      [
+        ...(snapshot.recentProjects || []).map((rp) =>
+          String(rp.workspace || '').replace(/[\\/]+$/, '').replace(/[\\/][^\\/]+$/, ''),
+        ),
+        suggestedParent,
+      ].filter((d) => Boolean(d && d.trim())),
+    ),
+  ).slice(0, 3);
 
   const locationPickerRow = `
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;">
-      <span class="pg-subtitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-        ${
-          newProjectParentDraft
-            ? `Saved in <code title="${escapeHtml(newProjectParentDraft)}">${escapeHtml(formatShortFolderPath(newProjectParentDraft))}</code>`
-            : '<strong>Choose save location</strong>'
-        }
-      </span>
-      <button id="btn-browse-parent" class="pg-pub-link-btn" type="button">
-        ${folderBrowserTarget === 'new_parent' ? 'Hide' : newProjectParentDraft ? 'Change…' : 'Browse…'}
-      </button>
+    <div class="pg-field-grid" style="gap:6px;">
+      <label class="pg-field-label">Save to Folder (Destination) <span style="color:var(--pg-danger,#ef4444);">*</span>
+        <div class="pg-actions-row" style="gap:6px;">
+          <input id="unbound-parent-dir" class="pg-input mono" style="flex:1;" type="text" placeholder="Paste folder path or pick below…" value="${escapeHtml(newProjectParentDraft)}" />
+          <button id="btn-browse-parent" class="pg-btn" type="button">
+            ${folderBrowserTarget === 'new_parent' ? 'Hide' : 'Browse…'}
+          </button>
+        </div>
+      </label>
+      ${
+        suggestedParentDirs.length > 0
+          ? `<div class="pg-actions-row" style="gap:5px;">
+               ${suggestedParentDirs
+                 .map(
+                   (dir) =>
+                     `<button class="pg-file-chip ${newProjectParentDraft.trim() === dir ? 'active' : ''}" data-pick-parent="${escapeHtml(dir)}" title="Save inside ${escapeHtml(dir)}" type="button">${ICONS.folder}<span>${escapeHtml(formatShortFolderPath(dir))}</span></button>`,
+                 )
+                 .join('')}
+             </div>`
+          : ''
+      }
+      ${renderFolderBrowserWidget('new_parent')}
     </div>
-    ${renderFolderBrowserWidget('new_parent')}
   `;
 
   overlay.innerHTML = `
@@ -1174,7 +1172,7 @@ function renderUnboundProjectOverlay() {
         </div>
         <div class="pg-subtitle" style="margin-top:-6px;">
           ${
-            showChatSyncHero
+            activeTab === null || showChatSyncHero
               ? 'Live preview, visual editing, checks &amp; publishing right beside your chat.'
               : activeTab === 'create'
                 ? allowMsg
@@ -1195,19 +1193,43 @@ function renderUnboundProjectOverlay() {
                  <div class="pg-subtitle" style="font-size:11px;text-align:center;">
                    Connect to the app you're working on in this conversation and launch Live Preview.
                  </div>
-               </div>
-               <div class="pg-welcome-divider">or start another way</div>`
+               </div>`
+            : ''
+        }
+
+        ${
+          (snapshot.recentProjects?.length || 0) > 0
+            ? `<div style="display:flex;flex-direction:column;gap:6px;">
+                 <div class="pg-subtitle" style="font-size:11px;font-weight:600;color:var(--pg-text);">Recent Apps</div>
+                 <div class="pg-actions-row">
+                   ${(snapshot.recentProjects || [])
+                     .slice(0, 4)
+                     .map(
+                       (rp) =>
+                         `<button class="pg-file-chip" data-open-folder="${escapeHtml(rp.workspace)}" title="${escapeHtml(rp.workspace)}" type="button">${ICONS.folder}<span>${escapeHtml(formatDisplayProjectName(rp.projectName))}</span></button>`,
+                     )
+                     .join('')}
+                 </div>
+               </div>`
+            : ''
+        }
+
+        ${
+          showChatSyncHero || (snapshot.recentProjects?.length || 0) > 0
+            ? `<div class="pg-welcome-divider">or open or start another way</div>`
             : ''
         }
 
         <div class="pg-choice-pills cols-3" role="tablist" aria-label="Onboarding mode">
-          <button class="pg-choice-pill ${activeTab === 'create' ? 'active' : ''}" data-welcome-tab="create" type="button">${ICONS.sparkles} Start New</button>
-          <button class="pg-choice-pill ${activeTab === 'open' ? 'active' : ''}" data-welcome-tab="open" type="button">${ICONS.folder} Open Folder</button>
-          <button class="pg-choice-pill ${activeTab === 'clone' ? 'active' : ''}" data-welcome-tab="clone" type="button">${ICONS.github} Import GitHub</button>
+          <button class="pg-choice-pill ${activeTab === 'open' ? 'active' : ''}" aria-expanded="${activeTab === 'open' ? 'true' : 'false'}" data-welcome-tab="open" type="button">${ICONS.folder} Open Local</button>
+          <button class="pg-choice-pill ${activeTab === 'clone' ? 'active' : ''}" aria-expanded="${activeTab === 'clone' ? 'true' : 'false'}" data-welcome-tab="clone" type="button">${ICONS.github} Clone GitHub</button>
+          <button class="pg-choice-pill ${activeTab === 'create' ? 'active' : ''}" aria-expanded="${activeTab === 'create' ? 'true' : 'false'}" data-welcome-tab="create" type="button">${ICONS.sparkles} Start New</button>
         </div>
 
         ${
-          activeTab === 'create'
+          activeTab === null
+            ? ''
+            : activeTab === 'create'
             ? `
           ${
             allowMsg
@@ -1225,7 +1247,7 @@ function renderUnboundProjectOverlay() {
               : ''
           }
           <div class="pg-field-grid">
-            <label class="pg-field-label">App Name
+            <label class="pg-field-label">App Name <span style="color:var(--pg-danger,#ef4444);">*</span>
               <input id="unbound-proj-name" class="pg-input" type="text" placeholder="e.g. cozy-bakery" value="${escapeHtml(newProjectNameDraft)}" />
             </label>
           </div>
@@ -1237,32 +1259,16 @@ function renderUnboundProjectOverlay() {
             : activeTab === 'clone'
               ? `
           <div class="pg-field-grid">
-            <label class="pg-field-label">GitHub Repository (owner/repo or Git URL)
+            <label class="pg-field-label">GitHub Repository (Source) <span style="color:var(--pg-danger,#ef4444);">*</span>
               <input id="unbound-clone-url" class="pg-input mono" type="text" placeholder="owner/repo or https://github.com/owner/repo" value="${escapeHtml(cloneRepoUrlDraft)}" />
             </label>
           </div>
           ${locationPickerRow}
           <button id="btn-clone-repo" class="${showChatSyncHero ? 'pg-btn primary' : 'pg-pub-cta-pill'}" style="width:100%;justify-content:center;" ${cloneInFlight ? 'disabled' : ''} type="button">
-            ${ICONS.github} ${cloneInFlight ? 'Importing repository…' : 'Import &amp; Launch Preview'}
+            ${ICONS.github} ${cloneInFlight ? 'Cloning repository…' : 'Clone &amp; Launch Preview'}
           </button>
         `
               : `
-          ${
-            (snapshot.recentProjects?.length || 0) > 0
-              ? `<div style="display:flex;flex-direction:column;gap:5px;">
-                   <div class="pg-subtitle" style="font-size:11px;font-weight:600;">Recent Apps</div>
-                   <div class="pg-actions-row">
-                     ${(snapshot.recentProjects || [])
-                       .slice(0, 4)
-                       .map(
-                         (rp) =>
-                           `<button class="pg-file-chip" data-open-folder="${escapeHtml(rp.workspace)}" title="${escapeHtml(rp.workspace)}" type="button">${ICONS.folder}<span>${escapeHtml(formatDisplayProjectName(rp.projectName))}</span></button>`,
-                       )
-                       .join('')}
-                   </div>
-                 </div>`
-              : ''
-          }
           ${
             openIdeProjects.length > 0
               ? `<div style="display:flex;flex-direction:column;gap:6px;">
@@ -1283,20 +1289,18 @@ function renderUnboundProjectOverlay() {
                  </div>`
               : ''
           }
-
-          ${
-            folderBrowserTarget === 'open_existing'
-              ? renderFolderBrowserWidget('open_existing')
-              : `<button id="btn-browse-existing" class="pg-btn" type="button">${ICONS.folder} Browse Folders…</button>`
-          }
-
-          <details class="pg-details" style="padding:7px 10px;">
-            <summary style="font-weight:500;font-size:11.5px;color:var(--pg-text-secondary);">Or paste a folder path</summary>
-            <div class="pg-actions-row">
-              <input id="unbound-existing-dir" class="pg-input mono" style="flex:1;" type="text" placeholder="e.g. ~/Documents/Apps/my-app" value="${escapeHtml(existingFolderDraft)}" />
-              <button id="btn-open-existing-dir" class="pg-btn primary" type="button">Open</button>
-            </div>
-          </details>
+          <div class="pg-field-grid" style="gap:6px;">
+            <label class="pg-field-label">Project Folder (Local) <span style="color:var(--pg-danger,#ef4444);">*</span>
+              <div class="pg-actions-row" style="gap:6px;">
+                <input id="unbound-existing-dir" class="pg-input mono" style="flex:1;" type="text" placeholder="e.g. ~/Documents/Apps/my-app" value="${escapeHtml(existingFolderDraft)}" />
+                <button id="btn-browse-existing" class="pg-btn" type="button">${folderBrowserTarget === 'open_existing' ? 'Hide' : 'Browse…'}</button>
+              </div>
+            </label>
+            ${folderBrowserTarget === 'open_existing' ? renderFolderBrowserWidget('open_existing') : ''}
+          </div>
+          <button id="btn-open-existing-dir" class="${showChatSyncHero ? 'pg-btn primary' : 'pg-pub-cta-pill'}" style="width:100%;justify-content:center;" type="button">
+            ${ICONS.folder} Open &amp; Launch Preview
+          </button>
         `
         }
 
@@ -1306,29 +1310,22 @@ function renderUnboundProjectOverlay() {
 
   overlay.querySelectorAll('[data-welcome-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const nextTab = (btn as HTMLElement).dataset.welcomeTab as 'create' | 'open' | 'clone';
+      const clickedTab = (btn as HTMLElement).dataset.welcomeTab as 'create' | 'open' | 'clone';
+      const nextTab =
+        manualFolderOverlayMode === null && welcomeTab === clickedTab ? null : clickedTab;
       welcomeTab = nextTab;
-      welcomeTabTouched = true;
-      if (manualFolderOverlayMode !== null) {
+      if (manualFolderOverlayMode !== null && nextTab !== null) {
         manualFolderOverlayMode =
           nextTab === 'open' ? 'choose' : nextTab === 'clone' ? 'clone' : 'create';
       }
-      if (nextTab === 'open') {
-        const startDir =
-          existingFolderDraft.trim() ||
-          (snapshot?.workspace ? snapshot.workspace.replace(/[\\/][^\\/]+$/, '') : '') ||
-          suggestedParent ||
-          undefined;
-        void loadFolderBrowser(startDir, 'open_existing');
-      } else {
-        folderBrowserTarget = null;
-        renderUnboundProjectOverlay();
-      }
+      folderBrowserTarget = null;
+      renderUnboundProjectOverlay();
     });
   });
 
   const ideaInp = document.getElementById('unbound-idea-input') as HTMLTextAreaElement | null;
   const nameInp = document.getElementById('unbound-proj-name') as HTMLInputElement | null;
+  const parentInp = document.getElementById('unbound-parent-dir') as HTMLInputElement | null;
   const existInp = document.getElementById('unbound-existing-dir') as HTMLInputElement | null;
   const cloneInp = document.getElementById('unbound-clone-url') as HTMLInputElement | null;
   const ctaTextEl = document.getElementById('step0-create-cta-text');
@@ -1366,6 +1363,9 @@ function renderUnboundProjectOverlay() {
     newProjectNameDraft = nameInp.value;
     userManuallyEditedProjName = Boolean(nameInp.value.trim());
   });
+  parentInp?.addEventListener('input', () => {
+    newProjectParentDraft = parentInp.value;
+  });
   existInp?.addEventListener('input', () => {
     existingFolderDraft = existInp.value;
   });
@@ -1385,8 +1385,13 @@ function renderUnboundProjectOverlay() {
   });
 
   document.getElementById('btn-browse-existing')?.addEventListener('click', () => {
+    if (folderBrowserTarget === 'open_existing') {
+      folderBrowserTarget = null;
+      renderUnboundProjectOverlay();
+      return;
+    }
     const startDir =
-      existingFolderDraft.trim() ||
+      (existInp?.value ?? existingFolderDraft).trim() ||
       (snapshot?.workspace ? snapshot.workspace.replace(/[\\/][^\\/]+$/, '') : '') ||
       suggestedParent ||
       undefined;
@@ -1399,7 +1404,7 @@ function renderUnboundProjectOverlay() {
       renderUnboundProjectOverlay();
       return;
     }
-    const startDir = newProjectParentDraft.trim() || suggestedParent || undefined;
+    const startDir = (parentInp?.value ?? newProjectParentDraft).trim() || suggestedParent || undefined;
     void loadFolderBrowser(startDir, 'new_parent');
   });
 
@@ -1444,7 +1449,7 @@ function renderUnboundProjectOverlay() {
     const rawTypedName = (nameInp?.value ?? newProjectNameDraft).trim();
     const projName =
       rawTypedName || (ideaText ? deriveProjectSlugFromIdea(ideaText) || 'my-new-app' : '');
-    const parentDir = newProjectParentDraft.trim();
+    const parentDir = (parentInp?.value ?? newProjectParentDraft).trim();
     if (!projName) {
       showToast(
         allowMsg
@@ -1476,6 +1481,7 @@ function renderUnboundProjectOverlay() {
       const capturedIdea = ideaText;
       starterIdeaDraft = '';
       newProjectNameDraft = '';
+      newProjectParentDraft = '';
       userManuallyEditedProjName = false;
       forceStep0TabsWhenMultiIde = false;
       manualFolderOverlayMode = null;
@@ -1509,7 +1515,7 @@ function renderUnboundProjectOverlay() {
 
   document.getElementById('btn-clone-repo')?.addEventListener('click', async () => {
     const repoUrl = (cloneInp?.value || cloneRepoUrlDraft).trim();
-    const parentDir = newProjectParentDraft.trim();
+    const parentDir = (parentInp?.value ?? newProjectParentDraft).trim();
     if (!repoUrl) {
       showToast('Paste a GitHub repository first (e.g. owner/repo or https://github.com/owner/repo).');
       cloneInp?.focus();
@@ -5473,7 +5479,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:12px;height:12px;"></span>
           <strong style="font-size:13px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.18</span>
+          <span class="pg-badge">v0.3.19</span>
         </div>
         <div class="pg-actions-row">
           <span class="pg-badge ${hasUpdate ? 'warning' : upd?.checked && upd.ok ? 'success' : ''}">

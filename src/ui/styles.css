@@ -619,7 +619,7 @@ html[data-theme='light'] .pg-pub-link-btn {
   z-index: 12;
   background: var(--pg-bg);
   overflow-y: auto;
-  padding: 20px 16px;
+  padding: clamp(24px, 8vh, 64px) 16px 24px;
   align-items: flex-start;
   justify-content: center;
 }
@@ -631,7 +631,7 @@ html[data-theme='light'] .pg-pub-link-btn {
 .pg-unbound-box {
   width: 100%;
   max-width: 520px;
-  margin: auto 0;
+  margin: 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
