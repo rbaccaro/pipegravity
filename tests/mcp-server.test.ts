@@ -1338,4 +1338,79 @@ http.createServer((_req, res) => { res.writeHead(200, {'Content-Type':'text/html
     ).result as { isError: boolean };
     expect(scriptRes.isError).toBe(true);
   });
+
+  it('resolves workspace and saved cloud defaults cleanly in app_list_gcloud_resources', async () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gcloud-res-'));
+    const ws = path.join(parent, 'cloud-app');
+    const stateDir = path.join(parent, 'state');
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(ws, 'package.json'), JSON.stringify({ name: 'cloud-app' }));
+    tempDirs.push(parent);
+
+    const client = new StdioMcpClient({ PLUGIN_DATA: stateDir });
+    clients.push(client);
+    await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'antigravity-gcloud-resources-test', version: '1.0.0' },
+    });
+
+    // Save workspace-scoped cloud defaults via configure_pipegravity
+    await client.request('tools/call', {
+      name: 'configure_pipegravity',
+      arguments: {
+        workspacePath: ws,
+        cloud: {
+          gcpAccount: 'builder@example.com',
+          gcpProjectId: 'demo-project-123',
+          gcpRegion: 'INVALID REGION',
+        },
+        restartPreview: false,
+      },
+    });
+
+    // Calling app_list_gcloud_resources with only workspacePath must resolve saved cloud defaults
+    // without throwing ReferenceError (resolveWorkspace / activeWorkspace / getOrCreateSession).
+    // Passing an invalid region triggers deterministic early validation without invoking gcloud CLI.
+    const savedRes = (
+      await client.request('tools/call', {
+        name: 'app_list_gcloud_resources',
+        arguments: { workspacePath: ws },
+      })
+    ).result as {
+      isError: boolean;
+      structuredContent: {
+        cloudResourcesResult: {
+          ok: boolean;
+          account: string;
+          projectId: string;
+          region: string;
+          error: string;
+        };
+      };
+    };
+    expect(savedRes.isError).toBe(false);
+    expect(savedRes.structuredContent.cloudResourcesResult.ok).toBe(false);
+    expect(savedRes.structuredContent.cloudResourcesResult.account).toBe('builder@example.com');
+    expect(savedRes.structuredContent.cloudResourcesResult.projectId).toBe('demo-project-123');
+    expect(savedRes.structuredContent.cloudResourcesResult.region).toBe('INVALID REGION');
+    expect(savedRes.structuredContent.cloudResourcesResult.error).toContain('Invalid GCP region');
+
+    // Calling app_list_gcloud_resources with no workspacePath (unbound) also handles gracefully
+    const unboundRes = (
+      await client.request('tools/call', {
+        name: 'app_list_gcloud_resources',
+        arguments: {},
+      })
+    ).result as {
+      isError: boolean;
+      structuredContent: {
+        cloudResourcesResult: { ok: boolean; error: string };
+      };
+    };
+    expect(unboundRes.isError).toBe(false);
+    expect(unboundRes.structuredContent.cloudResourcesResult.ok).toBe(false);
+    expect(unboundRes.structuredContent.cloudResourcesResult.error).toContain('valid Google account');
+  });
 });
