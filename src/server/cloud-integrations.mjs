@@ -337,6 +337,78 @@ export async function listGcloudProjects(account, { gcloudBin = 'gcloud' } = {})
 
 let activeGcloudLogin = null;
 
+const GCLOUD_OAUTH_URL_RE = /https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?[^\s"'<>]+/i;
+
+/**
+ * Extracts the Google OAuth browser sign-in URL emitted by `gcloud auth login` so users
+ * can copy and paste it into an Incognito window or a different browser profile.
+ * @param {string} text
+ * @returns {string}
+ */
+export function extractGcloudAuthUrl(text) {
+  const m = String(text || '').match(GCLOUD_OAUTH_URL_RE);
+  return m ? m[0].replace(/[),.;]+$/, '') : '';
+}
+
+/**
+ * Revokes/removes a locally credentialed Google account (`gcloud auth revoke <email> --quiet`)
+ * without mutating other signed-in accounts.
+ * @param {string} account
+ * @param {{ gcloudBin?: string }} [opts]
+ */
+export async function revokeGcloudAccount(account, { gcloudBin = 'gcloud' } = {}) {
+  const cleanAccount = String(account || '').trim();
+  if (!cleanAccount || !VALID_GCP_EMAIL_RE.test(cleanAccount)) {
+    return {
+      ok: false,
+      gcloudInstalled: true,
+      accounts: [],
+      reauthRequired: false,
+      error: 'Select a valid Google account email to remove.',
+    };
+  }
+
+  const res = await runGcloudAsync(['auth', 'revoke', cleanAccount, '--quiet'], {
+    timeoutMs: 15000,
+    gcloudBin,
+  });
+  if (res.notInstalled) {
+    return {
+      ok: false,
+      gcloudInstalled: false,
+      accounts: [],
+      reauthRequired: false,
+      error: 'Google Cloud CLI (gcloud) is not installed on this machine.',
+    };
+  }
+
+  const listRes = await listGcloudAccounts({ gcloudBin });
+  const remaining = listRes.accounts || [];
+  if (!res.ok) {
+    return {
+      ok: false,
+      gcloudInstalled: listRes.gcloudInstalled !== false,
+      account: cleanAccount,
+      accounts: remaining,
+      reauthRequired: false,
+      error:
+        (res.stderr || res.stdout || `Could not remove ${cleanAccount} from local gcloud accounts.`)
+          .trim()
+          .slice(0, 400),
+    };
+  }
+
+  return {
+    ok: true,
+    gcloudInstalled: true,
+    account: cleanAccount,
+    revokedAccount: cleanAccount,
+    accounts: remaining,
+    reauthRequired: false,
+    message: `Removed ${cleanAccount} from local Google Cloud accounts.`,
+  };
+}
+
 /**
  * Terminates any active background `gcloud auth login` browser session and its child tree.
  */
@@ -412,6 +484,7 @@ export async function getGcloudLoginStatus({ loginId = '' } = {}) {
     ok: true,
     status: 'pending',
     loginId: activeGcloudLogin.loginId,
+    authUrl: activeGcloudLogin.authUrl || '',
     gcloudInstalled: true,
     account: activeGcloudLogin.requestedAccount,
     accounts: activeGcloudLogin.beforeAccounts,
@@ -452,6 +525,7 @@ export async function startGcloudLogin(
         ok: true,
         status: 'pending',
         loginId: activeGcloudLogin.loginId,
+        authUrl: activeGcloudLogin.authUrl || '',
         gcloudInstalled: true,
         account: cleanAccount,
         accounts: activeGcloudLogin.beforeAccounts,
@@ -512,6 +586,7 @@ export async function startGcloudLogin(
     timer: null,
     stdout: '',
     stderr: '',
+    authUrl: '',
     result: null,
     finalizingPromise: null,
   };
@@ -637,15 +712,25 @@ export async function startGcloudLogin(
   }, timeoutMs);
   if (typeof session.timer.unref === 'function') session.timer.unref();
 
+  const captureAuthUrl = (text) => {
+    if (session.authUrl) return;
+    const found = extractGcloudAuthUrl(text);
+    if (found) session.authUrl = found;
+  };
+
   child.stdout?.on('data', (chunk) => {
+    const s = String(chunk);
     if (session.stdout.length < 16384) {
-      session.stdout += String(chunk);
+      session.stdout += s;
     }
+    captureAuthUrl(session.stdout);
   });
   child.stderr?.on('data', (chunk) => {
+    const s = String(chunk);
     if (session.stderr.length < 16384) {
-      session.stderr += String(chunk);
+      session.stderr += s;
     }
+    captureAuthUrl(session.stderr);
   });
   child.on('error', (err) => {
     void finalizeOnce(1, err);
@@ -667,12 +752,13 @@ export async function startGcloudLogin(
     ok: true,
     status: 'pending',
     loginId: session.loginId,
+    authUrl: session.authUrl || '',
     gcloudInstalled: true,
     account: cleanAccount,
     accounts: beforeAccounts,
     reauthRequired: false,
     message:
-      'Opening Google sign-in in your browser — complete sign-in there and PipeGravity will connect automatically.',
+      'Opening Google sign-in in your browser — complete sign-in there or copy the sign-in link for a clean browser profile.',
   };
 }
 

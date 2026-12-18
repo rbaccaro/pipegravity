@@ -36,6 +36,7 @@ import {
   getGcloudLoginStatus,
   listGcloudAccounts,
   listGcloudProjects,
+  revokeGcloudAccount,
   startGcloudLogin,
 } from './cloud-integrations.mjs';
 import {
@@ -96,7 +97,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.13';
+const SERVER_VERSION = '0.3.14';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -1102,6 +1103,7 @@ const TOOLS = [
             'login',
             'login_status',
             'cancel_login',
+            'revoke_account',
             'create_project',
           ],
         },
@@ -2595,6 +2597,21 @@ async function handleToolCall(name, args = {}) {
           {
             type: 'text',
             text: cloudAuthResult.message || 'Cancelled Google Cloud sign-in.',
+          },
+        ],
+        structuredContent: { cloudAuthResult },
+      };
+    }
+    if (action === 'revoke_account') {
+      const cloudAuthResult = await revokeGcloudAccount(account);
+      return {
+        isError: false,
+        content: [
+          {
+            type: 'text',
+            text: cloudAuthResult.ok
+              ? cloudAuthResult.message || `Removed ${account} from local Google Cloud accounts.`
+              : cloudAuthResult.error || `Could not remove ${account}.`,
           },
         ],
         structuredContent: { cloudAuthResult },
