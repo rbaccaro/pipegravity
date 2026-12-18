@@ -28,7 +28,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.17' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.18' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -349,7 +349,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.17 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.18 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -361,8 +361,8 @@ function buildUpstreamFixPrPrompt(opts: {
   lines.push(
     '',
     canOpenPr
-      ? 'Steps: 1) Keep the fix 100% project-agnostic, zero-runtime-dependency (`node:*` only), `AGPL-3.0-only`, and add a Vitest regression test. 2) Run `npm run verify && npm run check:smoke`. 3) Install locally (`bash scripts/install.sh --archive dist/pipegravity.zip`) so the user can preview the fix immediately. 4) Push to their fork and open a **Draft PR** on `rbaccaro/pipegravity` with the sanitized root cause & test results in the PR body.'
-      : 'Steps: 1) Keep the fix 100% project-agnostic, zero-runtime-dependency (`node:*` only), `AGPL-3.0-only`, and add a Vitest regression test. 2) Run `npm run verify && npm run check:smoke`. 3) Install locally (`bash scripts/install.sh --archive dist/pipegravity.zip`) so the user is unblocked immediately. 4) Print a short, secret-free summary the user can paste into a GitHub Issue.',
+      ? 'Steps: 1) Keep the fix 100% project-agnostic, zero-runtime-dependency (`node:*` only), `AGPL-3.0-only`, and add a Vitest regression test. 2) Run `npm run verify && npm run check:smoke`. 3) Install locally (`bash scripts/install.sh --archive dist/pipegravity.zip` on macOS/Linux, or `scripts/install.ps1` on Windows) so the user can preview the fix immediately. 4) Push to their fork and open a **Draft PR** on `rbaccaro/pipegravity` with the sanitized root cause & test results in the PR body.'
+      : 'Steps: 1) Keep the fix 100% project-agnostic, zero-runtime-dependency (`node:*` only), `AGPL-3.0-only`, and add a Vitest regression test. 2) Run `npm run verify && npm run check:smoke`. 3) Install locally (`bash scripts/install.sh --archive dist/pipegravity.zip` on macOS/Linux, or `scripts/install.ps1` on Windows) so the user is unblocked immediately. 4) Print a short, secret-free summary the user can paste into a GitHub Issue.',
   );
   return lines.join('\n');
 }
@@ -1875,7 +1875,7 @@ function renderPublishPopover() {
     }
 
     ${
-      hasChecks
+      hasChecks || Boolean(snapshot.openspec.initialized && snapshot.openspec.validateCommand)
         ? `
       <div class="pg-pub-stage">
         <div class="pg-pub-stage-head">
@@ -1886,6 +1886,11 @@ function renderPublishPopover() {
               ''
             }
             ${renderStepPill('E2E', snapshot.steps.e2e_test) || ''}
+            ${
+              snapshot.openspec.initialized && snapshot.openspec.validateCommand
+                ? renderStepPill('Specs', snapshot.steps.openspec_validate) || ''
+                : ''
+            }
           </div>
         </div>
         <div class="pg-actions-row">
@@ -1899,6 +1904,11 @@ function renderPublishPopover() {
               ? `<button class="pg-btn" data-run-step="e2e_test" ${isRunning ? 'disabled' : ''} type="button">${ICONS.play} Playwright E2E</button>`
               : ''
           }
+          ${
+            snapshot.openspec.initialized && snapshot.openspec.validateCommand
+              ? `<button class="pg-btn" data-run-step="openspec_validate" ${isRunning ? 'disabled' : ''} type="button">Validate Specs</button>`
+              : ''
+          }
         </div>
       </div>`
         : ''
@@ -1906,30 +1916,48 @@ function renderPublishPopover() {
 
     ${
       g.isRepo && !releaseBlocked
-        ? `
+        ? (() => {
+            const hostType = g.remoteHostType || (g.remoteUrl ? 'github' : 'none');
+            const isNonGithubWebHost = hostType === 'gitlab' || hostType === 'bitbucket';
+            const isGithubRemote = !isNonGithubWebHost;
+            const remoteTitle =
+              hostType === 'gitlab'
+                ? 'GitLab & Upstream'
+                : hostType === 'bitbucket'
+                  ? 'Bitbucket & Upstream'
+                  : hostType === 'generic'
+                    ? 'Git Remote'
+                    : 'GitHub & Upstream';
+            return `
       <div class="pg-pub-stage">
         <div class="pg-pub-stage-head">
-          <span class="pg-pub-stage-title">${ICONS.github}<span>GitHub &amp; Upstream</span></span>
+          <span class="pg-pub-stage-title">${isGithubRemote ? ICONS.github : ICONS.branch}<span>${remoteTitle}</span></span>
           <span class="pg-badge">${escapeHtml(g.branch)}</span>
         </div>
         ${
           g.remoteUrl
             ? `
           <div class="pg-actions-row">
-            <button id="pub-toggle-pr" class="pg-btn ${!hasStage && !hasProd ? 'primary' : ''}" ${isRunning ? 'disabled' : ''} type="button">${ICONS.branch} PR to GitHub</button>
+            ${
+              isGithubRemote
+                ? `<button id="pub-toggle-pr" class="pg-btn ${!hasStage && !hasProd ? 'primary' : ''}" ${isRunning ? 'disabled' : ''} type="button">${ICONS.branch} PR to GitHub</button>`
+                : g.remotePrUrl
+                  ? `<button class="pg-btn ${!hasStage && !hasProd ? 'primary' : ''}" data-open-url="${escapeHtml(g.remotePrUrl)}" type="button">${ICONS.branch} ${hostType === 'gitlab' ? 'Open Merge Request ↗' : 'Open Pull Request ↗'}</button>`
+                  : ''
+            }
             ${
               dirtyOrUnpushed
-                ? `<button id="pub-git-sync" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button">Commit &amp; Push</button>`
+                ? `<button id="pub-git-sync" class="pg-btn ${!isGithubRemote && !g.remotePrUrl && !hasStage && !hasProd ? 'primary' : ''}" ${isRunning ? 'disabled' : ''} type="button">Commit &amp; Push</button>`
                 : ''
             }
             ${
-              g.isFork
+              isGithubRemote && g.isFork
                 ? `<button id="pub-sync-upstream" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button">Sync Upstream</button>`
                 : ''
             }
           </div>
           ${
-            showPublishPrForm
+            isGithubRemote && showPublishPrForm
               ? `
             <div class="pg-field-grid" style="padding-top:4px;">
               <div class="pg-subtitle">
@@ -1971,10 +1999,11 @@ function renderPublishPopover() {
           }`
             : `
           <div class="pg-actions-row">
-            <button id="pub-go-github-sync" class="pg-btn" type="button">${ICONS.github} Connect GitHub →</button>
+            <button id="pub-go-github-sync" class="pg-btn" type="button">${ICONS.github} Connect Git Remote →</button>
           </div>`
         }
-      </div>`
+      </div>`;
+          })()
         : ''
     }
 
@@ -3328,19 +3357,24 @@ function buildCloudSetupPrompt(provider: 'firebase' | 'cloudrun'): string {
   const acct = (d?.gcpAccount ?? snapshot?.stack.cloud?.gcpAccount ?? '').trim();
   const proj = (d?.gcpProjectId ?? snapshot?.stack.cloud?.gcpProjectId ?? '').trim();
   const reg = (d?.gcpRegion ?? snapshot?.stack.cloud?.gcpRegion ?? '').trim();
+  const stageSvc = (d?.stageService ?? snapshot?.stack.cloud?.stageService ?? '').trim();
+  const prodSvc = (d?.prodService ?? snapshot?.stack.cloud?.prodService ?? '').trim();
   const providerDesc =
     provider === 'firebase'
       ? 'Firebase Hosting (or Firebase App Hosting if SSR) with preview channels and live deployment'
       : 'Google Cloud Run deployment (staging preview + production)';
 
-  if (acct || proj || reg) {
+  if (acct || proj || reg || stageSvc || prodSvc) {
     const parts: string[] = [];
     if (acct) parts.push(`--account=${acct}`);
     if (proj) parts.push(`--project=${proj}`);
     if (reg) parts.push(`--region=${reg}`);
+    if (provider === 'cloudrun' && stageSvc) parts.push(`staging service=${stageSvc}`);
+    if (provider === 'cloudrun' && prodSvc) parts.push(`production service=${prodSvc}`);
     return (
       `Please help me set up ${providerDesc} for \`${ws}\` using ONLY these workspace-scoped Google Cloud targets: ${parts.join(', ')}. ` +
       `IMPORTANT: NEVER run \`gcloud config set account\` or \`gcloud config set project\` globally—always pass explicit \`--account\` / \`--project\` / \`--region\` flags (or per-command \`CLOUDSDK_*\` env vars) so other open workspaces stay isolated. ` +
+      `${stageSvc || prodSvc ? 'Reuse the existing linked Cloud Run service(s) above instead of creating duplicate services. ' : ''}` +
       `Then wire the deploy commands, URLs, and \`cloud\` settings (\`gcpAccount\`, \`gcpProjectId\`, \`gcpRegion\`) into PipeGravity via \`configure_pipegravity\`.`
     );
   }
@@ -3500,6 +3534,8 @@ function renderSettingsDrawer() {
             gcpAccount: d.gcpAccount,
             gcpProjectId: d.gcpProjectId,
             gcpRegion: d.gcpRegion,
+            stageService: d.stageService,
+            prodService: d.prodService,
           },
       gates: workspaceChanged
         ? undefined
@@ -3628,6 +3664,11 @@ function renderSettingsDrawer() {
                 : `Found ${escapeHtml(ed.envFilesFound.join(', '))} on your computer (key names only — zero secret reads).`
           }
         </div>
+        ${
+          Array.isArray(ed.additionalEnvDirs) && ed.additionalEnvDirs.length > 0
+            ? `<div class="pg-subtitle" style="font-size:11px;">Also found <code>.env</code> files in: ${ed.additionalEnvDirs.map((dir) => `<code>${escapeHtml(dir)}</code>`).join(', ')}</div>`
+            : ''
+        }
         ${
           ed.missingKeys.length > 0
             ? `<div class="pg-actions-row">
@@ -3783,8 +3824,19 @@ function renderSettingsDrawer() {
       run?.step === 'git_sync' &&
       (run.status === 'running' || run.status === 'failed' || forceExpandConsole);
     const pendingSyncCount = g.dirtyCount + g.aheadCount;
-    const isHttpsRepoUrl = /^https?:\/\//i.test(g.remoteUrl || '');
-    const displayRepoHost = formatDisplayHost(g.remoteUrl).replace(/\.git$/i, '');
+    const remoteHostType = g.remoteHostType || (g.remoteUrl ? 'github' : 'none');
+    const isNonGithubWebHost = remoteHostType === 'gitlab' || remoteHostType === 'bitbucket';
+    const remoteHostLabel =
+      remoteHostType === 'gitlab'
+        ? 'GitLab Repository'
+        : remoteHostType === 'bitbucket'
+          ? 'Bitbucket Repository'
+          : remoteHostType === 'generic'
+            ? 'Git Repository'
+            : 'GitHub Repository';
+    const clickableRepoUrl =
+      g.remoteWebUrl || (/^https?:\/\//i.test(g.remoteUrl || '') ? g.remoteUrl.replace(/\.git$/i, '') : '');
+    const displayRepoHost = formatDisplayHost(clickableRepoUrl || g.remoteUrl).replace(/\.git$/i, '');
 
     body.innerHTML = `
       ${renderGitInitOrIdentityBlock('ghscope')}
@@ -3794,7 +3846,7 @@ function renderSettingsDrawer() {
           ? `
         <div class="pg-subcard">
           <div class="pg-card-head">
-            <strong style="font-size:12.5px;">${g.remoteUrl ? 'GitHub Repository' : 'Back Up to GitHub'}</strong>
+            <strong style="font-size:12.5px;">${g.remoteUrl ? remoteHostLabel : 'Back Up to GitHub'}</strong>
             ${
               g.remoteUrl
                 ? `<span class="pg-badge ${pendingSyncCount === 0 ? 'success' : 'warning'}">${
@@ -3808,7 +3860,7 @@ function renderSettingsDrawer() {
             }
           </div>
           ${
-            g.ghAuthenticated && ((g.ghAccounts && g.ghAccounts.length > 0) || draft.githubAccount)
+            !isNonGithubWebHost && g.ghAuthenticated && ((g.ghAccounts && g.ghAccounts.length > 0) || draft.githubAccount)
               ? `<label class="pg-field-label" style="margin-bottom:4px;">Workspace GitHub Account
                   <select id="set-gh-account" class="pg-input mono" style="height:28px;font-size:11.5px;" title="Auto-saves for this workspace only — never changes global gh auth">
                     <option value="">Default active gh (@${escapeHtml(g.ghLogin || 'auto')})</option>
@@ -3833,8 +3885,8 @@ function renderSettingsDrawer() {
             <div class="pg-kv-row">
               <span class="pg-subtitle">Connected Repo</span>
               ${
-                isHttpsRepoUrl
-                  ? `<button class="pg-file-chip" data-ext-url="${escapeHtml(g.remoteUrl.replace(/\.git$/i, ''))}" type="button" title="${escapeHtml(g.remoteUrl)}">${ICONS.github}<span>${escapeHtml(displayRepoHost)} ↗</span></button>`
+                clickableRepoUrl
+                  ? `<button class="pg-file-chip" data-ext-url="${escapeHtml(clickableRepoUrl)}" type="button" title="${escapeHtml(clickableRepoUrl)}">${ICONS.github}<span>${escapeHtml(displayRepoHost)} ↗</span></button>`
                   : `<strong class="mono" title="${escapeHtml(g.remoteUrl)}">${escapeHtml(displayRepoHost)}</strong>`
               }
             </div>
@@ -3844,9 +3896,13 @@ function renderSettingsDrawer() {
                   ? `<button id="btn-git-sync" class="pg-btn primary" ${isRunning ? 'disabled' : ''} type="button">⬆ Sync Backup</button>`
                   : ''
               }
-              <button id="btn-jump-publish-pr" class="pg-btn ${pendingSyncCount === 0 ? 'primary' : ''}" type="button">${ICONS.branch} Open PR in Publish →</button>
               ${
-                !g.ghAuthenticated && allowMsg
+                isNonGithubWebHost && g.remotePrUrl
+                  ? `<button class="pg-btn ${pendingSyncCount === 0 ? 'primary' : ''}" data-ext-url="${escapeHtml(g.remotePrUrl)}" type="button">${ICONS.branch} Open ${remoteHostType === 'gitlab' ? 'MR' : 'PR'} on ${remoteHostType === 'gitlab' ? 'GitLab' : 'Bitbucket'} ↗</button>`
+                  : `<button id="btn-jump-publish-pr" class="pg-btn ${pendingSyncCount === 0 ? 'primary' : ''}" type="button">${ICONS.branch} Open PR in Publish →</button>`
+              }
+              ${
+                !isNonGithubWebHost && !g.ghAuthenticated && allowMsg
                   ? `<button id="btn-ask-gh-auth" class="pg-btn" type="button">${ICONS.sparkles} Sign In</button>`
                   : ''
               }
@@ -3861,9 +3917,11 @@ function renderSettingsDrawer() {
               <summary>Manage Repo, Forks &amp; Connection</summary>
               <div class="pg-actions-row" style="margin-bottom:${showRemoteForm || confirmDisconnectRemote ? '8px' : '0'};">
                 ${
-                  g.isFork
-                    ? `<button id="btn-sync-upstream" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button">Sync Upstream</button>`
-                    : `<button id="btn-fork-repo" class="pg-btn" type="button">Fork to My GitHub</button>`
+                  !isNonGithubWebHost
+                    ? g.isFork
+                      ? `<button id="btn-sync-upstream" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button">Sync Upstream</button>`
+                      : `<button id="btn-fork-repo" class="pg-btn" type="button">Fork to My GitHub</button>`
+                    : ''
                 }
                 <button id="btn-toggle-remote-url" class="pg-btn" type="button">Change URL</button>
                 <button id="btn-req-disconnect-remote" class="pg-btn" type="button">Disconnect</button>
@@ -4761,7 +4819,7 @@ function renderSettingsDrawer() {
                 activeProvider === 'cloudrun'
                   ? `<label class="pg-field-label">3. Default Deploy Region
                        <select id="set-gcp-region-select" class="pg-input mono">
-                         <option value="">All regions (default deploy: us-west1)…</option>
+                         <option value="">All regions (choose default deploy region)…</option>
                          ${COMMON_GCP_REGIONS.map(
                            (r) => `<option value="${r}" ${r === draft.gcpRegion ? 'selected' : ''}>${r}</option>`,
                          ).join('')}
@@ -4771,7 +4829,7 @@ function renderSettingsDrawer() {
                      ${
                        showCustomRegionInput
                          ? `<div class="pg-actions-row" style="gap:6px;">
-                              <input id="set-gcp-region" class="pg-input mono" style="flex:1;" type="text" placeholder="us-west1" value="${escapeHtml(draft.gcpRegion)}" />
+                              <input id="set-gcp-region" class="pg-input mono" style="flex:1;" type="text" placeholder="e.g. us-central1, europe-west1" value="${escapeHtml(draft.gcpRegion)}" />
                               <button id="btn-save-cloud-region" class="pg-btn primary" type="button">Save Region</button>
                             </div>`
                          : ''
@@ -5226,9 +5284,9 @@ function renderSettingsDrawer() {
     });
     document.getElementById('btn-ask-create-gcp-project')?.addEventListener('click', () => {
       const targetAcct = (acctSel?.value || draft.gcpAccount || '').trim();
-      const targetReg = (regInp?.value || draft.gcpRegion || 'us-west1').trim();
+      const targetReg = (regInp?.value || draft.gcpRegion || '').trim();
       void sendPromptToAgent(
-        `Please create a new Google Cloud project for \`${snapshot?.workspace || ''}\` under \`--account=${targetAcct}\` (region \`${targetReg}\`) without mutating global \`gcloud config\`, and save \`cloud: { gcpAccount, gcpProjectId, gcpRegion }\` into PipeGravity via \`configure_pipegravity\`.`,
+        `Please create a new Google Cloud project for \`${snapshot?.workspace || ''}\` under \`--account=${targetAcct}\`${targetReg ? ` (region \`${targetReg}\`)` : ''} without mutating global \`gcloud config\`, and save \`cloud: { gcpAccount, gcpProjectId, gcpRegion }\` into PipeGravity via \`configure_pipegravity\`.`,
         'Asked agent to create a new GCP project.',
       );
     });
@@ -5415,7 +5473,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:12px;height:12px;"></span>
           <strong style="font-size:13px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.17</span>
+          <span class="pg-badge">v0.3.18</span>
         </div>
         <div class="pg-actions-row">
           <span class="pg-badge ${hasUpdate ? 'warning' : upd?.checked && upd.ok ? 'success' : ''}">

@@ -245,6 +245,7 @@ describe('Local HMR Bridge Reverse Proxy', () => {
       if (req.url === '/login-redirect') {
         res.writeHead(302, {
           location: `http://localhost:${targetPort}/dashboard?welcome=1`,
+          'set-cookie': 'pg_session=abc123; Path=/; HttpOnly; Secure; SameSite=Strict',
         });
         res.end();
         return;
@@ -294,12 +295,16 @@ describe('Local HMR Bridge Reverse Proxy', () => {
     expect(seenHttpOrigin).toBe(`http://localhost:${targetPort}`);
     expect(seenHttpReferer).toBe(`http://localhost:${targetPort}/settings?tab=1`);
 
-    // 2. 3xx Location rewritten from targetPort -> bridgePort
+    // 2. 3xx Location rewritten from targetPort -> bridgePort & Set-Cookie relaxed for local HTTP iframe
     const redirRes = await fetch(`${proxy.url}/login-redirect`, { redirect: 'manual' });
     expect(redirRes.status).toBe(302);
     expect(redirRes.headers.get('location')).toBe(
       `http://localhost:${proxy.port}/dashboard?welcome=1`,
     );
+    const relaxedCookie = redirRes.headers.get('set-cookie') || '';
+    expect(relaxedCookie).toContain('pg_session=abc123');
+    expect(relaxedCookie).not.toMatch(/;\s*Secure\b/i);
+    expect(relaxedCookie).toContain('SameSite=Lax');
 
     // 3. Strict script-src CSP stripped on HTML response so bridge script executes
     const htmlRes = await fetch(`${proxy.url}/`);
@@ -516,5 +521,35 @@ describe('Local HMR Bridge Reverse Proxy', () => {
     expect(rewriteBridgeOriginValue('ws://localhost:45678/hmr', 45678, 3000)).toBe(
       'ws://localhost:3000/hmr',
     );
+  });
+
+  it('blocks symlinks escaping the static preview root directory with HTTP 403', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { startBuiltinStaticServer } = await import('../src/server/static-server.mjs');
+
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-static-root-'));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-static-outside-'));
+    cleanups.push(async () => {
+      fs.rmSync(rootDir, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    });
+
+    fs.writeFileSync(path.join(rootDir, 'index.html'), '<h1>Safe Root</h1>');
+    const outsideSecret = path.join(outsideDir, 'secret.txt');
+    fs.writeFileSync(outsideSecret, 'TOP_SECRET_OUTSIDE_ROOT');
+    fs.symlinkSync(outsideSecret, path.join(rootDir, 'leak.txt'));
+
+    const srv = await startBuiltinStaticServer(rootDir, 0);
+    cleanups.push(() => srv.close());
+
+    const okRes = await fetch(`http://127.0.0.1:${srv.port}/index.html`);
+    expect(okRes.status).toBe(200);
+    expect(await okRes.text()).toContain('Safe Root');
+
+    const leakRes = await fetch(`http://127.0.0.1:${srv.port}/leak.txt`);
+    expect(leakRes.status).toBe(403);
+    expect(await leakRes.text()).not.toContain('TOP_SECRET_OUTSIDE_ROOT');
   });
 });

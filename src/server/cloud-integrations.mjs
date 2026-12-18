@@ -38,11 +38,18 @@ function probeGcloudCli() {
 
   let installed = false;
   try {
-    const ver = spawnSync('gcloud', ['--version'], {
-      env: buildChildEnv(),
-      encoding: 'utf8',
-      timeout: 2000,
-    });
+    const ver = IS_WINDOWS
+      ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'gcloud', '--version'], {
+          env: buildChildEnv(),
+          encoding: 'utf8',
+          timeout: 2000,
+          windowsHide: true,
+        })
+      : spawnSync('gcloud', ['--version'], {
+          env: buildChildEnv(),
+          encoding: 'utf8',
+          timeout: 2000,
+        });
     installed = ver.status === 0;
   } catch {
     installed = false;

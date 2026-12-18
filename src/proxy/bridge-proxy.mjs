@@ -303,7 +303,10 @@ export function buildBridgeClientScript() {
       else if (data.action === 'forward') history.forward();
       else if (data.action === 'reload') location.reload();
       else if (data.action === 'goto' && typeof data.path === 'string') {
-        location.assign(data.path);
+        var nextPath = data.path.trim();
+        if (nextPath.charAt(0) === '/' && nextPath.charAt(1) !== '/') {
+          location.assign(nextPath);
+        }
       }
     } else if (data.cmd === 'set-theme') {
       var t = data.theme === 'dark' ? 'dark' : 'light';
@@ -669,6 +672,14 @@ function sanitizeUpstreamHeaders(
       cleaned[key] = Array.isArray(value)
         ? value.map((v) => rewriteUpstreamLocationValue(v, bridgePort, targetPort))
         : rewriteUpstreamLocationValue(value, bridgePort, targetPort);
+      continue;
+    }
+    if (lower === 'set-cookie') {
+      const relaxDevCookie = (rawCookie) =>
+        String(rawCookie || '')
+          .replace(/;\s*Secure\b/gi, '')
+          .replace(/;\s*SameSite=Strict\b/gi, '; SameSite=Lax');
+      cleaned[key] = Array.isArray(value) ? value.map(relaxDevCookie) : relaxDevCookie(value);
       continue;
     }
     cleaned[key] = value;

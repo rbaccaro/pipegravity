@@ -74,4 +74,39 @@ describe('Pre-Stage Cross-Platform Secret Scanner', () => {
     expect(serialized).not.toContain(fakeGoogle);
     expect(serialized).not.toContain(fakeGithub);
   });
+
+  it('detects AWS, GitLab, Stripe, Slack, HuggingFace, and DB credential URLs while ignoring placeholder passwords', () => {
+    const ws = makeTempDir();
+    const fakeAws = 'AKIA' + 'IOSFODNN7EXAMPLE';
+    const fakeGitlab = 'glpat-' + 'AbCdEf1234567890_xyz';
+    const fakeStripe = 'rk_live_' + '1234567890abcdefghij';
+    const fakeSlack = 'xoxb-' + '1234567890-abcdefghijkl';
+    const fakeHf = 'hf_' + 'AbCdEfGhIjKlMnOpQrStUvWx';
+    const fakeDbUrl = 'postgres://' + 'produser:S3cr3tP4ss99@db.internal:5432/app';
+    const safePlaceholderDb = 'postgres://user:password@localhost:5432/dev';
+
+    fs.writeFileSync(
+      path.join(ws, 'cloud-leaks.ts'),
+      [
+        `const aws = "${fakeAws}";`,
+        `const gl = "${fakeGitlab}";`,
+        `const st = "${fakeStripe}";`,
+        `const sl = "${fakeSlack}";`,
+        `const hf = "${fakeHf}";`,
+        `const db = "${fakeDbUrl}";`,
+      ].join('\n'),
+    );
+    fs.writeFileSync(path.join(ws, 'safe-example.ts'), `const localDb = "${safePlaceholderDb}";\n`);
+
+    const result = scanWorkspaceSecrets(ws);
+    expect(result.ok).toBe(false);
+    const rules = result.violations.map((v) => v.rule);
+    expect(rules).toContain('aws-access-key');
+    expect(rules).toContain('gitlab-pat');
+    expect(rules).toContain('stripe-live-key');
+    expect(rules).toContain('slack-token');
+    expect(rules).toContain('huggingface-token');
+    expect(rules).toContain('db-url-with-password');
+    expect(result.violations.some((v) => v.file === 'safe-example.ts')).toBe(false);
+  });
 });

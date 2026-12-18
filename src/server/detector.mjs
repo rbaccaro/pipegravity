@@ -194,7 +194,7 @@ export function isUnboundWorkspaceDir(dirPath) {
 
 /**
  * Detects a safe, existing dedicated parent directory for creating brand-new projects
- * (e.g. `/Users/<name>/Documents/Apps` or `~/Projects`).
+ * (e.g. `~/Projects` or `~/Apps`).
  * Returns `null` if no dedicated parent folder can be verified safely on disk so the UI
  * and agent explicitly ask the user to point to their preferred folder instead of guessing!
  *
@@ -484,7 +484,7 @@ function migrateWorkspaceStateKeys(persistedState, oldKeys, newPath, stateFilePa
 
 /**
  * Self-heals a missing workspace folder when the user renamed or normalized a project folder
- * inside the same parent directory (e.g. `Civic Center` -> `Civic.Center-OS`).
+ * inside the same parent directory (e.g. `My App` -> `My.App`).
  * Automatically migrates `workspaceOverrides`, `stepHistory`, `lastWorkspace`, and `recentWorkspaces`.
  *
  * @param {string} missingPath
@@ -841,6 +841,75 @@ export function writeProjectConfigFile(workspaceDir, config) {
  * Auto-detects project framework, package manager, dev server command & port,
  * Linters, Playwright E2E, Google Cloud / Firebase / Web cloud providers, and pipeline commands.
  */
+function formatSubdirRunScript(pm, subDir, scriptName) {
+  const rel = String(subDir || '').split(path.sep).join('/');
+  if (pm === 'pnpm') return `pnpm --dir ${rel} run ${scriptName}`;
+  if (pm === 'yarn') return `yarn --cwd ${rel} ${scriptName}`;
+  if (pm === 'bun') return `bun --cwd ${rel} run ${scriptName}`;
+  return `npm --prefix ${rel} run ${scriptName}`;
+}
+
+function detectMonorepoFrontendApp(workspaceDir, rootPm) {
+  const candidates = ['apps/web', 'apps/frontend', 'apps/client', 'frontend', 'web', 'client'];
+  const appsDir = path.join(workspaceDir, 'apps');
+  if (fs.existsSync(appsDir)) {
+    try {
+      for (const ent of fs.readdirSync(appsDir, { withFileTypes: true })) {
+        if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name === 'node_modules') continue;
+        const rel = `apps/${ent.name}`;
+        if (!candidates.includes(rel)) candidates.push(rel);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  for (const rel of candidates) {
+    const subFull = path.join(workspaceDir, rel);
+    const subPkgPath = path.join(subFull, 'package.json');
+    if (!fs.existsSync(subPkgPath)) continue;
+    try {
+      const subPkg = JSON.parse(fs.readFileSync(subPkgPath, 'utf8'));
+      const subScripts = subPkg?.scripts && typeof subPkg.scripts === 'object' ? subPkg.scripts : {};
+      const subDeps = { ...(subPkg?.dependencies || {}), ...(subPkg?.devDependencies || {}) };
+      const devKey = ['dev:preview', 'dev:ui', 'dev', 'start'].find((k) => Boolean(subScripts[k]));
+      if (!devKey) continue;
+      const pm = rootPm || detectPackageManager(subFull, subPkg) || 'npm';
+      let fw = 'node';
+      let port = 3000;
+      if (subDeps.next) {
+        fw = 'nextjs';
+        port = 3000;
+      } else if (subDeps.nuxt) {
+        fw = 'nuxt';
+        port = 3000;
+      } else if (subDeps['@sveltejs/kit']) {
+        fw = 'sveltekit';
+        port = 5173;
+      } else if (subDeps.astro) {
+        fw = 'astro';
+        port = 4321;
+      } else if (subDeps['@angular/core']) {
+        fw = 'angular';
+        port = 4200;
+      } else if (subDeps.vite) {
+        fw = 'vite';
+        port = 5173;
+      }
+      const scriptPort = extractPortFromCommand(subScripts[devKey]);
+      if (scriptPort) port = scriptPort;
+      return {
+        framework: fw,
+        defaultPort: port,
+        defaultDevCmd: formatSubdirRunScript(pm, rel, devKey),
+      };
+    } catch {
+      // ignore invalid sub package.json
+    }
+  }
+  return null;
+}
+
 export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
   const projectFileConfig = readProjectConfigFile(workspaceDir) || {};
   const mergedOverrides = {
@@ -919,6 +988,10 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
   const hasIndexPhp =
     fs.existsSync(path.join(workspaceDir, 'index.php')) ||
     fs.existsSync(path.join(workspaceDir, 'public', 'index.php'));
+  const hasRails =
+    fs.existsSync(path.join(workspaceDir, 'Gemfile')) &&
+    fs.existsSync(path.join(workspaceDir, 'bin', 'rails'));
+  const denoConfig = findExistingFile(workspaceDir, ['deno.json', 'deno.jsonc']);
 
   const pm = detectPackageManager(workspaceDir, pkgJson);
   const scripts = pkgJson?.scripts && typeof pkgJson.scripts === 'object' ? pkgJson.scripts : {};
@@ -1037,10 +1110,25 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
       defaultDevCmd = formatRunScript(pm || 'npm', devScriptKey);
       defaultPort = extractPortFromCommand(scripts[devScriptKey]) || 3000;
     } else {
-      framework = 'node';
-      defaultPort = 3000;
-      defaultDevCmd = '';
+      const monoApp = detectMonorepoFrontendApp(workspaceDir, pm);
+      if (monoApp) {
+        framework = monoApp.framework;
+        defaultPort = monoApp.defaultPort;
+        defaultDevCmd = monoApp.defaultDevCmd;
+      } else {
+        framework = 'node';
+        defaultPort = 3000;
+        defaultDevCmd = '';
+      }
     }
+  } else if (denoConfig) {
+    framework = 'deno';
+    defaultPort = 8000;
+    defaultDevCmd = 'deno task dev';
+  } else if (hasRails) {
+    framework = 'rails';
+    defaultPort = 3000;
+    defaultDevCmd = 'bin/rails server -p 3000';
   } else if (hasPyproject || hasRequirementsTxt) {
     framework = 'python';
     let pyText = '';
@@ -1092,11 +1180,18 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     defaultPort = 4173;
     defaultDevCmd = BUILTIN_STATIC_CMD;
   } else if (!pkgJson) {
-    // Brand-new or empty folder: default to PipeGravity's built-in starter canvas & static server
-    // so non-technical builders can launch Live Preview immediately without setup errors!
-    framework = 'starter';
-    defaultPort = 4173;
-    defaultDevCmd = BUILTIN_STATIC_CMD;
+    const monoApp = detectMonorepoFrontendApp(workspaceDir, pm);
+    if (monoApp) {
+      framework = monoApp.framework;
+      defaultPort = monoApp.defaultPort;
+      defaultDevCmd = monoApp.defaultDevCmd;
+    } else {
+      // Brand-new or empty folder: default to PipeGravity's built-in starter canvas & static server
+      // so non-technical builders can launch Live Preview immediately without setup errors!
+      framework = 'starter';
+      defaultPort = 4173;
+      defaultDevCmd = BUILTIN_STATIC_CMD;
+    }
   }
 
   // Refine port if explicitly passed inside the selected package.json dev script
@@ -1128,6 +1223,59 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
       parts.push(`--account ${resolvedCloud.gcpAccount}`);
     }
     return parts.length ? ` ${parts.join(' ')}` : '';
+  };
+
+  const buildCloudRunDeployCmd = (serviceName) => {
+    const cleanSvc = String(serviceName || '').trim();
+    if (!cleanSvc || !/^[a-z0-9][a-z0-9-]{0,62}$/i.test(cleanSvc)) return '';
+    const parts = [`gcloud run deploy ${cleanSvc}`, '--source .'];
+    if (
+      resolvedCloud.gcpProjectId &&
+      /^[A-Za-z0-9][A-Za-z0-9._:-]{2,63}$/.test(resolvedCloud.gcpProjectId)
+    ) {
+      parts.push(`--project=${resolvedCloud.gcpProjectId}`);
+    }
+    if (resolvedCloud.gcpRegion && /^[A-Za-z0-9-]{2,40}$/.test(resolvedCloud.gcpRegion)) {
+      parts.push(`--region=${resolvedCloud.gcpRegion}`);
+    }
+    if (
+      resolvedCloud.gcpAccount &&
+      /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(resolvedCloud.gcpAccount)
+    ) {
+      parts.push(`--account=${resolvedCloud.gcpAccount}`);
+    }
+    parts.push('--quiet');
+    return parts.join(' ');
+  };
+
+  const applyProviderDeployFallbacks = (hasBuildScript) => {
+    const buildPrefix = hasBuildScript && pm ? `${formatRunScript(pm, 'build')} && ` : '';
+    if (!autoDeployStage) {
+      if (resolvedCloud.stageService) {
+        autoDeployStage = buildCloudRunDeployCmd(resolvedCloud.stageService);
+      } else if (ecosystem.cloud.firebase.hasHosting) {
+        autoDeployStage = `${buildPrefix}npx -y firebase-tools hosting:channel:deploy preview --non-interactive${buildFirebaseScopeFlags()}`;
+      } else if (ecosystem.cloud.activeProvider === 'vercel') {
+        autoDeployStage = 'npx -y vercel --yes';
+      } else if (ecosystem.cloud.activeProvider === 'netlify') {
+        autoDeployStage = `${buildPrefix}npx -y netlify-cli deploy`;
+      }
+    }
+    if (!autoDeployProd) {
+      if (resolvedCloud.prodService) {
+        autoDeployProd = buildCloudRunDeployCmd(resolvedCloud.prodService);
+      } else if (ecosystem.cloud.firebase.hasHosting) {
+        autoDeployProd = `${buildPrefix}npx -y firebase-tools deploy --only hosting --non-interactive${buildFirebaseScopeFlags()}`;
+      } else if (ecosystem.cloud.activeProvider === 'vercel') {
+        autoDeployProd = 'npx -y vercel --prod --yes';
+      } else if (ecosystem.cloud.activeProvider === 'netlify') {
+        autoDeployProd = `${buildPrefix}npx -y netlify-cli deploy --prod`;
+      } else if (ecosystem.cloud.activeProvider === 'cloudflare') {
+        autoDeployProd = `${buildPrefix}npx -y wrangler deploy`;
+      } else if (ecosystem.cloud.activeProvider === 'fly') {
+        autoDeployProd = 'fly deploy';
+      }
+    }
   };
 
   // Auto-detect Gate Commands (Lint, Typecheck, Tests, Playwright E2E, Staging & Cloud Deploy)
@@ -1185,16 +1333,13 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
       autoStageE2e = autoE2eTest;
     }
 
-    // 4. Staging & Production Deploy (Scripts first, then Firebase Hosting zero-config channels!)
+    // 4. Staging & Production Deploy (Scripts first, then linked Cloud Run / Firebase / Vercel / Netlify / Cloudflare / Fly!)
     if (scripts['deploy:stage']) {
       autoDeployStage = formatRunScript(pm, 'deploy:stage');
     } else if (scripts['deploy:staging']) {
       autoDeployStage = formatRunScript(pm, 'deploy:staging');
     } else if (scripts['deploy:preview']) {
       autoDeployStage = formatRunScript(pm, 'deploy:preview');
-    } else if (ecosystem.cloud.firebase.hasHosting) {
-      const fbStage = `npx -y firebase-tools hosting:channel:deploy preview --non-interactive${buildFirebaseScopeFlags()}`;
-      autoDeployStage = scripts.build ? `${formatRunScript(pm, 'build')} && ${fbStage}` : fbStage;
     }
 
     if (scripts['deploy:stage:fast']) {
@@ -1211,32 +1356,39 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
       autoDeployProd = formatRunScript(pm, 'deploy:production');
     } else if (scripts.deploy) {
       autoDeployProd = formatRunScript(pm, 'deploy');
-    } else if (ecosystem.cloud.firebase.hasHosting) {
-      const fbProd = `npx -y firebase-tools deploy --only hosting --non-interactive${buildFirebaseScopeFlags()}`;
-      autoDeployProd = scripts.build ? `${formatRunScript(pm, 'build')} && ${fbProd}` : fbProd;
     }
+
+    applyProviderDeployFallbacks(Boolean(scripts.build));
 
     if (scripts['rollback:prod']) {
       autoRollbackProd = formatRunScript(pm, 'rollback:prod');
     } else if (scripts.rollback) {
       autoRollbackProd = formatRunScript(pm, 'rollback');
     }
+  } else if (framework === 'deno') {
+    autoFastCheck = 'deno check .';
+    autoFullVerify = 'deno test';
+    applyProviderDeployFallbacks(false);
+  } else if (framework === 'rails') {
+    autoFastCheck = 'bundle exec rubocop';
+    autoFullVerify = 'bundle exec rspec';
+    applyProviderDeployFallbacks(false);
   } else if (framework === 'python') {
     autoFastCheck = ecosystem.hasRuff
       ? 'ruff check . && python3 -m compileall -q .'
       : 'python3 -m compileall -q .';
     autoFullVerify = 'pytest';
+    applyProviderDeployFallbacks(false);
   } else if (framework === 'go') {
     autoFastCheck = 'go vet ./...';
     autoFullVerify = 'go test ./... && go build ./...';
+    applyProviderDeployFallbacks(false);
   } else if (framework === 'rust') {
     autoFastCheck = 'cargo check';
     autoFullVerify = 'cargo test && cargo build';
-  } else if (ecosystem.cloud.firebase.hasHosting) {
-    // Even a static HTML site with firebase.json gets instant Firebase Hosting Preview & Prod!
-    const fbFlags = buildFirebaseScopeFlags();
-    autoDeployStage = `npx -y firebase-tools hosting:channel:deploy preview --non-interactive${fbFlags}`;
-    autoDeployProd = `npx -y firebase-tools deploy --only hosting --non-interactive${fbFlags}`;
+    applyProviderDeployFallbacks(false);
+  } else {
+    applyProviderDeployFallbacks(false);
   }
 
   const inferredStageUrl = inferUrlFromScripts(

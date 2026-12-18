@@ -191,6 +191,9 @@ export interface GitSnapshot {
   behindCount: number;
   headCommit: string;
   remoteUrl: string;
+  remoteHostType?: 'github' | 'gitlab' | 'bitbucket' | 'generic' | 'none';
+  remoteWebUrl?: string;
+  remotePrUrl?: string;
   upstreamUrl: string;
   isFork: boolean;
   ghInstalled: boolean;
@@ -221,6 +224,7 @@ export interface EnvDoctorReport {
   envFilesFound: string[];
   primaryEnvFileUri?: string | null;
   scanSubdir?: string;
+  additionalEnvDirs?: string[];
   detectedKeyCount?: number;
   requiredCount: number;
   configuredCount: number;

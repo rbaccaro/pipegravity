@@ -453,4 +453,104 @@ describe('Framework & Stack Auto-Detection (100% Agnostic)', () => {
     const rawCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     expect(rawCfg.$schema).toBeUndefined();
   });
+
+  it('auto-generates Cloud Run, Vercel, Netlify, Cloudflare & Fly deploy commands and detects monorepos, Rails, Deno, multi-host Git & multi-stack ports', async () => {
+    const { detectGitRemoteHost } = await import('../src/server/git-ops.mjs');
+    const { buildPreviewCommandForPort } = await import('../src/server/platform.mjs');
+    const { runEnvDoctor } = await import('../src/server/env-doctor.mjs');
+
+    // 1. Linked Cloud Run stageService / prodService auto-generates isolated deploy commands
+    const wsCr = makeTempDir('cloudrun-auto');
+    fs.writeFileSync(path.join(wsCr, 'package.json'), JSON.stringify({ name: 'cr-app', scripts: { dev: 'vite' } }));
+    const crStack = detectWorkspaceStack(wsCr, {
+      cloud: {
+        gcpAccount: 'dev@example.com',
+        gcpProjectId: 'demo-proj',
+        gcpRegion: 'europe-west1',
+        stageService: 'web-stage',
+        prodService: 'web-prod',
+      },
+    });
+    expect(crStack.gates.deployStage).toBe(
+      'gcloud run deploy web-stage --source . --project=demo-proj --region=europe-west1 --account=dev@example.com --quiet',
+    );
+    expect(crStack.gates.deployProd).toBe(
+      'gcloud run deploy web-prod --source . --project=demo-proj --region=europe-west1 --account=dev@example.com --quiet',
+    );
+
+    // 2. Vercel, Netlify, Cloudflare & Fly zero-config deploy commands
+    const wsVercel = makeTempDir('vercel-auto');
+    fs.writeFileSync(path.join(wsVercel, 'vercel.json'), '{}');
+    fs.writeFileSync(path.join(wsVercel, 'package.json'), JSON.stringify({ name: 'v-app', scripts: { dev: 'next dev' }, dependencies: { next: '15.0.0' } }));
+    const vStack = detectWorkspaceStack(wsVercel);
+    expect(vStack.gates.deployStage).toBe('npx -y vercel --yes');
+    expect(vStack.gates.deployProd).toBe('npx -y vercel --prod --yes');
+
+    const wsFly = makeTempDir('fly-auto');
+    fs.writeFileSync(path.join(wsFly, 'fly.toml'), 'app = "demo"\n');
+    expect(detectWorkspaceStack(wsFly).gates.deployProd).toBe('fly deploy');
+
+    // 3. Monorepo frontend subdir auto-detection + multi-subdir Env Doctor awareness
+    const wsMono = makeTempDir('mono-auto');
+    fs.mkdirSync(path.join(wsMono, 'apps', 'web'), { recursive: true });
+    fs.mkdirSync(path.join(wsMono, 'apps', 'api'), { recursive: true });
+    fs.writeFileSync(path.join(wsMono, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n');
+    fs.writeFileSync(
+      path.join(wsMono, 'apps', 'web', 'package.json'),
+      JSON.stringify({ name: '@mono/web', scripts: { dev: 'vite' }, devDependencies: { vite: '6.0.0' } }),
+    );
+    fs.writeFileSync(path.join(wsMono, 'apps', 'web', '.env.example'), 'VITE_API_URL=http://localhost:8000\n');
+    fs.writeFileSync(path.join(wsMono, 'apps', 'api', '.env.example'), 'DATABASE_URL=\n');
+    const monoStack = detectWorkspaceStack(wsMono);
+    expect(monoStack.framework).toBe('vite');
+    expect(monoStack.devCommand).toBe('pnpm --dir apps/web run dev');
+    const envDoc = runEnvDoctor(wsMono);
+    expect(envDoc.additionalEnvDirs).toHaveLength(1);
+
+    // 4. Ruby on Rails & Deno stack auto-detection
+    const wsRails = makeTempDir('rails-auto');
+    fs.mkdirSync(path.join(wsRails, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(wsRails, 'Gemfile'), 'gem "rails"\n');
+    fs.writeFileSync(path.join(wsRails, 'bin', 'rails'), '#!/usr/bin/env ruby\n');
+    const railsStack = detectWorkspaceStack(wsRails);
+    expect(railsStack.framework).toBe('rails');
+    expect(railsStack.devCommand).toBe('bin/rails server -p 3000');
+
+    const wsDeno = makeTempDir('deno-auto');
+    fs.writeFileSync(path.join(wsDeno, 'deno.json'), '{}');
+    const denoStack = detectWorkspaceStack(wsDeno);
+    expect(denoStack.framework).toBe('deno');
+    expect(denoStack.devCommand).toBe('deno task dev');
+
+    // 5. Multi-host Git remote detection (GitHub, GitLab, Bitbucket, generic)
+    expect(detectGitRemoteHost('git@gitlab.com:acme/portal.git', 'feat/ui')).toEqual({
+      hostType: 'gitlab',
+      webBaseUrl: 'https://gitlab.com/acme/portal',
+      prCreateUrl: 'https://gitlab.com/acme/portal/-/merge_requests/new?merge_request[source_branch]=feat%2Fui',
+    });
+    expect(detectGitRemoteHost('https://bitbucket.org/acme/site.git', 'main').hostType).toBe('bitbucket');
+    expect(detectGitRemoteHost('https://git.internal.org/team/app.git', 'main').hostType).toBe('generic');
+    expect(
+      detectGitRemoteHost('https://x-access-token:secretPat99@git.internal.org/team/app.git', 'main'),
+    ).toEqual({
+      hostType: 'generic',
+      webBaseUrl: 'https://git.internal.org/team/app',
+      prCreateUrl: '',
+    });
+
+    // 6. Multi-stack port rewriting (Nuxt, Python Django/Streamlit/http.server, PHP, Rails)
+    expect(buildPreviewCommandForPort('npx nuxi dev', 'nuxt', 3401, 3000).command).toBe('npx nuxi dev --port 3401');
+    expect(buildPreviewCommandForPort('python3 manage.py runserver 127.0.0.1:8000', 'python', 3402, 8000).command).toBe(
+      'python3 manage.py runserver 127.0.0.1:3402',
+    );
+    expect(buildPreviewCommandForPort('streamlit run app.py --server.port 8501', 'python', 3403, 8501).command).toBe(
+      'streamlit run app.py --server.port 3403',
+    );
+    expect(buildPreviewCommandForPort('php -S 127.0.0.1:8000', 'php', 3404, 8000).command).toBe(
+      'php -S 127.0.0.1:3404',
+    );
+    expect(buildPreviewCommandForPort('bin/rails server -p 3000', 'rails', 3405, 3000).command).toBe(
+      'bin/rails server -p 3405',
+    );
+  });
 });

@@ -43,6 +43,15 @@ function isInsideRoot(rootDir, candidatePath) {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+function isRealPathInsideRoot(realRootDir, candidatePath) {
+  try {
+    const realCandidate = fs.realpathSync(candidatePath);
+    return isInsideRoot(realRootDir, realCandidate);
+  } catch {
+    return false;
+  }
+}
+
 function resolveRequestedFile(rootDir, rawUrlPath, acceptHeader = '') {
   let decodedPath = '/';
   try {
@@ -57,15 +66,29 @@ function resolveRequestedFile(rootDir, rawUrlPath, acceptHeader = '') {
     return { status: 403, filePath: null };
   }
 
+  let realRootDir = rootDir;
+  try {
+    realRootDir = fs.realpathSync(rootDir);
+  } catch {
+    realRootDir = path.resolve(rootDir);
+  }
+
   try {
     if (fs.existsSync(candidate)) {
+      if (!isRealPathInsideRoot(realRootDir, candidate)) {
+        return { status: 403, filePath: null };
+      }
       const stat = fs.statSync(candidate);
       if (stat.isFile()) {
         return { status: 200, filePath: candidate };
       }
       if (stat.isDirectory()) {
         const dirIndex = path.join(candidate, 'index.html');
-        if (fs.existsSync(dirIndex) && fs.statSync(dirIndex).isFile()) {
+        if (
+          fs.existsSync(dirIndex) &&
+          isRealPathInsideRoot(realRootDir, dirIndex) &&
+          fs.statSync(dirIndex).isFile()
+        ) {
           return { status: 200, filePath: dirIndex };
         }
       }
@@ -77,6 +100,7 @@ function resolveRequestedFile(rootDir, rawUrlPath, acceptHeader = '') {
       if (
         isInsideRoot(rootDir, htmlVariant) &&
         fs.existsSync(htmlVariant) &&
+        isRealPathInsideRoot(realRootDir, htmlVariant) &&
         fs.statSync(htmlVariant).isFile()
       ) {
         return { status: 200, filePath: htmlVariant };
@@ -87,6 +111,7 @@ function resolveRequestedFile(rootDir, rawUrlPath, acceptHeader = '') {
       if (
         acceptHeader.includes('text/html') &&
         fs.existsSync(rootIndex) &&
+        isRealPathInsideRoot(realRootDir, rootIndex) &&
         fs.statSync(rootIndex).isFile()
       ) {
         return { status: 200, filePath: rootIndex };

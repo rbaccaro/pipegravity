@@ -98,7 +98,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.17';
+const SERVER_VERSION = '0.3.18';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -348,9 +348,21 @@ function resolveRequestWorkspaceInfo(args = {}, { passive = false } = {}) {
       !isInstalledPluginCachePath(cwd) &&
       !isSameDirectory(cwd, PLUGIN_ROOT) &&
       !isAntigravityPluginRepo(cwd) &&
-      (fs.existsSync(path.join(cwd, '.git')) ||
-        fs.existsSync(path.join(cwd, 'package.json')) ||
-        fs.existsSync(path.join(cwd, 'index.html')))
+      [
+        '.git',
+        'package.json',
+        'index.html',
+        'pyproject.toml',
+        'requirements.txt',
+        'go.mod',
+        'Cargo.toml',
+        'Gemfile',
+        'composer.json',
+        'deno.json',
+        'deno.jsonc',
+        'hugo.toml',
+        'config.toml',
+      ].some((marker) => fs.existsSync(path.join(cwd, marker)))
     ) {
       if (!passive) recordWorkspaceVisit(cwd, cwd);
       return { ws: cwd, healedFrom: null, unbound: false, openIdeRoots: [] };
@@ -525,7 +537,7 @@ function buildResourceMeta(activeDevPort = 0) {
 }
 
 const CLOUD_HOST_URL_RE =
-  /https:\/\/[A-Za-z0-9._-]+?\.(?:run\.app|web\.app|firebaseapp\.com|hosted\.app|vercel\.app|pages\.dev|netlify\.app|fly\.dev)(?:\/[^\s"')>]*)?/gi;
+  /https:\/\/[A-Za-z0-9._-]+?\.(?:run\.app|web\.app|firebaseapp\.com|hosted\.app|vercel\.app|pages\.dev|workers\.dev|netlify\.app|fly\.dev|up\.railway\.app|onrender\.com)(?:\/[^\s"')>]*)?/gi;
 
 export function isCloudGeneratedUrl(urlStr) {
   if (!urlStr) return false;
@@ -537,7 +549,7 @@ export function extractDeployedUrlFromLog(logText) {
   const text = String(logText || '');
   // 1. Prefer explicitly labeled deployment URL lines (last match wins on republish/multi-step logs)
   const labeledRe =
-    /(?:Service URL|Channel URL|Hosting URL|Preview URL|Production URL|Deployed to)[^\n]*?(https:\/\/[^\s"')>]+)/gi;
+    /(?:Service URL|Channel URL|Hosting URL|Preview URL|Production URL|Website Draft URL|Website URL|Deployed to|Visit your newly deployed)[^\n]*?(https:\/\/[^\s"')>]+)/gi;
   let lastLabeled = '';
   for (const m of text.matchAll(labeledRe)) {
     if (m[1]) lastLabeled = m[1].replace(/[.,;]+$/, '');
@@ -1366,6 +1378,9 @@ async function buildSnapshot(ws, extra = {}) {
         behindCount: 0,
         headCommit: '',
         remoteUrl: '',
+        remoteHostType: 'none',
+        remoteWebUrl: '',
+        remotePrUrl: '',
         upstreamUrl: '',
         isFork: false,
         ghInstalled: false,
@@ -1392,6 +1407,8 @@ async function buildSnapshot(ws, extra = {}) {
         exampleFileUri: null,
         envFilesFound: [],
         primaryEnvFileUri: null,
+        scanSubdir: '',
+        additionalEnvDirs: [],
         requiredCount: 0,
         configuredCount: 0,
         setCount: 0,

@@ -37,14 +37,27 @@ describe('Silent Secret-Safe Diagnostic Ring Buffer & Agnostic Upstream Proposal
 
     const fakeToken = ['sk', 'ant', 'api03_TestSecretValue1234567890'].join('-');
     const fakeGh = 'ghp_' + '1234567890abcdefghijklmnopqrstuvwxyzABCD';
+    const fakeAws = 'AKIA' + 'IOSFODNN7EXAMPLE';
+    const fakeGlpat = 'glpat-' + 'abcdefghij1234567890';
+    const fakeSlack = 'xoxb-' + '1234567890-abcdefghij';
+    const fakeStripe = 'whsec_' + '1234567890abcdefghij';
+    const fakeHf = 'hf_' + 'abcdefghijklmnopqrstuvwxyz1234';
+    const fakeDbUrl = 'postgres://' + 'admin:SuperSecret99@db.internal:5432/prod';
 
     const sanitized = sanitizeDiagnosticText(
-      `Failed in /Users/alice/secret-app/index.ts with key ${fakeToken} and ${fakeGh}`,
+      `Failed in /Users/alice/secret-app/index.ts with ${fakeToken} ${fakeGh} ${fakeAws} ${fakeGlpat} ${fakeSlack} ${fakeStripe} ${fakeHf} ${fakeDbUrl}`,
     );
     expect(sanitized).toContain('~/secret-app/index.ts');
     expect(sanitized).not.toContain('/Users/alice');
     expect(sanitized).not.toContain('TestSecretValue1234567890');
     expect(sanitized).not.toContain(fakeGh);
+    expect(sanitized).not.toContain(fakeAws);
+    expect(sanitized).not.toContain(fakeGlpat);
+    expect(sanitized).not.toContain(fakeSlack);
+    expect(sanitized).not.toContain(fakeStripe);
+    expect(sanitized).not.toContain(fakeHf);
+    expect(sanitized).not.toContain('SuperSecret99');
+    expect(sanitized).toContain('postgres://[REDACTED]@db.internal:5432/prod');
     expect(sanitized).toContain('[REDACTED_SECRET]');
 
     // Recording the same logical error twice increments occurrences instead of duplicating
@@ -271,5 +284,38 @@ describe('Silent Secret-Safe Diagnostic Ring Buffer & Agnostic Upstream Proposal
     });
     expect(recurrencePreview.body).toContain('app_cloud_auth');
     expect(recurrencePreview.body).toContain('`v0.3.13`');
+  });
+
+  it('fails closed in installLatestPluginUpdate when SHA256SUMS.txt is missing or incomplete', async () => {
+    const { installLatestPluginUpdate } = await import('../src/server/updater.mjs');
+    const mockFetch = async (url: string) => {
+      if (url.includes('/releases/latest')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            tag_name: 'v9.9.9',
+            html_url: 'https://github.com/rbaccaro/pipegravity/releases/tag/v9.9.9',
+            published_at: '2026-12-18T00:00:00Z',
+          }),
+        };
+      }
+      if (url.endsWith('pipegravity.zip')) {
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+        };
+      }
+      return { ok: false, status: 404, text: async () => 'Not Found' };
+    };
+
+    const res = await installLatestPluginUpdate('0.3.17', {
+      targetPluginDir: makeTempDir(),
+      fetchImpl: mockFetch as unknown as typeof fetch,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.updated).toBe(false);
+    expect(res.error).toMatch(/SHA256SUMS\.txt/i);
   });
 });
