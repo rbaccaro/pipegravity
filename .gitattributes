@@ -4,3 +4,4 @@
 *.jpg binary
 *.webp binary
 *.zip binary
+ui/app.html linguist-generated=true
