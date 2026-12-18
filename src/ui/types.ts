@@ -81,6 +81,8 @@ export interface CloudAuthResult {
   ok: boolean;
   status?: 'idle' | 'pending' | 'completed' | 'failed' | 'cancelled';
   loginId?: string;
+  authUrl?: string;
+  revokedAccount?: string;
   gcloudInstalled: boolean;
   accounts?: CloudAccountItem[];
   projects?: CloudProjectItem[];

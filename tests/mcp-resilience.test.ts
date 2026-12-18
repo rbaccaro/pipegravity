@@ -17,7 +17,9 @@ import {
 } from '../src/ui/mcp-resilience';
 import {
   cancelGcloudLogin,
+  extractGcloudAuthUrl,
   getGcloudLoginStatus,
+  revokeGcloudAccount,
   startGcloudLogin,
 } from '../src/server/cloud-integrations.mjs';
 import { installLatestPluginUpdate } from '../src/server/updater.mjs';
@@ -386,5 +388,77 @@ describe('MCP Timeout & Transport Resilience (-32001 / -32000 / gRPC 4 deadline_
       await new Promise((r) => setTimeout(r, 100));
     }
     expect(finalStatus).toBe('passed');
+  });
+
+  it('captures OAuth sign-in authUrl during background gcloud login and revokes old Google accounts cleanly', async () => {
+    const sampleUrl =
+      'https://accounts.google.com/o/oauth2/auth?response_type=code&client_id=test123&redirect_uri=http%3A%2F%2Flocalhost%3A8085%2F';
+    expect(
+      extractGcloudAuthUrl(`Your browser has been opened to visit:\n\n    ${sampleUrl}\n`),
+    ).toBe(sampleUrl);
+    expect(extractGcloudAuthUrl('no url here')).toBe('');
+
+    // Rejects invalid email formats cleanly before spawning gcloud
+    const badRevoke = await revokeGcloudAccount('--flag-injection');
+    expect(badRevoke.ok).toBe(false);
+    expect(badRevoke.error).toContain('valid Google account email');
+
+    const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-mock-gcloud-41-'));
+    tempDirs.push(binDir);
+    const stateFile = path.join(binDir, 'accounts.json');
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify([
+        { account: 'keep@example.edu', status: 'ACTIVE' },
+        { account: 'old@gmail.com', status: '' },
+      ]),
+    );
+
+    const mockBin = path.join(binDir, process.platform === 'win32' ? 'gcloud.cmd' : 'gcloud');
+    const mockScript = [
+      '#!/usr/bin/env node',
+      `const fs = require('node:fs');`,
+      `const stateFile = ${JSON.stringify(stateFile)};`,
+      `const args = process.argv.slice(2);`,
+      `if (args[0] === 'auth' && args[1] === 'list') {`,
+      `  process.stdout.write(fs.readFileSync(stateFile, 'utf8'));`,
+      `  process.exit(0);`,
+      `}`,
+      `if (args[0] === 'auth' && args[1] === 'revoke') {`,
+      `  const target = args[2];`,
+      `  const list = JSON.parse(fs.readFileSync(stateFile, 'utf8')).filter((a) => a.account !== target);`,
+      `  fs.writeFileSync(stateFile, JSON.stringify(list));`,
+      `  process.stderr.write('Revoked credentials for [' + target + ']\\n');`,
+      `  process.exit(0);`,
+      `}`,
+      `if (args[0] === 'auth' && args[1] === 'login') {`,
+      `  process.stderr.write('Your browser has been opened to visit:\\n\\n    ${sampleUrl}\\n');`,
+      `  setTimeout(() => process.exit(0), 3000);`,
+      `}`,
+    ].join('\n');
+
+    if (process.platform === 'win32') {
+      const jsFile = path.join(binDir, 'gcloud.js');
+      fs.writeFileSync(jsFile, mockScript);
+      fs.writeFileSync(mockBin, `@echo off\r\n"${process.execPath}" "${jsFile}" %*\r\n`);
+    } else {
+      fs.writeFileSync(mockBin, mockScript, { mode: 0o755 });
+    }
+
+    // 1. Background login captures authUrl for Copy Sign-In Link
+    const started = await startGcloudLogin('', { gcloudBin: mockBin, earlySettleMs: 300 });
+    expect(started.status).toBe('pending');
+    expect(started.authUrl).toBe(sampleUrl);
+    const polled = await getGcloudLoginStatus({ loginId: started.loginId });
+    expect(polled.authUrl).toBe(sampleUrl);
+    await cancelGcloudLogin();
+
+    // 2. Revoking old@gmail.com removes it and returns remaining accounts
+    const revoked = await revokeGcloudAccount('old@gmail.com', { gcloudBin: mockBin });
+    expect(revoked.ok).toBe(true);
+    expect(revoked.revokedAccount).toBe('old@gmail.com');
+    expect((revoked.accounts || []).map((a: { account: string }) => a.account)).toEqual([
+      'keep@example.edu',
+    ]);
   });
 });

@@ -27,7 +27,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.13' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.14' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -221,6 +221,9 @@ let cloudAccountsLoaded = false;
 let cloudAccountsLoading = false;
 let cloudLoginInFlight = false;
 let cloudLoginPollToken = 0;
+let cloudLoginAuthUrl = '';
+let confirmRevokeCloudAccount = '';
+let cloudRevokeInFlight = false;
 let cloudProjectsLoading = false;
 let cloudCreateProjectInFlight = false;
 let showCreateGcpProject = false;
@@ -320,7 +323,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.13 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.14 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -2657,6 +2660,7 @@ async function applyCompletedCloudLoginResult(data: CloudAuthResult, fallbackAcc
 async function cancelCloudLogin() {
   cloudLoginPollToken += 1;
   cloudLoginInFlight = false;
+  cloudLoginAuthUrl = '';
   cloudAuthError = '';
   refreshActiveCloudViews();
   try {
@@ -2667,10 +2671,58 @@ async function cancelCloudLogin() {
   showToast('Cancelled Google Cloud sign-in.');
 }
 
+async function revokeCloudAccount(account: string) {
+  const clean = String(account || '').trim();
+  if (!clean || cloudRevokeInFlight) return;
+  cloudRevokeInFlight = true;
+  confirmRevokeCloudAccount = '';
+  cloudAuthError = '';
+  refreshActiveCloudViews();
+  try {
+    const res = await callAppTool('app_cloud_auth', {
+      action: 'revoke_account',
+      account: clean,
+    });
+    const data = (res.structuredContent as { cloudAuthResult?: CloudAuthResult } | undefined)
+      ?.cloudAuthResult;
+    if (data) {
+      cloudGcloudInstalled = data.gcloudInstalled !== false;
+      if (Array.isArray(data.accounts)) {
+        cloudAccounts = data.accounts;
+        cloudAccountsLoaded = true;
+      }
+      if (data.ok) {
+        delete cloudProjectsByAccount[clean];
+        const d = ensureSettingsDraft();
+        if (d && d.gcpAccount === clean) {
+          d.gcpAccount = '';
+          d.gcpProjectId = '';
+          await saveCloudIdentityOnly('', '', d.gcpRegion || '', { silent: true });
+        }
+        showToast(data.message || `Removed ${clean} from local Google Cloud accounts.`);
+      } else {
+        cloudAuthError = data.error || `Could not remove ${clean}.`;
+        showToast(cloudAuthError);
+      }
+    }
+  } catch (err) {
+    cloudAuthError = formatMcpErrorForToast(
+      err,
+      err instanceof Error ? err.message : `Could not remove ${clean}.`,
+    );
+    showToast(cloudAuthError);
+  } finally {
+    cloudRevokeInFlight = false;
+    refreshActiveCloudViews();
+  }
+}
+
 async function triggerCloudLogin(account = '') {
   if (cloudLoginInFlight) return;
   const myToken = ++cloudLoginPollToken;
   cloudLoginInFlight = true;
+  cloudLoginAuthUrl = '';
+  confirmRevokeCloudAccount = '';
   cloudAuthError = '';
   refreshActiveCloudViews();
   showToast('Opening Google sign-in in your browser…');
@@ -2696,6 +2748,9 @@ async function triggerCloudLogin(account = '') {
       cloudAccounts = data.accounts;
       cloudAccountsLoaded = true;
     }
+    if (data.authUrl) {
+      cloudLoginAuthUrl = data.authUrl;
+    }
 
     if (data.status !== 'pending') {
       await applyCompletedCloudLoginResult(data, account);
@@ -2705,7 +2760,7 @@ async function triggerCloudLogin(account = '') {
     const loginId = data.loginId || '';
     showToast(
       data.message ||
-        'Complete Google sign-in in your browser — PipeGravity will connect automatically.',
+        'Complete Google sign-in in your browser — or copy the sign-in link for a clean browser profile.',
     );
     refreshActiveCloudViews();
 
@@ -2723,6 +2778,10 @@ async function triggerCloudLogin(account = '') {
       const pollData = (
         pollRes.structuredContent as { cloudAuthResult?: CloudAuthResult } | undefined
       )?.cloudAuthResult;
+      if (pollData?.authUrl && pollData.authUrl !== cloudLoginAuthUrl) {
+        cloudLoginAuthUrl = pollData.authUrl;
+        refreshActiveCloudViews();
+      }
       if (!pollData || pollData.status === 'pending') {
         continue;
       }
@@ -2749,6 +2808,7 @@ async function triggerCloudLogin(account = '') {
   } finally {
     if (myToken === cloudLoginPollToken) {
       cloudLoginInFlight = false;
+      cloudLoginAuthUrl = '';
       refreshActiveCloudViews();
     }
   }
@@ -4033,13 +4093,45 @@ function renderSettingsDrawer() {
                     ${cloudLoginInFlight ? 'Signing in…' : cloudReauthRequired ? 'Re-auth' : '+ Add'}
                   </button>
                   ${
-                    cloudLoginInFlight
-                      ? `<button id="btn-cloud-cancel-login" class="pg-btn" type="button" title="Cancel pending browser sign-in">Cancel</button>`
+                    !cloudLoginInFlight && draft.gcpAccount
+                      ? `<button id="btn-cloud-req-revoke" class="pg-btn" ${cloudRevokeInFlight ? 'disabled' : ''} type="button" title="Remove this Google account from local gcloud">Remove</button>`
                       : ''
                   }
                   <button id="btn-cloud-refresh-accounts" class="pg-btn" ${cloudAccountsLoading ? 'disabled' : ''} type="button" title="Refresh signed-in accounts">↻</button>
                 </div>
               </label>
+              ${
+                cloudLoginInFlight
+                  ? `<div class="pg-subcard" style="background:var(--pg-bg-elevated);padding:8px 10px;gap:6px;">
+                       <div class="pg-subtitle" style="font-size:11.5px;">
+                         ${
+                           cloudLoginAuthUrl
+                             ? 'Need a clean or Incognito browser? Copy the sign-in link and paste it there:'
+                             : 'Waiting for Google sign-in in your browser…'
+                         }
+                       </div>
+                       <div class="pg-actions-row">
+                         ${
+                           cloudLoginAuthUrl
+                             ? `<button id="btn-cloud-copy-auth-url" class="pg-btn primary" type="button">${ICONS.copy} Copy Sign-In Link</button>`
+                             : ''
+                         }
+                         <button id="btn-cloud-cancel-login" class="pg-btn" type="button">Cancel</button>
+                       </div>
+                     </div>`
+                  : ''
+              }
+              ${
+                confirmRevokeCloudAccount && confirmRevokeCloudAccount === draft.gcpAccount
+                  ? `<div class="pg-confirm-box">
+                       <span>Remove <strong>${escapeHtml(confirmRevokeCloudAccount)}</strong> from local <code>gcloud</code> accounts?</span>
+                       <div class="pg-actions-row">
+                         <button id="btn-cloud-confirm-revoke" class="pg-btn danger" ${cloudRevokeInFlight ? 'disabled' : ''} type="button">${cloudRevokeInFlight ? 'Removing…' : 'Remove Account'}</button>
+                         <button id="btn-cloud-cancel-revoke" class="pg-btn" type="button">Cancel</button>
+                       </div>
+                     </div>`
+                  : ''
+              }
 
               <label class="pg-field-label">2. Cloud Project
                 <div style="display:flex;gap:6px;align-items:center;">
@@ -4241,8 +4333,31 @@ function renderSettingsDrawer() {
       const targetReauth = cloudReauthRequired ? draft.gcpAccount : '';
       void triggerCloudLogin(targetReauth);
     });
+    document.getElementById('btn-cloud-copy-auth-url')?.addEventListener('click', () => {
+      if (cloudLoginAuthUrl) {
+        void copyTextToClipboard(
+          cloudLoginAuthUrl,
+          'Copied sign-in link — paste it into an Incognito or clean browser window!',
+        );
+      }
+    });
     document.getElementById('btn-cloud-cancel-login')?.addEventListener('click', () => {
       void cancelCloudLogin();
+    });
+    document.getElementById('btn-cloud-req-revoke')?.addEventListener('click', () => {
+      if (draft.gcpAccount) {
+        confirmRevokeCloudAccount = draft.gcpAccount;
+        renderSettingsDrawer();
+      }
+    });
+    document.getElementById('btn-cloud-cancel-revoke')?.addEventListener('click', () => {
+      confirmRevokeCloudAccount = '';
+      renderSettingsDrawer();
+    });
+    document.getElementById('btn-cloud-confirm-revoke')?.addEventListener('click', () => {
+      if (confirmRevokeCloudAccount) {
+        void revokeCloudAccount(confirmRevokeCloudAccount);
+      }
     });
     document.getElementById('btn-cloud-refresh-accounts')?.addEventListener('click', () => {
       void loadCloudAccounts(true);
@@ -4344,7 +4459,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:12px;height:12px;"></span>
           <strong style="font-size:13px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.13</span>
+          <span class="pg-badge">v0.3.14</span>
         </div>
         <div class="pg-actions-row">
           <span class="pg-badge ${hasUpdate ? 'warning' : upd?.checked && upd.ok ? 'success' : ''}">
