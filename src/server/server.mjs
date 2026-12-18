@@ -61,7 +61,7 @@ import {
   restoreCheckpoint,
   saveCheckpoint,
 } from './git-ops.mjs';
-import { inspectOpenSpec } from './openspec.mjs';
+import { inspectOpenSpec, scaffoldOpenSpecWorkspace } from './openspec.mjs';
 import {
   buildPreviewCommandForPort,
   fileUriToPath,
@@ -98,7 +98,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.16';
+const SERVER_VERSION = '0.3.17';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -647,6 +647,14 @@ const CLOUD_CONFIG_SCHEMA = {
     gcpRegion: {
       type: 'string',
       description: 'Workspace Cloud Run region (e.g. "us-west1").',
+    },
+    stageService: {
+      type: 'string',
+      description: 'Optional linked Cloud Run service name for Staging (preserves external custom domains).',
+    },
+    prodService: {
+      type: 'string',
+      description: 'Optional linked Cloud Run service name for Production (preserves external custom domains).',
     },
   },
   additionalProperties: false,
@@ -1339,7 +1347,10 @@ async function buildSnapshot(ws, extra = {}) {
         dirName: null,
         cliAvailable: false,
         validateCommand: '',
+        hasProjectContext: false,
+        projectContextUri: null,
         specsCount: 0,
+        specs: [],
         activeChanges: [],
       },
       git: {
@@ -1775,6 +1786,12 @@ async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {
               : {}),
             ...(args.cloud.gcpRegion !== undefined
               ? { gcpRegion: String(args.cloud.gcpRegion).trim() }
+              : {}),
+            ...(args.cloud.stageService !== undefined
+              ? { stageService: String(args.cloud.stageService).trim() }
+              : {}),
+            ...(args.cloud.prodService !== undefined
+              ? { prodService: String(args.cloud.prodService).trim() }
               : {}),
           },
         }
@@ -2469,6 +2486,8 @@ async function handleToolCall(name, args = {}) {
         'utf8',
       );
     }
+
+    scaffoldOpenSpecWorkspace(targetDir, rawName);
 
     initGitRepository(targetDir, {
       createGitignore: true,

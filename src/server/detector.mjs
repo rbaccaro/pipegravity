@@ -801,8 +801,16 @@ export function writeProjectConfigFile(workspaceDir, config) {
     gcpAccount: String(config.cloud?.gcpAccount || '').trim() || undefined,
     gcpProjectId: String(config.cloud?.gcpProjectId || '').trim() || undefined,
     gcpRegion: String(config.cloud?.gcpRegion || '').trim() || undefined,
+    stageService: String(config.cloud?.stageService || '').trim() || undefined,
+    prodService: String(config.cloud?.prodService || '').trim() || undefined,
   };
-  const hasCloudCfg = Boolean(cloudCfg.gcpAccount || cloudCfg.gcpProjectId || cloudCfg.gcpRegion);
+  const hasCloudCfg = Boolean(
+    cloudCfg.gcpAccount ||
+      cloudCfg.gcpProjectId ||
+      cloudCfg.gcpRegion ||
+      cloudCfg.stageService ||
+      cloudCfg.prodService,
+  );
   const clean = {
     projectName: String(config.projectName || '').trim() || undefined,
     devCommand: String(config.devCommand || '').trim() || undefined,
@@ -1102,6 +1110,8 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     gcpAccount: String(mergedOverrides.cloud?.gcpAccount ?? '').trim(),
     gcpProjectId: String(mergedOverrides.cloud?.gcpProjectId ?? '').trim(),
     gcpRegion: String(mergedOverrides.cloud?.gcpRegion ?? '').trim(),
+    stageService: String(mergedOverrides.cloud?.stageService ?? '').trim(),
+    prodService: String(mergedOverrides.cloud?.prodService ?? '').trim(),
   };
   const githubAccount = String(mergedOverrides.githubAccount ?? '').trim();
 

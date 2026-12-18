@@ -28,7 +28,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.16' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.17' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -232,9 +232,11 @@ let pendingCloudBind: {
   target: 'stage' | 'prod';
   url: string;
   region: string;
+  serviceName: string;
   reason: 'duplicate' | 'replace';
   existingUrl: string;
 } | null = null;
+let showAllCloudRegions = false;
 let cloudRevokeInFlight = false;
 let cloudProjectsLoading = false;
 let cloudProjectsLoadingAccount = '';
@@ -270,6 +272,8 @@ interface SettingsFormDraft {
   gcpAccount: string;
   gcpProjectId: string;
   gcpRegion: string;
+  stageService: string;
+  prodService: string;
   fastCheck: string;
   fullVerify: string;
   e2eTest: string;
@@ -345,7 +349,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.16 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.17 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -1859,7 +1863,15 @@ function renderPublishPopover() {
       <div class="pg-pub-health-strip">
         <span style="display:inline-flex;align-items:center;gap:6px;font-weight:500;">${ICONS.shield}<span>${snapshot.preview.running ? 'Preview live & clean' : 'Ready'} · Secret-safe</span></span>
         ${ecosystem.cloud.providerLabel && hasAnyCloud ? `<span class="pg-badge success">${escapeHtml(ecosystem.cloud.providerLabel)}</span>` : ''}
-      </div>`
+      </div>
+      ${
+        !snapshot.openspec.initialized && allowMsg
+          ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-radius:8px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:11px;">
+               <span class="pg-subtitle" style="font-size:11px;">No <code>openspec/</code> context yet</span>
+               <button id="pub-init-openspec" class="pg-pub-link-btn" style="font-size:11px;white-space:nowrap;" type="button">${ICONS.sparkles} Initialize OpenSpec Context</button>
+             </div>`
+          : ''
+      }`
     }
 
     ${
@@ -2107,6 +2119,13 @@ function renderPublishPopover() {
 
   pop.querySelector('#pub-start-preview')?.addEventListener('click', () => {
     void startOrTogglePreview('start');
+  });
+  pop.querySelector('#pub-init-openspec')?.addEventListener('click', () => {
+    setPublishPopoverOpen(false);
+    void sendPromptToAgent(
+      `Please initialize OpenSpec context for \`${snapshot?.workspace || ''}\` by creating \`openspec/project.md\` (Purpose, Tech Stack, Architecture Rules, Conventions) plus \`openspec/specs/\` and \`openspec/changes/\` based on the current repository.`,
+      'Asked agent to initialize OpenSpec context.',
+    );
   });
 
   pop.querySelector('#pub-view-errors')?.addEventListener('click', () => {
@@ -2810,36 +2829,54 @@ async function bindDiscoveredCloudResource(
   target: 'stage' | 'prod',
   url: string,
   region = '',
-  opts: { clearOpposite?: boolean } = {},
+  opts: { serviceName?: string; keepExistingUrl?: boolean; clearOpposite?: boolean } = {},
 ) {
   const cleanUrl = normalizeCloudUrl(url);
   const cleanReg = String(region || '').trim();
-  if (!cleanUrl || cloudResourceBindingInFlight) return;
-  cloudResourceBindingInFlight = `${target}::${cleanUrl}`;
+  const cleanSvc = String(opts.serviceName || '').trim();
+  if ((!cleanUrl && !cleanSvc) || cloudResourceBindingInFlight) return;
+  cloudResourceBindingInFlight = `${target}::${cleanUrl || cleanSvc}`;
   pendingCloudBind = null;
   confirmUnbindUrlTarget = '';
   refreshActiveCloudViews();
   try {
     const d = ensureSettingsDraft();
     const currentReg = (d?.gcpRegion || snapshot?.stack.cloud?.gcpRegion || '').trim();
-    const payload: Record<string, unknown> =
-      target === 'stage' ? { stageUrl: cleanUrl } : { prodUrl: cleanUrl };
+    const payload: Record<string, unknown> = {};
+    if (!opts.keepExistingUrl && cleanUrl) {
+      if (target === 'stage') payload.stageUrl = cleanUrl;
+      else payload.prodUrl = cleanUrl;
+    }
     if (opts.clearOpposite) {
       if (target === 'stage') payload.prodUrl = '';
       else payload.stageUrl = '';
     }
+    const cloudPatch: Record<string, string> = {};
     if (cleanReg && !currentReg) {
+      cloudPatch.gcpRegion = cleanReg;
+    }
+    if (cleanSvc) {
+      if (target === 'stage') cloudPatch.stageService = cleanSvc;
+      else cloudPatch.prodService = cleanSvc;
+    }
+    if (opts.clearOpposite) {
+      if (target === 'stage') cloudPatch.prodService = '';
+      else cloudPatch.stageService = '';
+    }
+    if (Object.keys(cloudPatch).length > 0) {
       payload.cloud = {
         gcpAccount: (d?.gcpAccount || snapshot?.stack.cloud?.gcpAccount || '').trim(),
         gcpProjectId: (d?.gcpProjectId || snapshot?.stack.cloud?.gcpProjectId || '').trim(),
-        gcpRegion: cleanReg,
+        gcpRegion: cloudPatch.gcpRegion ?? currentReg,
+        ...(cloudPatch.stageService !== undefined ? { stageService: cloudPatch.stageService } : {}),
+        ...(cloudPatch.prodService !== undefined ? { prodService: cloudPatch.prodService } : {}),
       };
     }
     const res = await callAppTool('app_save_settings', payload);
     if (res.isError) {
       const errMsg =
         (res.content?.[0] as { text?: string } | undefined)?.text ||
-        'Could not bind cloud resource URL.';
+        'Could not link cloud resource.';
       showToast(errMsg);
       return;
     }
@@ -2850,13 +2887,15 @@ async function bindDiscoveredCloudResource(
       ensureSettingsDraft(true);
     }
     const label = target === 'stage' ? 'Staging' : 'Production';
-    showToast(
-      opts.clearOpposite
-        ? `Moved ${formatDisplayHost(cleanUrl)} to ${label} URL.`
-        : `Bound ${formatDisplayHost(cleanUrl)} as ${label} URL.`,
-    );
+    if (opts.keepExistingUrl && cleanSvc) {
+      showToast(`Linked ${cleanSvc} as ${label} while keeping your custom domain.`);
+    } else if (opts.clearOpposite) {
+      showToast(`Moved ${formatDisplayHost(cleanUrl) || cleanSvc} to ${label}.`);
+    } else {
+      showToast(`Linked ${formatDisplayHost(cleanUrl) || cleanSvc} as ${label}.`);
+    }
   } catch (err) {
-    showToast(formatMcpErrorForToast(err, 'Could not bind cloud resource URL.'));
+    showToast(formatMcpErrorForToast(err, 'Could not link cloud resource.'));
   } finally {
     cloudResourceBindingInFlight = '';
     refreshActiveCloudViews();
@@ -2870,10 +2909,13 @@ async function unbindCloudUrl(target: 'stage' | 'prod') {
   pendingCloudBind = null;
   refreshActiveCloudViews();
   try {
-    const payload = target === 'stage' ? { stageUrl: '' } : { prodUrl: '' };
+    const payload: Record<string, unknown> =
+      target === 'stage'
+        ? { stageUrl: '', cloud: { stageService: '' } }
+        : { prodUrl: '', cloud: { prodService: '' } };
     const res = await callAppTool('app_save_settings', payload);
     if (res.isError) {
-      showToast('Could not clear bound URL.');
+      showToast('Could not unlink resource.');
       return;
     }
     if (res.structuredContent) {
@@ -2882,9 +2924,13 @@ async function unbindCloudUrl(target: 'stage' | 'prod') {
       });
       ensureSettingsDraft(true);
     }
-    showToast(target === 'stage' ? 'Unbound Staging URL.' : 'Unbound Production URL.');
+    showToast(
+      target === 'stage'
+        ? 'Unlinked Staging slot (live cloud service untouched).'
+        : 'Unlinked Production slot (live cloud service untouched).',
+    );
   } catch (err) {
-    showToast(formatMcpErrorForToast(err, 'Could not clear bound URL.'));
+    showToast(formatMcpErrorForToast(err, 'Could not unlink resource.'));
   } finally {
     cloudResourceBindingInFlight = '';
     refreshActiveCloudViews();
@@ -2899,6 +2945,7 @@ async function disconnectCloudFromWorkspace(clearUrls = false) {
   showManualGcpProject = false;
   showCreateGcpProject = false;
   showCustomGcpRegion = false;
+  showAllCloudRegions = false;
   cloudReauthRequired = false;
   cloudAuthError = '';
   cloudResourcesError = '';
@@ -2907,6 +2954,8 @@ async function disconnectCloudFromWorkspace(clearUrls = false) {
       gcpAccount: '',
       gcpProjectId: '',
       gcpRegion: '',
+      stageService: '',
+      prodService: '',
     },
   };
   if (clearUrls) {
@@ -3341,6 +3390,8 @@ function ensureSettingsDraft(forceSync = false): SettingsFormDraft | null {
       gcpAccount: s.cloud?.gcpAccount || '',
       gcpProjectId: s.cloud?.gcpProjectId || '',
       gcpRegion: s.cloud?.gcpRegion || '',
+      stageService: s.cloud?.stageService || '',
+      prodService: s.cloud?.prodService || '',
       fastCheck: s.gates.fastCheck,
       fullVerify: s.gates.fullVerify,
       e2eTest: s.gates.e2eTest,
@@ -4130,10 +4181,23 @@ function renderSettingsDrawer() {
                       ? ` · ${ospec.activeChanges.length} active`
                       : ''
                   }`
-                : 'Optional'
+                : 'Context'
             }
           </span>
         </div>
+        ${
+          ospec.initialized
+            ? `<div class="pg-actions-row" style="gap:6px;flex-wrap:wrap;">
+                 ${
+                   ospec.hasProjectContext && ospec.projectContextUri
+                     ? `<button class="pg-file-chip" data-file-uri="${escapeHtml(ospec.projectContextUri)}" type="button" title="Open ${escapeHtml(ospec.dirName || 'openspec')}/project.md in editor">project.md ↗</button>`
+                     : allowMsg
+                       ? `<button id="btn-create-openspec-project-md" class="pg-btn" type="button">${ICONS.sparkles} Create project.md</button>`
+                       : ''
+                 }
+               </div>`
+            : ''
+        }
         ${
           ospec.initialized && ospec.activeChanges.length > 0
             ? ospec.activeChanges
@@ -4162,9 +4226,31 @@ function renderSettingsDrawer() {
                   </div>`;
                 })
                 .join('')
-            : `<div class="pg-subtitle">Break big ideas into a simple step-by-step checklist before Antigravity builds them.</div>`
+            : ospec.initialized
+              ? `<div class="pg-subtitle">No active changes right now. Keep <code>project.md</code> and domain specs in sync as you build.</div>`
+              : `<div class="pg-subtitle">Give Antigravity living project context (<code>openspec/project.md</code>) and step-by-step feature checklists.</div>`
+        }
+        ${
+          ospec.initialized && Array.isArray(ospec.specs) && ospec.specs.length > 0
+            ? `<details class="pg-details" ${ospec.activeChanges.length === 0 ? 'open' : ''} style="margin-top:2px;">
+                 <summary>Domain Specs (${ospec.specs.length})</summary>
+                 <div class="pg-actions-row" style="margin-top:6px;gap:6px;flex-wrap:wrap;">
+                   ${ospec.specs
+                     .map(
+                       (sp) =>
+                         `<button class="pg-file-chip" data-file-uri="${escapeHtml(sp.fileUri)}" type="button" title="${escapeHtml(sp.relPath)}">${escapeHtml(sp.title)} ↗</button>`,
+                     )
+                     .join('')}
+                 </div>
+               </details>`
+            : ''
         }
         <div class="pg-actions-row">
+          ${
+            !ospec.initialized && allowMsg
+              ? `<button id="btn-init-openspec" class="pg-btn primary" type="button">${ICONS.sparkles} Initialize OpenSpec Context</button>`
+              : ''
+          }
           ${allowMsg ? `<button id="btn-new-openspec" class="pg-btn" type="button">${ICONS.sparkles} ${ospec.initialized ? 'Plan New Feature' : 'Plan a Feature'}</button>` : ''}
           ${ospec.initialized && ospec.validateCommand ? `<button class="pg-btn" data-run-step="openspec_validate" ${isRunning ? 'disabled' : ''} type="button">Validate</button>` : ''}
         </div>
@@ -4252,9 +4338,21 @@ function renderSettingsDrawer() {
         );
       });
     });
+    document.getElementById('btn-init-openspec')?.addEventListener('click', () => {
+      void sendPromptToAgent(
+        `Please initialize OpenSpec context for \`${snapshot?.workspace || ''}\` by creating \`openspec/project.md\` (Purpose, Tech Stack, Architecture Rules, Conventions) plus \`openspec/specs/\` and \`openspec/changes/\` based on the current repository.`,
+        'Asked agent to initialize OpenSpec context.',
+      );
+    });
+    document.getElementById('btn-create-openspec-project-md')?.addEventListener('click', () => {
+      void sendPromptToAgent(
+        `Please create \`${ospec.dirName || 'openspec'}/project.md\` in \`${snapshot?.workspace || ''}\` documenting Purpose, Tech Stack, Architecture Rules, and Conventions based on the current repository.`,
+        'Asked agent to create openspec/project.md.',
+      );
+    });
     document.getElementById('btn-new-openspec')?.addEventListener('click', () => {
       void sendPromptToAgent(
-        `Please help me plan a new feature using OpenSpec (\`openspec/\`) in \`${snapshot?.workspace || ''}\`.`,
+        `Please help me plan a new feature using OpenSpec (\`openspec/\`) in \`${snapshot?.workspace || ''}\`. First read \`openspec/project.md\` (or create it if missing) and create a proposal + task checklist under \`openspec/changes/<change-id>/\`.`,
         'Started OpenSpec planning in chat.',
       );
     });
@@ -4316,13 +4414,37 @@ function renderSettingsDrawer() {
         : '';
     const discoveredResources = activeResKey ? cloudResourcesByKey[activeResKey] || null : null;
     const isResourcesLoading = Boolean(activeResKey && cloudResourcesLoadingKey === activeResKey);
+    const activeRegionFilter =
+      activeProvider === 'cloudrun' && draft.gcpRegion && !showAllCloudRegions
+        ? draft.gcpRegion.trim().toLowerCase()
+        : '';
+    const matchesRegion = (r: string) =>
+      !activeRegionFilter || !r || r.trim().toLowerCase() === activeRegionFilter;
+    const visibleServices = discoveredResources
+      ? discoveredResources.services.filter((svc) => matchesRegion(svc.region))
+      : [];
+    const visibleJobs = discoveredResources
+      ? discoveredResources.jobs.filter((job) => matchesRegion(job.region))
+      : [];
+    const visibleSqlInstances = discoveredResources
+      ? discoveredResources.sqlInstances.filter((sql) => matchesRegion(sql.region))
+      : [];
+    const allCloudRunCount = discoveredResources
+      ? discoveredResources.services.length +
+        discoveredResources.jobs.length +
+        discoveredResources.sqlInstances.length
+      : 0;
+    const visibleCloudRunCount =
+      visibleServices.length + visibleJobs.length + visibleSqlInstances.length;
+    const otherRegionCount = Math.max(0, allCloudRunCount - visibleCloudRunCount);
     const scopedDiscoveredCount = discoveredResources
       ? activeProvider === 'firebase'
         ? discoveredResources.hostingSites.length
-        : discoveredResources.services.length +
-          discoveredResources.jobs.length +
-          discoveredResources.sqlInstances.length
+        : visibleCloudRunCount
       : 0;
+    const hasBoundSlot = Boolean(
+      draft.prodUrl || draft.stageUrl || draft.prodService || draft.stageService,
+    );
 
     const accountOptions = Array.from(
       new Set([...cloudAccounts.map((a) => a.account), ...(draft.gcpAccount ? [draft.gcpAccount] : [])]),
@@ -4350,7 +4472,7 @@ function renderSettingsDrawer() {
 
     body.innerHTML = `
       ${
-        draft.prodUrl || draft.stageUrl
+        draft.prodUrl || draft.stageUrl || draft.prodService || draft.stageService
           ? `
         <div class="pg-subcard">
           <div class="pg-card-head">
@@ -4363,31 +4485,31 @@ function renderSettingsDrawer() {
           </div>
           <div class="pg-pub-url-group">
             ${
-              draft.prodUrl
+              draft.prodUrl || draft.prodService
                 ? `<div class="pg-pub-url-row" style="padding:7px 10px;">
                      <div style="min-width:0;flex:1;">
-                       <div class="pg-subtitle" style="font-size:10.5px;">Production</div>
-                       <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;" title="${escapeHtml(draft.prodUrl)}">${escapeHtml(formatDisplayHost(draft.prodUrl))}</strong>
+                       <div class="pg-subtitle" style="font-size:10.5px;">Production${draft.prodService ? ` · <code>${escapeHtml(draft.prodService)}</code>` : ''}</div>
+                       <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;" title="${escapeHtml(draft.prodUrl || draft.prodService)}">${escapeHtml(draft.prodUrl ? formatDisplayHost(draft.prodUrl) : draft.prodService)}</strong>
                      </div>
                      <div class="pg-actions-row" style="flex-shrink:0;">
-                       <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(draft.prodUrl)}" type="button" title="Copy Production URL">${ICONS.copy}</button>
-                       <button class="pg-header-icon-btn" data-ext-url="${escapeHtml(draft.prodUrl)}" type="button" title="Open Production">${ICONS.external}</button>
-                       <button class="pg-header-icon-btn" data-req-unbind-url="prod" type="button" title="Unbind Production URL from this app">×</button>
+                       ${draft.prodUrl ? `<button class="pg-header-icon-btn" data-copy-url="${escapeHtml(draft.prodUrl)}" type="button" title="Copy Production URL">${ICONS.copy}</button>` : ''}
+                       ${draft.prodUrl ? `<button class="pg-header-icon-btn" data-ext-url="${escapeHtml(draft.prodUrl)}" type="button" title="Open Production">${ICONS.external}</button>` : ''}
+                       <button class="pg-header-icon-btn" data-req-unbind-url="prod" type="button" title="Unlink Production from this app (live cloud service untouched)">×</button>
                      </div>
                    </div>`
                 : ''
             }
             ${
-              draft.stageUrl
+              draft.stageUrl || draft.stageService
                 ? `<div class="pg-pub-url-row" style="padding:7px 10px;">
                      <div style="min-width:0;flex:1;">
-                       <div class="pg-subtitle" style="font-size:10.5px;">Preview / Staging</div>
-                       <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;" title="${escapeHtml(draft.stageUrl)}">${escapeHtml(formatDisplayHost(draft.stageUrl))}</strong>
+                       <div class="pg-subtitle" style="font-size:10.5px;">Preview / Staging${draft.stageService ? ` · <code>${escapeHtml(draft.stageService)}</code>` : ''}</div>
+                       <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;" title="${escapeHtml(draft.stageUrl || draft.stageService)}">${escapeHtml(draft.stageUrl ? formatDisplayHost(draft.stageUrl) : draft.stageService)}</strong>
                      </div>
                      <div class="pg-actions-row" style="flex-shrink:0;">
-                       <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(draft.stageUrl)}" type="button" title="Copy Preview URL">${ICONS.copy}</button>
-                       <button class="pg-header-icon-btn" data-ext-url="${escapeHtml(draft.stageUrl)}" type="button" title="Open Preview">${ICONS.external}</button>
-                       <button class="pg-header-icon-btn" data-req-unbind-url="stage" type="button" title="Unbind Staging URL from this app">×</button>
+                       ${draft.stageUrl ? `<button class="pg-header-icon-btn" data-copy-url="${escapeHtml(draft.stageUrl)}" type="button" title="Copy Preview URL">${ICONS.copy}</button>` : ''}
+                       ${draft.stageUrl ? `<button class="pg-header-icon-btn" data-ext-url="${escapeHtml(draft.stageUrl)}" type="button" title="Open Preview">${ICONS.external}</button>` : ''}
+                       <button class="pg-header-icon-btn" data-req-unbind-url="stage" type="button" title="Unlink Staging from this app (live cloud service untouched)">×</button>
                      </div>
                    </div>`
                 : ''
@@ -4397,16 +4519,16 @@ function renderSettingsDrawer() {
               draft.stageUrl &&
               normalizeCloudUrl(draft.prodUrl) === normalizeCloudUrl(draft.stageUrl)
                 ? `<div class="pg-subtitle" style="color:var(--pg-warning);font-size:11px;padding:2px 2px 0;">
-                     Staging and Production currently point to the same URL. Unbind one or pick a separate service below.
+                     Staging and Production currently point to the same URL. Unlink one or pick a separate service below.
                    </div>`
                 : ''
             }
             ${
               confirmUnbindUrlTarget
                 ? `<div class="pg-confirm-box" style="margin-top:4px;">
-                     <span>Unbind <strong>${confirmUnbindUrlTarget === 'prod' ? 'Production' : 'Staging'}</strong> URL from this app? (Your live cloud service stays untouched.)</span>
+                     <span>Unlink <strong>${confirmUnbindUrlTarget === 'prod' ? 'Production' : 'Staging'}</strong> from this app? Your live cloud service stays completely untouched.</span>
                      <div class="pg-actions-row">
-                       <button id="btn-confirm-unbind-url" class="pg-btn danger" type="button">Unbind ${confirmUnbindUrlTarget === 'prod' ? 'Production' : 'Staging'}</button>
+                       <button id="btn-confirm-unbind-url" class="pg-btn danger" type="button">Unlink ${confirmUnbindUrlTarget === 'prod' ? 'Production' : 'Staging'}</button>
                        <button id="btn-cancel-unbind-url" class="pg-btn" type="button">Cancel</button>
                      </div>
                    </div>`
@@ -4637,9 +4759,9 @@ function renderSettingsDrawer() {
 
               ${
                 activeProvider === 'cloudrun'
-                  ? `<label class="pg-field-label">3. Region
+                  ? `<label class="pg-field-label">3. Default Deploy Region
                        <select id="set-gcp-region-select" class="pg-input mono">
-                         <option value="">Select region (default: us-west1)…</option>
+                         <option value="">All regions (default deploy: us-west1)…</option>
                          ${COMMON_GCP_REGIONS.map(
                            (r) => `<option value="${r}" ${r === draft.gcpRegion ? 'selected' : ''}>${r}</option>`,
                          ).join('')}
@@ -4665,8 +4787,8 @@ function renderSettingsDrawer() {
             <div class="pg-actions-row" style="padding-top:2px;">
               ${
                 activeProvider === 'firebase'
-                  ? `<button id="btn-setup-firebase" class="pg-btn primary" style="flex:1;" type="button">${ICONS.sparkles} Set Up Firebase Hosting in Chat</button>`
-                  : `<button id="btn-setup-cloudrun" class="pg-btn primary" style="flex:1;" type="button">${ICONS.sparkles} Set Up Google Cloud Run in Chat</button>`
+                  ? `<button id="btn-setup-firebase" class="pg-btn ${hasBoundSlot ? '' : 'primary'}" style="flex:1;" type="button">${ICONS.sparkles} ${hasBoundSlot ? 'Manage / Add Hosting Site in Chat' : 'Set Up Firebase Hosting in Chat'}</button>`
+                  : `<button id="btn-setup-cloudrun" class="pg-btn ${hasBoundSlot ? '' : 'primary'}" style="flex:1;" type="button">${ICONS.sparkles} ${hasBoundSlot ? 'Manage / Add Another Service in Chat' : 'Set Up Google Cloud Run in Chat'}</button>`
               }
             </div>
             ${
@@ -4689,6 +4811,25 @@ function renderSettingsDrawer() {
                   </div>
                 </div>
                 ${
+                  activeProvider === 'cloudrun' &&
+                  discoveredResources &&
+                  draft.gcpRegion &&
+                  (otherRegionCount > 0 || showAllCloudRegions)
+                    ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;margin-top:-4px;">
+                         <span class="pg-subtitle" style="font-size:11px;">
+                           ${
+                             showAllCloudRegions
+                               ? `Showing all regions (${allCloudRunCount})`
+                               : `Filtered to <code>${escapeHtml(draft.gcpRegion)}</code> · ${otherRegionCount} in other region${otherRegionCount === 1 ? '' : 's'}`
+                           }
+                         </span>
+                         <button id="btn-cloud-toggle-all-regions" class="pg-pub-link-btn" style="font-size:11px;" type="button">
+                           ${showAllCloudRegions ? `Filter to ${escapeHtml(draft.gcpRegion)}` : 'Show all'}
+                         </button>
+                       </div>`
+                    : ''
+                }
+                ${
                   isResourcesLoading
                     ? `<div class="pg-subtitle">${activeProvider === 'firebase' ? `Scanning Firebase Hosting sites in <code>${escapeHtml(draft.gcpProjectId)}</code>…` : `Scanning Cloud Run services, jobs &amp; Cloud SQL in <code>${escapeHtml(draft.gcpProjectId)}</code>…`}</div>`
                     : cloudReauthRequired
@@ -4701,33 +4842,45 @@ function renderSettingsDrawer() {
                       : cloudResourcesError
                         ? `<div class="pg-subtitle" style="color:var(--pg-danger);">${escapeHtml(cloudResourcesError)}</div>`
                         : discoveredResources && scopedDiscoveredCount === 0
-                          ? `<div class="pg-subtitle">${activeProvider === 'firebase' ? `No Firebase Hosting sites found in <code>${escapeHtml(draft.gcpProjectId)}</code> yet.` : `No deployed Cloud Run services, jobs, or Cloud SQL instances found in <code>${escapeHtml(draft.gcpProjectId)}</code> yet.`}</div>`
+                          ? `<div class="pg-subtitle">${activeProvider === 'firebase' ? `No Firebase Hosting sites found in <code>${escapeHtml(draft.gcpProjectId)}</code> yet.` : otherRegionCount > 0 ? `No resources in <code>${escapeHtml(draft.gcpRegion)}</code> (${otherRegionCount} available in other regions).` : `No deployed Cloud Run services, jobs, or Cloud SQL instances found in <code>${escapeHtml(draft.gcpProjectId)}</code> yet.`}</div>`
                           : discoveredResources
                             ? `
                               ${
-                                activeProvider === 'cloudrun' && discoveredResources.services.length > 0
+                                activeProvider === 'cloudrun' && visibleServices.length > 0
                                   ? `<div style="display:flex;flex-direction:column;gap:6px;">
-                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud Run Services (${discoveredResources.services.length})</div>
-                                       ${discoveredResources.services
+                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud Run Services (${visibleServices.length})</div>
+                                       ${visibleServices
                                          .map((svc) => {
-                                           const primaryUrl = normalizeCloudUrl(
-                                             svc.customDomains.length > 0 ? svc.customDomains[0] : svc.url,
+                                           const serviceUrls = Array.from(
+                                             new Set(
+                                               [
+                                                 ...svc.customDomains.map(normalizeCloudUrl),
+                                                 normalizeCloudUrl(svc.url),
+                                               ].filter(Boolean),
+                                             ),
                                            );
+                                           const primaryUrl = serviceUrls[0] || '';
+                                           const normStage = normalizeCloudUrl(draft.stageUrl);
+                                           const normProd = normalizeCloudUrl(draft.prodUrl);
                                            const isStage = Boolean(
-                                             primaryUrl &&
-                                               normalizeCloudUrl(draft.stageUrl) === primaryUrl,
+                                             (draft.stageService && draft.stageService === svc.name) ||
+                                               (normStage && serviceUrls.includes(normStage)),
                                            );
                                            const isProd = Boolean(
-                                             primaryUrl &&
-                                               normalizeCloudUrl(draft.prodUrl) === primaryUrl,
+                                             (draft.prodService && draft.prodService === svc.name) ||
+                                               (normProd && serviceUrls.includes(normProd)),
                                            );
+                                           const openUrl =
+                                             (isProd && normProd) ||
+                                             (isStage && normStage) ||
+                                             primaryUrl;
                                            return `<div class="pg-pub-url-row" style="flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px;">
                                              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;">
                                                <div style="min-width:0;flex:1;">
                                                  <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;" title="${escapeHtml(svc.name)}">${escapeHtml(svc.name)}</strong>
                                                  ${
                                                    primaryUrl
-                                                     ? `<div class="pg-subtitle mono" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(primaryUrl)}">${escapeHtml(formatDisplayHost(primaryUrl))}</div>`
+                                                     ? `<div class="pg-subtitle mono" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(serviceUrls.join(' · '))}">${escapeHtml(formatDisplayHost(primaryUrl))}${svc.customDomains.length > 1 ? ` (+${svc.customDomains.length - 1})` : ''}</div>`
                                                      : ''
                                                  }
                                                </div>
@@ -4736,9 +4889,9 @@ function renderSettingsDrawer() {
                                              ${
                                                primaryUrl
                                                  ? `<div class="pg-actions-row" style="gap:5px;flex-wrap:wrap;">
-                                                      <button class="pg-btn ${isStage ? 'primary' : ''}" data-bind-cloud-target="stage" data-bind-cloud-url="${escapeHtml(primaryUrl)}" data-bind-cloud-region="${escapeHtml(svc.region)}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isStage ? 'Click to unbind Staging URL' : 'Bind as Staging URL'}">${isStage ? 'Staging ✓' : 'Use as Staging'}</button>
-                                                      <button class="pg-btn ${isProd ? 'primary' : ''}" data-bind-cloud-target="prod" data-bind-cloud-url="${escapeHtml(primaryUrl)}" data-bind-cloud-region="${escapeHtml(svc.region)}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isProd ? 'Click to unbind Production URL' : 'Bind as Production URL'}">${isProd ? 'Production ✓' : 'Use as Production'}</button>
-                                                      <button class="pg-btn" data-ext-url="${escapeHtml(primaryUrl)}" type="button" title="Open live URL">Open ↗</button>
+                                                      <button class="pg-btn ${isStage ? 'primary' : ''}" data-bind-cloud-target="stage" data-bind-cloud-url="${escapeHtml(primaryUrl)}" data-bind-cloud-service="${escapeHtml(svc.name)}" data-bind-cloud-region="${escapeHtml(svc.region)}" data-bind-cloud-is-bound="${isStage ? '1' : '0'}" data-bind-cloud-opposite-bound="${isProd ? '1' : '0'}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isStage ? 'Click to unlink Staging (live service untouched)' : 'Link as Staging'}">${isStage ? 'Staging ✓' : 'Use as Staging'}</button>
+                                                      <button class="pg-btn ${isProd ? 'primary' : ''}" data-bind-cloud-target="prod" data-bind-cloud-url="${escapeHtml(primaryUrl)}" data-bind-cloud-service="${escapeHtml(svc.name)}" data-bind-cloud-region="${escapeHtml(svc.region)}" data-bind-cloud-is-bound="${isProd ? '1' : '0'}" data-bind-cloud-opposite-bound="${isStage ? '1' : '0'}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isProd ? 'Click to unlink Production (live service untouched)' : 'Link as Production'}">${isProd ? 'Production ✓' : 'Use as Production'}</button>
+                                                      <button class="pg-btn" data-ext-url="${escapeHtml(openUrl)}" type="button" title="Open live URL">Open ↗</button>
                                                     </div>`
                                                  : ''
                                              }
@@ -4770,8 +4923,8 @@ function renderSettingsDrawer() {
                                                <span class="pg-badge" style="flex-shrink:0;">Hosting</span>
                                              </div>
                                              <div class="pg-actions-row" style="gap:5px;flex-wrap:wrap;">
-                                               <button class="pg-btn ${isStage ? 'primary' : ''}" data-bind-cloud-target="stage" data-bind-cloud-url="${escapeHtml(siteUrl)}" data-bind-cloud-region="" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isStage ? 'Click to unbind Staging URL' : 'Bind as Staging URL'}">${isStage ? 'Staging ✓' : 'Use as Staging'}</button>
-                                               <button class="pg-btn ${isProd ? 'primary' : ''}" data-bind-cloud-target="prod" data-bind-cloud-url="${escapeHtml(siteUrl)}" data-bind-cloud-region="" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isProd ? 'Click to unbind Production URL' : 'Bind as Production URL'}">${isProd ? 'Production ✓' : 'Use as Production'}</button>
+                                               <button class="pg-btn ${isStage ? 'primary' : ''}" data-bind-cloud-target="stage" data-bind-cloud-url="${escapeHtml(siteUrl)}" data-bind-cloud-service="" data-bind-cloud-region="" data-bind-cloud-is-bound="${isStage ? '1' : '0'}" data-bind-cloud-opposite-bound="${isProd ? '1' : '0'}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isStage ? 'Click to unlink Staging (live site untouched)' : 'Link as Staging'}">${isStage ? 'Staging ✓' : 'Use as Staging'}</button>
+                                               <button class="pg-btn ${isProd ? 'primary' : ''}" data-bind-cloud-target="prod" data-bind-cloud-url="${escapeHtml(siteUrl)}" data-bind-cloud-service="" data-bind-cloud-region="" data-bind-cloud-is-bound="${isProd ? '1' : '0'}" data-bind-cloud-opposite-bound="${isStage ? '1' : '0'}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isProd ? 'Click to unlink Production (live site untouched)' : 'Link as Production'}">${isProd ? 'Production ✓' : 'Use as Production'}</button>
                                                <button class="pg-btn" data-ext-url="${escapeHtml(siteUrl)}" type="button" title="Open live URL">Open ↗</button>
                                              </div>
                                            </div>`;
@@ -4781,10 +4934,10 @@ function renderSettingsDrawer() {
                                   : ''
                               }
                               ${
-                                activeProvider === 'cloudrun' && discoveredResources.jobs.length > 0
+                                activeProvider === 'cloudrun' && visibleJobs.length > 0
                                   ? `<div style="display:flex;flex-direction:column;gap:4px;">
-                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud Run Jobs (${discoveredResources.jobs.length})</div>
-                                       ${discoveredResources.jobs
+                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud Run Jobs (${visibleJobs.length})</div>
+                                       ${visibleJobs
                                          .map(
                                            (job) => `<div class="pg-pub-url-row" style="padding:6px 10px;">
                                              <div style="min-width:0;flex:1;">
@@ -4799,10 +4952,10 @@ function renderSettingsDrawer() {
                                   : ''
                               }
                               ${
-                                activeProvider === 'cloudrun' && discoveredResources.sqlInstances.length > 0
+                                activeProvider === 'cloudrun' && visibleSqlInstances.length > 0
                                   ? `<div style="display:flex;flex-direction:column;gap:4px;">
-                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud SQL Instances (${discoveredResources.sqlInstances.length})</div>
-                                       ${discoveredResources.sqlInstances
+                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud SQL Instances (${visibleSqlInstances.length})</div>
+                                       ${visibleSqlInstances
                                          .map(
                                            (sql) => `<div class="pg-pub-url-row" style="padding:6px 10px;">
                                              <div style="min-width:0;flex:1;">
@@ -4824,17 +4977,24 @@ function renderSettingsDrawer() {
                     ? `<div class="pg-confirm-box">
                          ${
                            pendingCloudBind.reason === 'duplicate'
-                             ? `<span><strong>${escapeHtml(formatDisplayHost(pendingCloudBind.url))}</strong> is already bound as <strong>${pendingCloudBind.target === 'prod' ? 'Staging' : 'Production'}</strong>. Move it to <strong>${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</strong> (recommended), or use the same URL for both?</span>
+                             ? `<span><strong>${escapeHtml(pendingCloudBind.serviceName || formatDisplayHost(pendingCloudBind.url))}</strong> is already linked as <strong>${pendingCloudBind.target === 'prod' ? 'Staging' : 'Production'}</strong>. Move it to <strong>${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</strong> (recommended), or use it for both?</span>
                                 <div class="pg-actions-row">
                                   <button id="btn-cloud-bind-move" class="pg-btn primary" type="button">Move to ${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</button>
                                   <button id="btn-cloud-bind-both" class="pg-btn" type="button">Use for Both</button>
                                   <button id="btn-cloud-bind-cancel" class="pg-btn" type="button">Cancel</button>
                                 </div>`
-                             : `<span>Replace current <strong>${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</strong> (<code>${escapeHtml(formatDisplayHost(pendingCloudBind.existingUrl))}</code>) with <code>${escapeHtml(formatDisplayHost(pendingCloudBind.url))}</code>?</span>
-                                <div class="pg-actions-row">
-                                  <button id="btn-cloud-bind-confirm" class="pg-btn ${pendingCloudBind.target === 'prod' ? 'danger' : 'primary'}" type="button">Replace ${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</button>
-                                  <button id="btn-cloud-bind-cancel" class="pg-btn" type="button">Cancel</button>
-                                </div>`
+                             : pendingCloudBind.serviceName
+                               ? `<span><strong>${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</strong> currently uses <code>${escapeHtml(formatDisplayHost(pendingCloudBind.existingUrl))}</code>. Link <code>${escapeHtml(pendingCloudBind.serviceName)}</code> while keeping that custom domain, or replace the URL?</span>
+                                  <div class="pg-actions-row" style="flex-wrap:wrap;">
+                                    <button id="btn-cloud-bind-keep-url" class="pg-btn primary" type="button">Link service &amp; keep ${escapeHtml(formatDisplayHost(pendingCloudBind.existingUrl))}</button>
+                                    <button id="btn-cloud-bind-confirm" class="pg-btn" type="button">Replace URL with ${escapeHtml(formatDisplayHost(pendingCloudBind.url))}</button>
+                                    <button id="btn-cloud-bind-cancel" class="pg-btn" type="button">Cancel</button>
+                                  </div>`
+                               : `<span>Replace current <strong>${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</strong> (<code>${escapeHtml(formatDisplayHost(pendingCloudBind.existingUrl))}</code>) with <code>${escapeHtml(formatDisplayHost(pendingCloudBind.url))}</code>?</span>
+                                  <div class="pg-actions-row">
+                                    <button id="btn-cloud-bind-confirm" class="pg-btn ${pendingCloudBind.target === 'prod' ? 'danger' : 'primary'}" type="button">Replace ${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</button>
+                                    <button id="btn-cloud-bind-cancel" class="pg-btn" type="button">Cancel</button>
+                                  </div>`
                          }
                        </div>`
                     : ''
@@ -4977,6 +5137,7 @@ function renderSettingsDrawer() {
         return;
       }
       showCustomGcpRegion = false;
+      showAllCloudRegions = false;
       draft.gcpRegion = regSel.value.trim();
       void saveCloudIdentityOnly(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion);
     });
@@ -5091,13 +5252,20 @@ function renderSettingsDrawer() {
     document.getElementById('btn-cloud-resources-reauth')?.addEventListener('click', () => {
       void triggerCloudLogin(draft.gcpAccount);
     });
+    document.getElementById('btn-cloud-toggle-all-regions')?.addEventListener('click', () => {
+      showAllCloudRegions = !showAllCloudRegions;
+      renderSettingsDrawer();
+    });
     body.querySelectorAll('[data-bind-cloud-target]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const el = btn as HTMLElement;
         const target = el.dataset.bindCloudTarget === 'prod' ? 'prod' : 'stage';
         const url = normalizeCloudUrl(el.dataset.bindCloudUrl || '');
         const region = el.dataset.bindCloudRegion || '';
-        if (!url) return;
+        const serviceName = (el.dataset.bindCloudService || '').trim();
+        const isAlreadyBound = el.dataset.bindCloudIsBound === '1';
+        const isOppositeBound = el.dataset.bindCloudOppositeBound === '1';
+        if (!url && !serviceName) return;
 
         const currentTargetUrl = normalizeCloudUrl(
           target === 'prod' ? draft.prodUrl : draft.stageUrl,
@@ -5106,8 +5274,8 @@ function renderSettingsDrawer() {
           target === 'prod' ? draft.stageUrl : draft.prodUrl,
         );
 
-        // Clicking an already-bound button toggles unbind safely
-        if (currentTargetUrl === url) {
+        // Clicking an already-linked slot unlinks it safely (live service untouched)
+        if (isAlreadyBound) {
           if (target === 'prod') {
             confirmUnbindUrlTarget = 'prod';
             pendingCloudBind = null;
@@ -5119,25 +5287,27 @@ function renderSettingsDrawer() {
         }
 
         // Guard 1: Prevent accidental duplicate Staging === Production
-        if (oppositeTargetUrl && oppositeTargetUrl === url) {
+        if (isOppositeBound || (oppositeTargetUrl && oppositeTargetUrl === url)) {
           pendingCloudBind = {
             target,
             url,
             region,
+            serviceName,
             reason: 'duplicate',
-            existingUrl: oppositeTargetUrl,
+            existingUrl: oppositeTargetUrl || url,
           };
           confirmUnbindUrlTarget = '';
           renderSettingsDrawer();
           return;
         }
 
-        // Guard 2: Confirm before overwriting a different existing URL
+        // Guard 2: Confirm before overwriting a different existing URL (and offer keep-custom-domain for Cloud Run services)
         if (currentTargetUrl && currentTargetUrl !== url) {
           pendingCloudBind = {
             target,
             url,
             region,
+            serviceName,
             reason: 'replace',
             existingUrl: currentTargetUrl,
           };
@@ -5146,25 +5316,37 @@ function renderSettingsDrawer() {
           return;
         }
 
-        void bindDiscoveredCloudResource(target, url, region);
+        void bindDiscoveredCloudResource(target, url, region, { serviceName });
       });
+    });
+    document.getElementById('btn-cloud-bind-keep-url')?.addEventListener('click', () => {
+      if (pendingCloudBind) {
+        const { target, url, region, serviceName } = pendingCloudBind;
+        void bindDiscoveredCloudResource(target, url, region, {
+          serviceName,
+          keepExistingUrl: true,
+        });
+      }
     });
     document.getElementById('btn-cloud-bind-move')?.addEventListener('click', () => {
       if (pendingCloudBind) {
-        const { target, url, region } = pendingCloudBind;
-        void bindDiscoveredCloudResource(target, url, region, { clearOpposite: true });
+        const { target, url, region, serviceName } = pendingCloudBind;
+        void bindDiscoveredCloudResource(target, url, region, {
+          serviceName,
+          clearOpposite: true,
+        });
       }
     });
     document.getElementById('btn-cloud-bind-both')?.addEventListener('click', () => {
       if (pendingCloudBind) {
-        const { target, url, region } = pendingCloudBind;
-        void bindDiscoveredCloudResource(target, url, region);
+        const { target, url, region, serviceName } = pendingCloudBind;
+        void bindDiscoveredCloudResource(target, url, region, { serviceName });
       }
     });
     document.getElementById('btn-cloud-bind-confirm')?.addEventListener('click', () => {
       if (pendingCloudBind) {
-        const { target, url, region } = pendingCloudBind;
-        void bindDiscoveredCloudResource(target, url, region);
+        const { target, url, region, serviceName } = pendingCloudBind;
+        void bindDiscoveredCloudResource(target, url, region, { serviceName });
       }
     });
     document.getElementById('btn-cloud-bind-cancel')?.addEventListener('click', () => {
@@ -5233,7 +5415,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:12px;height:12px;"></span>
           <strong style="font-size:13px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.16</span>
+          <span class="pg-badge">v0.3.17</span>
         </div>
         <div class="pg-actions-row">
           <span class="pg-badge ${hasUpdate ? 'warning' : upd?.checked && upd.ok ? 'success' : ''}">
@@ -5641,6 +5823,7 @@ function resetPreviewStateForWorkspaceSwitch(nextWs: string) {
   showCreateGcpProject = false;
   showManualGcpProject = false;
   showCustomGcpRegion = false;
+  showAllCloudRegions = false;
   newGcpProjectIdDraft = '';
   cloudAuthError = '';
   cloudResourcesError = '';

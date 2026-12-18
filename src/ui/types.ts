@@ -51,12 +51,22 @@ export interface OpenSpecChangeItem {
   tasksUri: string | null;
 }
 
+export interface OpenSpecDomainSpecItem {
+  id: string;
+  title: string;
+  fileUri: string;
+  relPath: string;
+}
+
 export interface OpenSpecSnapshot {
   initialized: boolean;
   dirName: string | null;
   cliAvailable: boolean;
   validateCommand: string;
+  hasProjectContext: boolean;
+  projectContextUri: string | null;
   specsCount: number;
+  specs: OpenSpecDomainSpecItem[];
   activeChanges: OpenSpecChangeItem[];
 }
 
@@ -64,6 +74,8 @@ export interface WorkspaceCloudConfig {
   gcpAccount: string;
   gcpProjectId: string;
   gcpRegion: string;
+  stageService?: string;
+  prodService?: string;
 }
 
 export interface CloudAccountItem {
