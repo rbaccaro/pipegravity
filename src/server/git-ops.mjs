@@ -351,8 +351,24 @@ function readGitAuthorIdentity(workspaceDir) {
   };
 }
 
+function sameCanonicalDir(a, b) {
+  if (!a || !b) return false;
+  const resolveCanon = (p) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  const ca = resolveCanon(a);
+  const cb = resolveCanon(b);
+  return process.platform === 'win32' ? ca.toLowerCase() === cb.toLowerCase() : ca === cb;
+}
+
 /**
  * Reads current Git & GitHub collaboration state for `workspaceDir`.
+ * Only treats `workspaceDir` as a Git repository when `git rev-parse --show-toplevel`
+ * matches `workspaceDir` itself—never inheriting an ancestor parent repository.
  */
 export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
   const gh = checkGhStatus();
@@ -371,8 +387,9 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
   const changedFiles = [];
 
   try {
-    const rev = runGit(workspaceDir, ['rev-parse', '--is-inside-work-tree'], 3000);
-    isRepo = rev.status === 0 && rev.stdout.trim() === 'true';
+    const topRes = runGit(workspaceDir, ['rev-parse', '--show-toplevel'], 3000);
+    const topDir = topRes.status === 0 ? topRes.stdout.trim() : '';
+    isRepo = Boolean(topDir && sameCanonicalDir(topDir, workspaceDir));
     if (!isRepo) {
       return {
         isRepo: false,
@@ -434,7 +451,7 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
       defaultBranch = 'master';
     }
 
-    const s = runGit(workspaceDir, ['status', '--porcelain'], 5000);
+    const s = runGit(workspaceDir, ['status', '--porcelain', '-uall'], 5000);
     if (s.status === 0 && s.stdout) {
       const lines = s.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
       dirtyCount = lines.length;
@@ -710,7 +727,7 @@ export function saveCheckpoint(workspaceDir, message = '') {
     return { ok: false, error: 'Working tree is already clean — nothing to checkpoint.' };
   }
 
-  const add = runGit(workspaceDir, ['add', '-A']);
+  const add = runGit(workspaceDir, ['add', '-A', '--', '.']);
   if (add.status !== 0) {
     return { ok: false, error: add.stderr || 'git add failed.' };
   }
@@ -852,8 +869,8 @@ export async function executeGitSync(
     const commitMsg =
       String(rawCommitMessage || '').trim() ||
       `chore: sync ${snap.branch} via PipeGravity`;
-    log(`$ git add -A\n`);
-    const addRes = await runProcessAsync('git', ['add', '-A'], {
+    log(`$ git add -A -- .\n`);
+    const addRes = await runProcessAsync('git', ['add', '-A', '--', '.'], {
       cwd: workspaceDir,
       timeoutMs: 15000,
       log,
@@ -880,7 +897,7 @@ export async function executeGitSync(
   }
 
   if (!snap.remoteUrl) {
-    log('Note: No `origin` remote configured yet. Saved commit locally (use "Publish to GitHub" to connect a remote).\n');
+    log('Note: No `origin` remote configured yet. Saved commit locally (use "Create GitHub Repo" or "Connect Git URL" to connect a remote).\n');
     return { ok: true, exitCode: 0 };
   }
 

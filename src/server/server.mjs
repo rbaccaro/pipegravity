@@ -88,7 +88,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.9';
+const SERVER_VERSION = '0.3.10';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -1803,10 +1803,11 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
         session.currentRun.status = status;
         session.currentRun.finishedAt = finishedAt;
         session.currentRun.exitCode = syncRes.exitCode;
-        session.currentRun.logTail = `${session.currentRun.logTail}\n[${status.toUpperCase()} · ${(
-          (finishedAt - startedAt) /
-          1000
-        ).toFixed(1)}s]\n`.slice(-28000);
+        const elapsedMs = Math.max(0, finishedAt - startedAt);
+        const elapsedLabel = elapsedMs < 100 ? '<0.1s' : `${(elapsedMs / 1000).toFixed(1)}s`;
+        session.currentRun.logTail = `${session.currentRun.logTail}\n[${status.toUpperCase()} · ${elapsedLabel}]\n`.slice(
+          -28000,
+        );
 
         setWorkspaceStepRecord(ws, def.recordKey, {
           status,
@@ -2510,6 +2511,19 @@ async function handleToolCall(name, args = {}) {
             baseBranch: args.baseBranch || stack.baseBranch,
             githubAccount: args.githubAccount || stack.githubAccount,
           });
+    if (
+      collabResult.ok &&
+      (args.action === 'connect_remote' || args.action === 'publish_repo')
+    ) {
+      const session = getOrCreateWorkspaceSession(ws);
+      if (
+        session.currentRun &&
+        session.currentRun.step === 'git_sync' &&
+        session.currentRun.status !== 'running'
+      ) {
+        session.currentRun = null;
+      }
+    }
     const snap = await buildSnapshot(ws, { collabResult });
     return {
       isError: !collabResult.ok,

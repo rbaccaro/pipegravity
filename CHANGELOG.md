@@ -4,6 +4,20 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.10] - 2026-12-17
+
+### Fixed (Community Issues #28, #29, #30, #31)
+
+- **Nested Git Repo Safety (#28, `src/server/git-ops.mjs`):** `readGitSnapshot()` now compares `git rev-parse --show-toplevel` against the workspace's canonical path so a subfolder inside a parent Git repo is never mistaken for its own repo, and scopes `git add -A -- .` strictly to the workspace.
+- **Global Sidebar Project Creation Guidance (#29, `src/ui/app.ts`):** When creating a project from the full-page sidebar (without an active chat conversation), shows a clear next-step tip telling the user to open the folder as an Antigravity Project to chat with the agent about it.
+- **Selection Bar Clarity & Auto-Clear (#30, `src/ui/app.ts`):** Reworded `"Selected for next message"` to `"Attached to chat"` and auto-clears the bar on route navigation or preview reload.
+- **Checks, History & Chat Prompt Polish (#31, `src/server/git-ops.mjs`, `src/server/server.mjs`, `src/ui/app.ts`):**
+  - OpenSpec badge now shows `0 specs · N change(s)` when active changes exist.
+  - Added a `"Sent ✓"` debounce on `Build Tasks` to prevent accidental double-sends.
+  - Switched `git status --porcelain` to `-uall` so untracked directories report exact file counts.
+  - Appended `(Reply in the user's conversation language.)` to agent prompts so non-English conversations keep their language.
+  - Updated Save & Sync no-remote hint to match `"Create GitHub Repo"`, formatted sub-100ms run durations as `<0.1s`, and cleared stale `git_sync` logs once a remote is connected.
+
 ## [0.3.9] - 2026-12-17
 
 ### Improved
