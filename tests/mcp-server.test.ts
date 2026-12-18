@@ -1142,9 +1142,28 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(logB).not.toContain('researcher@ucr.edu');
     expect(logB).not.toContain('ucr-lab-prod');
 
+    // Verify app_list_gcloud_resources MCP handler resolves workspace cleanly with zero ReferenceError
+    const resCall = await client.request('tools/call', {
+      name: 'app_list_gcloud_resources',
+      arguments: {
+        workspacePath: wsB,
+        account: '',
+        projectId: '',
+      },
+    });
+    expect((resCall.result as { isError: boolean }).isError).toBe(false);
+    const resPayload = (
+      resCall.result as {
+        structuredContent: { cloudResourcesResult: { ok: boolean; error?: string } };
+      }
+    ).structuredContent.cloudResourcesResult;
+    expect(resPayload.ok).toBe(false);
+    expect(resPayload.error).toMatch(/Select a valid Google account/i);
+
     // Verify bundled UI contains multi-account cloud picker hooks
     const uiHtml = fs.readFileSync(path.join(REPO_ROOT, 'ui', 'app.html'), 'utf8');
     expect(uiHtml).toContain('app_cloud_auth');
+    expect(uiHtml).toContain('app_list_gcloud_resources');
     expect(uiHtml).toContain('Google Cloud Account');
     expect(uiHtml).toContain('Add or re-authenticate a Google account');
   });

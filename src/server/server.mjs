@@ -98,7 +98,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.15';
+const SERVER_VERSION = '0.3.16';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -2663,7 +2663,7 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'app_list_gcloud_resources') {
     const wsInfo = resolveRequestWorkspaceInfo(args, { passive: true });
-    const wsPath = !wsInfo.unbound && wsInfo.ws ? wsInfo.ws : '';
+    const wsPath = !wsInfo.unbound && isValidDirectory(wsInfo.ws) ? wsInfo.ws : '';
     const savedCloud = wsPath
       ? detectWorkspaceStack(wsPath, getWorkspaceOverrides(wsPath)).cloud || {}
       : {};
