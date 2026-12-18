@@ -41,7 +41,10 @@
             </form>
           </div>
 
-          <button id="btn-inspect" class="pg-header-icon-btn" type="button" title="Select any UI element to edit in chat" aria-label="Select Element"></button>
+          <button id="btn-inspect" class="pg-header-icon-btn pg-inspect-btn" type="button" title="Select any UI element to edit in chat" aria-label="Select Element">
+            <span id="inspect-icon-slot" class="pg-icon-inline"></span>
+            <span class="pg-inspect-label">Select</span>
+          </button>
           <button id="btn-popout" class="pg-header-icon-btn" type="button" title="Open preview in browser" aria-label="Open in browser"></button>
         </div>
 
@@ -58,6 +61,11 @@
 
       <main id="main-content" class="pg-main">
         <section id="panel-preview" class="pg-panel active" role="region" aria-label="Live Preview">
+          <div id="global-mode-tip" class="pg-width-tip">
+            <span>💡 <strong>Full-page preview mode:</strong> Open PipeGravity from any chat's <strong>+</strong> Side Pane to build and edit with AI side-by-side.</span>
+            <button id="btn-dismiss-global-tip" class="pg-pill-btn" type="button">Got it ×</button>
+          </div>
+
           <div id="width-tip-bar" class="pg-width-tip">
             <span>↔ <strong>Tip:</strong> Drag the left divider to <strong>50%+ width</strong> — or click <strong>Maximize (⤢)</strong> above for a full-screen canvas with floating chat.</span>
             <button id="btn-dismiss-width-tip" class="pg-pill-btn" type="button">Got it ×</button>
@@ -108,16 +116,16 @@
         <div class="pg-drawer-head">
           <div class="pg-drawer-head-text">
             <div class="pg-drawer-title">Settings</div>
-            <div id="drawer-settings-subtitle" class="pg-drawer-tagline">Folder, preview server &amp; .env</div>
+            <div id="drawer-settings-subtitle" class="pg-drawer-tagline">App folder, live preview &amp; API keys</div>
           </div>
           <button id="btn-close-settings" class="pg-header-icon-btn" type="button" aria-label="Close"></button>
         </div>
         <div class="pg-drawer-tabs pg-scope-tabs" role="tablist" aria-label="Settings scopes">
-          <button id="scope-tab-project" class="pg-drawer-tab active" role="tab" aria-selected="true" data-settings-scope="project" type="button">Project</button>
+          <button id="scope-tab-general" class="pg-drawer-tab active" role="tab" aria-selected="true" data-settings-scope="general" type="button">General</button>
           <button id="scope-tab-github" class="pg-drawer-tab" role="tab" aria-selected="false" data-settings-scope="github" type="button">GitHub</button>
-          <button id="scope-tab-checks" class="pg-drawer-tab" role="tab" aria-selected="false" data-settings-scope="checks" type="button">Checks</button>
-          <button id="scope-tab-cloud" class="pg-drawer-tab" role="tab" aria-selected="false" data-settings-scope="cloud" type="button">Cloud</button>
-          <button id="scope-tab-about" class="pg-drawer-tab" role="tab" aria-selected="false" data-settings-scope="about" type="button">About</button>
+          <button id="scope-tab-hosting" class="pg-drawer-tab" role="tab" aria-selected="false" data-settings-scope="hosting" type="button">Hosting</button>
+          <button id="scope-tab-quality" class="pg-drawer-tab" role="tab" aria-selected="false" data-settings-scope="quality" type="button">Quality</button>
+          <button id="scope-tab-help" class="pg-drawer-tab" role="tab" aria-selected="false" data-settings-scope="help" type="button">Help</button>
         </div>
         <div id="drawer-settings-body" class="pg-drawer-body"></div>
       </aside>
