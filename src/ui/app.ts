@@ -28,7 +28,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.19' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.20' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -348,7 +348,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.19 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.20 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -3606,6 +3606,13 @@ function renderSettingsDrawer() {
           <button id="pop-btn-new-project" class="pg-btn" type="button">${ICONS.plus} New App</button>
           <button id="btn-reveal-folder" class="pg-file-chip" type="button">Reveal Folder ↗</button>
         </div>
+        <details class="pg-details" style="margin-top:2px;">
+          <summary>Rename App</summary>
+          <div class="pg-actions-row" style="gap:6px;">
+            <input id="set-project" class="pg-input" style="flex:1;" type="text" value="${escapeHtml(draft.projectName)}" aria-label="App Name" />
+            <button id="btn-save-app-name" class="pg-btn primary" type="button">Save</button>
+          </div>
+        </details>
       </div>
 
       <div class="pg-subcard">
@@ -3628,14 +3635,8 @@ function renderSettingsDrawer() {
             : ''
         }
         <details class="pg-details" style="margin-top:2px;">
-          <summary>Advanced Server &amp; Folder Config</summary>
+          <summary>Advanced Server Config</summary>
           <div class="pg-field-grid">
-            <label class="pg-field-label">Project Folder Path
-              <input id="set-workspace" class="pg-input mono" type="text" value="${escapeHtml(draft.workspace)}" />
-            </label>
-            <label class="pg-field-label">App Name
-              <input id="set-project" class="pg-input" type="text" value="${escapeHtml(draft.projectName)}" />
-            </label>
             <label class="pg-field-label">Start Command
               <input id="set-dev-cmd" class="pg-input mono" type="text" value="${escapeHtml(draft.devCommand)}" />
             </label>
@@ -3799,6 +3800,7 @@ function renderSettingsDrawer() {
       if (s.configFileUri) void openWorkspaceFile(s.configFileUri);
     });
 
+    document.getElementById('btn-save-app-name')?.addEventListener('click', () => void saveSettings(false));
     document.getElementById('btn-save-settings')?.addEventListener('click', () => void saveSettings(false));
     document.getElementById('btn-export-config')?.addEventListener('click', () => void saveSettings(true));
     document.getElementById('btn-reset-settings')?.addEventListener('click', async () => {
@@ -4426,6 +4428,7 @@ function renderSettingsDrawer() {
         'Asked agent to add Playwright E2E test.',
       );
     });
+    document.getElementById('btn-save-app-name')?.addEventListener('click', () => void saveSettings(false));
     document.getElementById('btn-save-settings')?.addEventListener('click', () => void saveSettings(false));
     return;
   }
@@ -5437,6 +5440,7 @@ function renderSettingsDrawer() {
         'Asked agent to set up Google Cloud Run.',
       );
     });
+    document.getElementById('btn-save-app-name')?.addEventListener('click', () => void saveSettings(false));
     document.getElementById('btn-save-settings')?.addEventListener('click', () => void saveSettings(false));
     document.getElementById('btn-export-config')?.addEventListener('click', () => void saveSettings(true));
     return;
@@ -5479,7 +5483,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:12px;height:12px;"></span>
           <strong style="font-size:13px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.19</span>
+          <span class="pg-badge">v0.3.20</span>
         </div>
         <div class="pg-actions-row">
           <span class="pg-badge ${hasUpdate ? 'warning' : upd?.checked && upd.ok ? 'success' : ''}">
