@@ -1,18 +1,48 @@
-# PipeGravity
+# PipeGravity — Visual Builder Side-by-Side Your Chat for Google Antigravity
 
-**License:** [GNU AGPLv3](./LICENSE) · **Node.js:** `>= 20` · **Format:** [Antigravity MCP App](https://github.com/modelcontextprotocol/ext-apps) · **Runtime Deps:** [`0`](#architecture--security)
+**PipeGravity** puts a live visual builder right side-by-side your chat in **Google Antigravity**, with zero-jargon, friendly onboarding so anyone can go from idea to live preview in seconds—no technical setup or terminal required. Never build blind: preview, tweak, and verify every screen and interaction before you publish.
 
-**PipeGravity** (`pipegravity`) is an open-source (**GNU AGPLv3**), cross-platform (macOS, Linux, Windows), and zero-runtime-dependency **MCP App plugin** for **Google Antigravity**.
+<!-- Visual-First Demo Slot: replace or pair with a short looping GIF in docs/images/ anytime -->
+![PipeGravity split-screen chat, live visual preview, and Settings drawer](docs/images/pipegravity-preview.png)
 
-Built to make Antigravity welcoming for **non-technical builders, designers, founders**, and **open-source engineering teams** alike, PipeGravity gives you a calm **`Preview` + `Publish`** workspace beside your chat — seamlessly connecting **Live HMR Preview**, **Visual Element Selection**, **OpenSpec**, **Lint & TypeScript**, **Playwright Browser E2E**, **GitHub**, and **Google Cloud / Firebase** with **zero `node_modules` at runtime** and **zero Settings setup**.
+## Up and Running in 10 Seconds (No Coding Required)
 
-> **100% free forever — no account, no subscription, no fees from us:** PipeGravity is community open-source software (AGPLv3) that runs locally on your machine using your existing Antigravity plan, GitHub, and cloud accounts — saving an estimated **~$300–$1,000/year** compared to paying for a separate hosted visual-builder subscription, while burning zero AI quota on previewing, checks, PRs, or deploys.
+- **Option 1 (One-Click):** [⚡ Open in Antigravity](antigravity://plugin/pipegravity?marketplace=antigravity-plugins-partners)
+- **Option 2 (Visual Install):** Open Antigravity → `Customizations` → `Plugins` → `+ Install from URL` and paste `https://github.com/rbaccaro/pipegravity`.
+- **Simple 3-Step First Run:**
+  1. Click the **PipeGravity** plugin icon (in the Side Pane `+` menu or Left Sidebar).
+  2. Describe your idea in plain English in chat.
+  3. Watch your live preview appear side-by-side—click any element to tweak it, then publish when it looks right.
 
-![PipeGravity live preview, Antigravity chat integration, and Settings drawer](docs/images/pipegravity-preview.png)
+<details>
+<summary>Developer CLI Install</summary>
+
+```bash
+agy plugin install https://github.com/rbaccaro/pipegravity
+```
+
+</details>
 
 ---
 
-## Why Builders Use PipeGravity in Antigravity
+## Stop Building Blind: Preview Before You Publish
+
+- **Visual Builder Side-by-Side Your Chat:** Watch your app take shape right next to your conversation—no switching tabs, no jumping to a separate browser, no guesswork.
+- **Preview Before You Publish:** Visually inspect layouts, styling, and interactive flows in real time before pushing anything live.
+- **Made for Everyone (Zero Technical Setup):** Guided, friendly onboarding with no terminal commands, config files, or environment headaches to get started.
+- **Friendly & Ready to Ship:** When the preview looks right, your real project is already sitting in your workspace—no messy exports or lock-in.
+
+> **100% free forever — no account, no subscription, no fees from us:** PipeGravity is community open-source software (AGPLv3) that runs locally on your machine using your existing Antigravity plan, GitHub, and cloud accounts — saving an estimated **~$300–$1,000/year** compared to paying for a separate hosted visual-builder subscription, while burning zero AI quota on previewing, checks, PRs, or deploys.
+
+---
+
+## Technical Documentation
+
+**License:** [GNU AGPLv3](./LICENSE) · **Node.js:** `>= 20` · **Format:** [Antigravity MCP App](https://github.com/modelcontextprotocol/ext-apps) · **Runtime Deps:** [`0`](#architecture--security)
+
+**PipeGravity** (`pipegravity`) is an open-source (**GNU AGPLv3**), cross-platform (macOS, Linux, Windows), and zero-runtime-dependency **MCP App plugin** for **Google Antigravity** — seamlessly connecting **Live HMR Preview**, **Visual Element Selection**, **OpenSpec**, **Lint & TypeScript**, **Playwright Browser E2E**, **GitHub**, and **Google Cloud / Firebase** with **zero `node_modules` at runtime** and **zero Settings setup**.
+
+### Why Builders Use PipeGravity in Antigravity
 
 | Workflow | Connected Tools (Auto-Detected) | Experience for Builders |
 | :--- | :--- | :--- |
