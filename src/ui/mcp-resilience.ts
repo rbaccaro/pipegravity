@@ -39,6 +39,9 @@ export function getToolTimeoutMs(
     // `login` launches non-blocking browser OAuth and returns immediately (<1s)
     return 30_000;
   }
+  if (toolName === 'app_list_gcloud_resources') {
+    return 35_000;
+  }
   if (LONG_NETWORK_TOOLS.has(toolName)) {
     return MAX_SAFE_TOOL_TIMEOUT_MS;
   }

@@ -95,6 +95,53 @@ export interface CloudAuthResult {
   error?: string;
 }
 
+export interface CloudRunServiceItem {
+  name: string;
+  region: string;
+  url: string;
+  customDomains: string[];
+  latestReadyRevision: string;
+  updatedAt: string;
+}
+
+export interface CloudRunJobItem {
+  name: string;
+  region: string;
+  latestExecution: string;
+  status: string;
+}
+
+export interface CloudSqlInstanceItem {
+  name: string;
+  region: string;
+  databaseVersion: string;
+  state: string;
+  connectionName: string;
+}
+
+export interface FirebaseHostingSiteItem {
+  siteId: string;
+  url: string;
+  type: string;
+}
+
+export interface CloudResourcesResult {
+  ok: boolean;
+  gcloudInstalled: boolean;
+  account: string;
+  projectId: string;
+  region: string;
+  services: CloudRunServiceItem[];
+  jobs: CloudRunJobItem[];
+  sqlInstances: CloudSqlInstanceItem[];
+  hostingSites: FirebaseHostingSiteItem[];
+  warnings: string[];
+  reauthRequired: boolean;
+  fetchedAt?: string;
+  cached?: boolean;
+  error?: string;
+}
+
 export interface DetectedStack {
   projectName: string;
   framework: string;

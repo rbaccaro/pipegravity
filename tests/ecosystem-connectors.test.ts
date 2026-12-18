@@ -5,10 +5,17 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildCloudStepEnv,
+  clearGcloudResourcesCache,
   detectGcloudReauthRequired,
   inspectCloudAndQuality,
+  listGcloudProjectResources,
+  parseFirebaseHostingSitesJson,
   parseGcloudAuthListJson,
   parseGcloudProjectsListJson,
+  parseGcloudRunDomainMappingsJson,
+  parseGcloudRunJobsJson,
+  parseGcloudRunServicesJson,
+  parseGcloudSqlInstancesJson,
 } from '../src/server/cloud-integrations.mjs';
 import { detectWorkspaceStack, writeProjectConfigFile } from '../src/server/detector.mjs';
 import { parseGhAuthStatusAccounts } from '../src/server/git-ops.mjs';
@@ -247,5 +254,288 @@ describe('OpenSpec, Lint, Playwright & Google Cloud / Firebase Connectors', () =
     });
     const stack = detectWorkspaceStack(ws);
     expect(stack.githubAccount).toBe('ucr-lab-dev');
+  });
+
+  it('parses Cloud Run services (with custom domains), jobs, Cloud SQL (read-only), and Firebase Hosting sites', () => {
+    const mappings = parseGcloudRunDomainMappingsJson(
+      JSON.stringify([
+        {
+          metadata: {
+            name: 'app.example.org',
+            labels: { 'cloud.googleapis.com/location': 'us-west1' },
+          },
+          spec: { routeName: 'web-prod' },
+        },
+      ]),
+    );
+    expect(mappings).toEqual([
+      { domain: 'app.example.org', serviceName: 'web-prod', region: 'us-west1' },
+    ]);
+
+    const services = parseGcloudRunServicesJson(
+      JSON.stringify([
+        {
+          metadata: {
+            name: 'web-prod',
+            labels: { 'cloud.googleapis.com/location': 'us-west1' },
+            creationTimestamp: '2026-01-10T00:00:00Z',
+          },
+          status: {
+            url: 'https://web-prod-abc123-uw.a.run.app',
+            latestReadyRevisionName: 'web-prod-00012-xyz',
+            conditions: [{ type: 'Ready', lastTransitionTime: '2026-02-01T12:00:00Z' }],
+          },
+        },
+      ]),
+      mappings,
+    );
+    expect(services).toEqual([
+      {
+        name: 'web-prod',
+        region: 'us-west1',
+        url: 'https://web-prod-abc123-uw.a.run.app',
+        customDomains: ['app.example.org'],
+        latestReadyRevision: 'web-prod-00012-xyz',
+        updatedAt: '2026-02-01T12:00:00Z',
+      },
+    ]);
+
+    const jobs = parseGcloudRunJobsJson(
+      JSON.stringify([
+        {
+          metadata: {
+            name: 'nightly-sync',
+            labels: { 'cloud.googleapis.com/location': 'us-central1' },
+          },
+          status: {
+            latestCreatedExecution: {
+              name: 'nightly-sync-k9a2',
+              completionStatus: 'EXECUTION_SUCCEEDED',
+            },
+          },
+        },
+      ]),
+    );
+    expect(jobs).toEqual([
+      {
+        name: 'nightly-sync',
+        region: 'us-central1',
+        latestExecution: 'nightly-sync-k9a2',
+        status: 'SUCCEEDED',
+      },
+    ]);
+
+    const sql = parseGcloudSqlInstancesJson(
+      JSON.stringify([
+        {
+          name: 'primary-pg',
+          region: 'us-west1',
+          databaseVersion: 'POSTGRES_16',
+          state: 'RUNNABLE',
+          connectionName: 'demo-proj:us-west1:primary-pg',
+          rootPassword: 'must-never-be-exposed',
+          serverCaCert: { cert: 'secret-cert' },
+        },
+      ]),
+    );
+    expect(sql).toEqual([
+      {
+        name: 'primary-pg',
+        region: 'us-west1',
+        databaseVersion: 'POSTGRES_16',
+        state: 'RUNNABLE',
+        connectionName: 'demo-proj:us-west1:primary-pg',
+      },
+    ]);
+    expect(JSON.stringify(sql)).not.toContain('must-never-be-exposed');
+    expect(JSON.stringify(sql)).not.toContain('secret-cert');
+
+    const sites = parseFirebaseHostingSitesJson(
+      JSON.stringify({
+        status: 'success',
+        result: {
+          sites: [
+            {
+              name: 'projects/demo-proj/sites/demo-proj',
+              defaultUrl: 'https://demo-proj.web.app',
+              type: 'DEFAULT_SITE',
+            },
+          ],
+        },
+      }),
+      'demo-proj',
+    );
+    expect(sites).toEqual([
+      { siteId: 'demo-proj', url: 'https://demo-proj.web.app', type: 'DEFAULT_SITE' },
+    ]);
+  });
+
+  it('discovers GCP/Firebase resources asynchronously with partial-error degradation, reauth detection, caching, and zero global config mutation', async () => {
+    clearGcloudResourcesCache();
+    const ws = makeTempDir('gcp-res-discovery');
+    fs.writeFileSync(path.join(ws, '.firebaserc'), JSON.stringify({ projects: { default: 'demo-proj-1' } }));
+    const logPath = path.join(ws, 'invocations.log');
+    const mockGcloud = path.join(ws, 'mock-gcloud.mjs');
+    const mockFirebase = path.join(ws, 'mock-firebase.mjs');
+
+    fs.writeFileSync(
+      mockGcloud,
+      `#!${process.execPath}
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const logLine = JSON.stringify({
+  bin: 'gcloud',
+  args,
+  acctEnv: process.env.CLOUDSDK_CORE_ACCOUNT || '',
+  projEnv: process.env.CLOUDSDK_CORE_PROJECT || '',
+});
+fs.appendFileSync(${JSON.stringify(logPath)}, logLine + '\\n');
+const mode = process.env.PG_MOCK_MODE || 'ok';
+if (mode === 'reauth') {
+  console.error('ERROR: (gcloud.run.services.list) invalid_grant: Reauthentication failed.');
+  process.exit(1);
+}
+if (args[0] === 'run' && args[1] === 'services') {
+  console.log(JSON.stringify([{
+    metadata: { name: 'api-stage', labels: { 'cloud.googleapis.com/location': 'us-west1' } },
+    status: { url: 'https://api-stage-123.a.run.app', latestReadyRevisionName: 'api-stage-00001' }
+  }]));
+  process.exit(0);
+}
+if (args[0] === 'run' && args[1] === 'domain-mappings') {
+  console.log('[]');
+  process.exit(0);
+}
+if (args[0] === 'run' && args[1] === 'jobs') {
+  if (mode === 'partial') {
+    console.error('ERROR: PERMISSION_DENIED: Caller does not have permission to list jobs.');
+    process.exit(1);
+  }
+  console.log(JSON.stringify([{
+    metadata: { name: 'cleanup-job', labels: { 'cloud.googleapis.com/location': 'us-west1' } },
+    status: { latestCreatedExecution: { name: 'cleanup-job-1', completionStatus: 'EXECUTION_SUCCEEDED' } }
+  }]));
+  process.exit(0);
+}
+if (args[0] === 'sql' && args[1] === 'instances') {
+  if (mode === 'partial') {
+    console.error('ERROR: SERVICE_DISABLED: Cloud SQL Admin API has not been used in project demo-proj-1 before or it is disabled.');
+    process.exit(1);
+  }
+  console.log(JSON.stringify([{
+    name: 'app-db',
+    region: 'us-west1',
+    databaseVersion: 'POSTGRES_16',
+    state: 'RUNNABLE',
+    connectionName: 'demo-proj-1:us-west1:app-db'
+  }]));
+  process.exit(0);
+}
+console.log('[]');
+`,
+      { mode: 0o755 },
+    );
+
+    fs.writeFileSync(
+      mockFirebase,
+      `#!${process.execPath}
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ bin: 'firebase', args }) + '\\n');
+console.log(JSON.stringify({
+  status: 'success',
+  result: { sites: [{ name: 'projects/demo-proj-1/sites/demo-proj-1', defaultUrl: 'https://demo-proj-1.web.app', type: 'DEFAULT_SITE' }] }
+}));
+`,
+      { mode: 0o755 },
+    );
+
+    // 1. Flag-injection guard
+    const invalidRes = await listGcloudProjectResources({
+      account: '--impersonate-service-account=evil@x.com',
+      projectId: 'demo-proj-1',
+      gcloudBin: mockGcloud,
+    });
+    expect(invalidRes.ok).toBe(false);
+
+    // 2. Full parallel discovery + zero global config mutation
+    const full = await listGcloudProjectResources({
+      account: 'dev@example.com',
+      projectId: 'demo-proj-1',
+      region: 'us-west1',
+      workspacePath: ws,
+      gcloudBin: mockGcloud,
+      firebaseBin: mockFirebase,
+    });
+    expect(full.ok).toBe(true);
+    expect(full.services).toHaveLength(1);
+    expect(full.services[0].url).toBe('https://api-stage-123.a.run.app');
+    expect(full.jobs).toHaveLength(1);
+    expect(full.sqlInstances).toHaveLength(1);
+    expect(full.hostingSites).toHaveLength(1);
+    expect(full.warnings).toEqual([]);
+
+    const calls = fs
+      .readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    expect(calls.length).toBe(5);
+    for (const call of calls) {
+      expect(call.args.join(' ')).not.toMatch(/\bconfig\s+set\b|\buse\b/i);
+      if (call.bin === 'gcloud') {
+        expect(call.args).toContain('--account=dev@example.com');
+        expect(call.args).toContain('--project=demo-proj-1');
+        expect(call.acctEnv).toBe('dev@example.com');
+        expect(call.projEnv).toBe('demo-proj-1');
+      }
+    }
+
+    // 3. Cached call does not re-invoke CLIs
+    const cached = await listGcloudProjectResources({
+      account: 'dev@example.com',
+      projectId: 'demo-proj-1',
+      workspacePath: ws,
+      gcloudBin: mockGcloud,
+      firebaseBin: mockFirebase,
+    });
+    expect(cached.ok).toBe(true);
+    expect(cached.cached).toBe(true);
+    expect(fs.readFileSync(logPath, 'utf8').trim().split('\n').length).toBe(5);
+
+    // 4. Partial API-disabled & PERMISSION_DENIED degrades gracefully on forceRefresh
+    process.env.PG_MOCK_MODE = 'partial';
+    try {
+      const partial = await listGcloudProjectResources({
+        account: 'dev@example.com',
+        projectId: 'demo-proj-1',
+        workspacePath: ws,
+        forceRefresh: true,
+        gcloudBin: mockGcloud,
+        firebaseBin: mockFirebase,
+      });
+      expect(partial.ok).toBe(true);
+      expect(partial.reauthRequired).toBe(false);
+      expect(partial.services).toHaveLength(1);
+      expect(partial.jobs).toEqual([]);
+      expect(partial.sqlInstances).toEqual([]);
+      expect(partial.warnings.some((w: string) => /Cloud SQL.*API not enabled/i.test(w))).toBe(true);
+      expect(partial.warnings.some((w: string) => /Cloud Run Jobs.*Missing IAM permission/i.test(w))).toBe(true);
+
+      // 5. Re-auth required detection
+      process.env.PG_MOCK_MODE = 'reauth';
+      const reauth = await listGcloudProjectResources({
+        account: 'dev@example.com',
+        projectId: 'demo-proj-1',
+        workspacePath: ws,
+        forceRefresh: true,
+        gcloudBin: mockGcloud,
+        firebaseBin: mockFirebase,
+      });
+      expect(reauth.ok).toBe(false);
+      expect(reauth.reauthRequired).toBe(true);
+    } finally {
+      delete process.env.PG_MOCK_MODE;
+    }
   });
 });

@@ -35,6 +35,7 @@ import {
   createGcloudProject,
   getGcloudLoginStatus,
   listGcloudAccounts,
+  listGcloudProjectResources,
   listGcloudProjects,
   revokeGcloudAccount,
   startGcloudLogin,
@@ -97,7 +98,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.14';
+const SERVER_VERSION = '0.3.15';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -1125,6 +1126,24 @@ const TOOLS = [
         },
       },
       required: ['action'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_list_gcloud_resources',
+    title: 'Discover Existing Google Cloud & Firebase Resources',
+    description:
+      'Read-only discovery of existing Cloud Run services (with custom domain mappings), Cloud Run jobs, Cloud SQL instances, and optional Firebase Hosting sites for a specific Google account and GCP project without mutating global gcloud or firebase config.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        account: { type: 'string' },
+        projectId: { type: 'string' },
+        region: { type: 'string' },
+        forceRefresh: { type: 'boolean' },
+      },
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -2639,6 +2658,40 @@ async function handleToolCall(name, args = {}) {
     return {
       isError: true,
       content: [{ type: 'text', text: `Unknown app_cloud_auth action: ${action}` }],
+    };
+  }
+
+  if (name === 'app_list_gcloud_resources') {
+    const wsPath = resolveWorkspace(args.workspacePath) || activeWorkspace || '';
+    const session = wsPath ? getOrCreateSession(wsPath) : null;
+    const savedCloud = session?.stack?.cloud || {};
+    const account = String(args.account || savedCloud.gcpAccount || '').trim();
+    const projectId = String(args.projectId || savedCloud.gcpProjectId || '').trim();
+    const region = String(args.region || savedCloud.gcpRegion || '').trim();
+    const forceRefresh = Boolean(args.forceRefresh);
+    const cloudResourcesResult = await listGcloudProjectResources({
+      account,
+      projectId,
+      region,
+      workspacePath: wsPath,
+      forceRefresh,
+    });
+    const totalFound =
+      (cloudResourcesResult.services?.length || 0) +
+      (cloudResourcesResult.jobs?.length || 0) +
+      (cloudResourcesResult.sqlInstances?.length || 0) +
+      (cloudResourcesResult.hostingSites?.length || 0);
+    return {
+      isError: false,
+      content: [
+        {
+          type: 'text',
+          text: cloudResourcesResult.ok
+            ? `Discovered ${totalFound} cloud resource(s) in ${projectId}.`
+            : cloudResourcesResult.error || `Could not list resources for ${projectId}.`,
+        },
+      ],
+      structuredContent: { cloudResourcesResult },
     };
   }
 

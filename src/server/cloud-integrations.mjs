@@ -1078,3 +1078,530 @@ export function inspectCloudAndQuality(workspaceDir, pkgJson = null) {
     },
   };
 }
+
+const VALID_GCP_READ_PROJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{2,63}$/;
+const VALID_GCP_REGION_RE = /^[A-Za-z0-9-]{2,40}$/;
+const CLOUD_RESOURCES_CACHE_TTL_MS = 60_000;
+const cloudResourcesCache = new Map();
+
+/**
+ * Clears the in-memory GCP resource discovery cache (for tests or forced refresh).
+ */
+export function clearGcloudResourcesCache() {
+  cloudResourcesCache.clear();
+}
+
+function extractLocationFromResourceName(name) {
+  const m = String(name || '').match(/\/locations\/([^/]+)\//i);
+  return m ? m[1] : '';
+}
+
+function extractShortResourceName(name) {
+  const text = String(name || '').trim();
+  if (!text) return '';
+  const parts = text.split('/');
+  return parts[parts.length - 1] || text;
+}
+
+/**
+ * Parses `gcloud run domain-mappings list --platform=managed --format=json --quiet` output.
+ * @param {string} rawStdout
+ * @returns {Array<{ domain: string, serviceName: string, region: string }>}
+ */
+export function parseGcloudRunDomainMappingsJson(rawStdout) {
+  const text = String(rawStdout || '').trim();
+  if (!text) return [];
+  try {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of parsed) {
+      const domain = String(item?.metadata?.name || item?.domain || '').trim();
+      const serviceName = String(item?.spec?.routeName || item?.serviceName || '').trim();
+      if (!domain || !serviceName) continue;
+      const region = String(
+        item?.metadata?.labels?.['cloud.googleapis.com/location'] ||
+          item?.region ||
+          extractLocationFromResourceName(item?.metadata?.selfLink || ''),
+      ).trim();
+      const key = `${domain.toLowerCase()}::${serviceName}::${region}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ domain, serviceName, region });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Parses `gcloud run services list --platform=managed --format=json --quiet` output.
+ * @param {string} rawStdout
+ * @param {Array<{ domain: string, serviceName: string, region: string }>} [domainMappings]
+ * @returns {Array<{ name: string, region: string, url: string, customDomains: string[], latestReadyRevision: string, updatedAt: string }>}
+ */
+export function parseGcloudRunServicesJson(rawStdout, domainMappings = []) {
+  const text = String(rawStdout || '').trim();
+  if (!text) return [];
+  try {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) return [];
+    const mappings = Array.isArray(domainMappings) ? domainMappings : [];
+    const seen = new Set();
+    const out = [];
+    for (const item of parsed) {
+      const rawName = String(item?.metadata?.name || item?.name || '').trim();
+      const name = extractShortResourceName(rawName);
+      if (!name) continue;
+      const region = String(
+        item?.metadata?.labels?.['cloud.googleapis.com/location'] ||
+          item?.region ||
+          extractLocationFromResourceName(rawName) ||
+          extractLocationFromResourceName(item?.metadata?.selfLink || ''),
+      ).trim();
+      const key = `${name}::${region}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const url = String(
+        item?.status?.url || item?.status?.address?.url || item?.uri || item?.url || '',
+      ).trim();
+      const latestReadyRevision = extractShortResourceName(
+        item?.status?.latestReadyRevisionName ||
+          item?.latestReadyRevision ||
+          item?.status?.latestCreatedRevisionName ||
+          '',
+      );
+      const readyCond = Array.isArray(item?.status?.conditions)
+        ? item.status.conditions.find((c) => c?.type === 'Ready') || item.status.conditions[0]
+        : null;
+      const updatedAt = String(
+        item?.updateTime ||
+          readyCond?.lastTransitionTime ||
+          item?.metadata?.creationTimestamp ||
+          '',
+      ).trim();
+
+      const customDomains = mappings
+        .filter((m) => m.serviceName === name && (!m.region || !region || m.region === region))
+        .map((m) => m.domain);
+
+      out.push({
+        name,
+        region,
+        url,
+        customDomains,
+        latestReadyRevision,
+        updatedAt,
+      });
+    }
+    out.sort((a, b) => a.name.localeCompare(b.name) || a.region.localeCompare(b.region));
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Parses `gcloud run jobs list --format=json --quiet` output.
+ * @param {string} rawStdout
+ * @returns {Array<{ name: string, region: string, latestExecution: string, status: string }>}
+ */
+export function parseGcloudRunJobsJson(rawStdout) {
+  const text = String(rawStdout || '').trim();
+  if (!text) return [];
+  try {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of parsed) {
+      const rawName = String(item?.metadata?.name || item?.name || '').trim();
+      const name = extractShortResourceName(rawName);
+      if (!name) continue;
+      const region = String(
+        item?.metadata?.labels?.['cloud.googleapis.com/location'] ||
+          item?.region ||
+          extractLocationFromResourceName(rawName) ||
+          extractLocationFromResourceName(item?.metadata?.selfLink || ''),
+      ).trim();
+      const key = `${name}::${region}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const latestExecObj = item?.status?.latestCreatedExecution || item?.latestCreatedExecution || null;
+      const latestExecution = extractShortResourceName(
+        typeof latestExecObj === 'string'
+          ? latestExecObj
+          : latestExecObj?.name || item?.latestExecution || '',
+      );
+      const readyCond = Array.isArray(item?.status?.conditions)
+        ? item.status.conditions.find((c) => c?.type === 'Ready') || item.status.conditions[0]
+        : null;
+      const status = String(
+        latestExecObj?.completionStatus ||
+          item?.status?.completionStatus ||
+          (readyCond?.status === 'True'
+            ? 'READY'
+            : readyCond?.reason || readyCond?.status || '') ||
+          item?.state ||
+          'READY',
+      )
+        .trim()
+        .replace(/^EXECUTION_/, '');
+
+      out.push({
+        name,
+        region,
+        latestExecution,
+        status: status || 'READY',
+      });
+    }
+    out.sort((a, b) => a.name.localeCompare(b.name) || a.region.localeCompare(b.region));
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Parses `gcloud sql instances list --format=json --quiet` output into read-only metadata
+ * (strictly zero credentials, passwords, or certificates).
+ * @param {string} rawStdout
+ * @returns {Array<{ name: string, region: string, databaseVersion: string, state: string, connectionName: string }>}
+ */
+export function parseGcloudSqlInstancesJson(rawStdout) {
+  const text = String(rawStdout || '').trim();
+  if (!text) return [];
+  try {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of parsed) {
+      const name = String(item?.name || '').trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      out.push({
+        name,
+        region: String(item?.region || item?.gceZone || '').trim(),
+        databaseVersion: String(item?.databaseVersion || '').trim(),
+        state: String(item?.state || 'UNKNOWN').trim().toUpperCase(),
+        connectionName: String(item?.connectionName || '').trim(),
+      });
+    }
+    out.sort((a, b) => a.name.localeCompare(b.name));
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Parses `firebase hosting:sites:list --project <projectId> --json --non-interactive` output.
+ * @param {string} rawStdout
+ * @param {string} [projectId]
+ * @returns {Array<{ siteId: string, url: string, type: string }>}
+ */
+export function parseFirebaseHostingSitesJson(rawStdout, projectId = '') {
+  const text = String(rawStdout || '').trim();
+  if (!text) return [];
+  try {
+    const parsed = JSON.parse(text);
+    const rawSites = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.result?.sites)
+        ? parsed.result.sites
+        : Array.isArray(parsed?.sites)
+          ? parsed.sites
+          : [];
+    const seen = new Set();
+    const out = [];
+    for (const site of rawSites) {
+      const siteId = extractShortResourceName(site?.siteId || site?.name || '');
+      if (!siteId || seen.has(siteId)) continue;
+      seen.add(siteId);
+      const url = String(site?.defaultUrl || site?.url || `https://${siteId}.web.app`).trim();
+      const type = String(site?.type || (siteId === projectId ? 'DEFAULT_SITE' : 'USER_SITE')).trim();
+      out.push({ siteId, url, type });
+    }
+    out.sort((a, b) => a.siteId.localeCompare(b.siteId));
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function classifyGcloudResourceError(label, res) {
+  const combined = `${String(res?.stderr || '')}\n${String(res?.stdout || '')}`.trim();
+  if (detectGcloudReauthRequired(res?.stderr, res?.stdout)) {
+    return { reauthRequired: true, warning: '' };
+  }
+  if (/API .* not enabled|SERVICE_DISABLED|has not been used in project|is disabled/i.test(combined)) {
+    return { reauthRequired: false, warning: `${label}: API not enabled in this project.` };
+  }
+  if (/PERMISSION_DENIED|does not have permission|forbidden|403/i.test(combined)) {
+    return { reauthRequired: false, warning: `${label}: Missing IAM permission.` };
+  }
+  if (res?.timedOut) {
+    return { reauthRequired: false, warning: `${label}: Request timed out.` };
+  }
+  const firstLine = combined.split(/\r?\n/).find((l) => l.trim()) || 'Unavailable.';
+  return { reauthRequired: false, warning: `${label}: ${firstLine.slice(0, 160)}` };
+}
+
+/**
+ * Discovers existing read-only Google Cloud (Cloud Run services, custom domain mappings,
+ * Cloud Run jobs, Cloud SQL instances) and optional Firebase Hosting sites for a specific
+ * `(account, projectId)` pair without ever mutating global `gcloud config` or `firebase use`.
+ *
+ * @param {{
+ *   account: string,
+ *   projectId: string,
+ *   region?: string,
+ *   workspacePath?: string,
+ *   forceRefresh?: boolean,
+ *   includeFirebase?: boolean,
+ *   gcloudBin?: string,
+ *   firebaseBin?: string,
+ *   timeoutMs?: number,
+ * }} opts
+ */
+export async function listGcloudProjectResources({
+  account = '',
+  projectId = '',
+  region = '',
+  workspacePath = '',
+  forceRefresh = false,
+  includeFirebase,
+  gcloudBin = 'gcloud',
+  firebaseBin = 'firebase',
+  timeoutMs = 14000,
+} = {}) {
+  const cleanAccount = String(account || '').trim();
+  const cleanProjectId = String(projectId || '').trim();
+  const cleanRegion = String(region || '').trim();
+
+  if (!cleanAccount || !VALID_GCP_EMAIL_RE.test(cleanAccount)) {
+    return {
+      ok: false,
+      gcloudInstalled: true,
+      account: cleanAccount,
+      projectId: cleanProjectId,
+      region: cleanRegion,
+      services: [],
+      jobs: [],
+      sqlInstances: [],
+      hostingSites: [],
+      warnings: [],
+      reauthRequired: false,
+      error: 'Select a valid Google account email first.',
+    };
+  }
+  if (!cleanProjectId || !VALID_GCP_READ_PROJECT_ID_RE.test(cleanProjectId)) {
+    return {
+      ok: false,
+      gcloudInstalled: true,
+      account: cleanAccount,
+      projectId: cleanProjectId,
+      region: cleanRegion,
+      services: [],
+      jobs: [],
+      sqlInstances: [],
+      hostingSites: [],
+      warnings: [],
+      reauthRequired: false,
+      error: 'Select a valid GCP Project ID first.',
+    };
+  }
+  if (cleanRegion && !VALID_GCP_REGION_RE.test(cleanRegion)) {
+    return {
+      ok: false,
+      gcloudInstalled: true,
+      account: cleanAccount,
+      projectId: cleanProjectId,
+      region: cleanRegion,
+      services: [],
+      jobs: [],
+      sqlInstances: [],
+      hostingSites: [],
+      warnings: [],
+      reauthRequired: false,
+      error: 'Invalid GCP region format.',
+    };
+  }
+
+  const hasFirebaseMarker =
+    typeof includeFirebase === 'boolean'
+      ? includeFirebase
+      : Boolean(
+          workspacePath &&
+            (fs.existsSync(path.join(workspacePath, '.firebaserc')) ||
+              fs.existsSync(path.join(workspacePath, 'firebase.json'))),
+        );
+
+  const cacheKey = `${cleanAccount}::${cleanProjectId}::${hasFirebaseMarker ? 'fb' : 'gcp'}`;
+  const cached = cloudResourcesCache.get(cacheKey);
+  if (!forceRefresh && cached && Date.now() - cached.cachedAt < CLOUD_RESOURCES_CACHE_TTL_MS) {
+    return { ...cached.data, cached: true };
+  }
+
+  const extraEnv = buildCloudStepEnv({
+    gcpAccount: cleanAccount,
+    gcpProjectId: cleanProjectId,
+    gcpRegion: cleanRegion,
+  });
+  const baseFlags = [
+    `--account=${cleanAccount}`,
+    `--project=${cleanProjectId}`,
+    '--format=json',
+    '--quiet',
+  ];
+
+  const probeTimeout = Math.max(3000, Math.min(15000, Number(timeoutMs) || 14000));
+
+  const tasks = [
+    runGcloudAsync(['run', 'services', 'list', '--platform=managed', ...baseFlags], {
+      extraEnv,
+      timeoutMs: probeTimeout,
+      gcloudBin,
+    }),
+    runGcloudAsync(['run', 'domain-mappings', 'list', '--platform=managed', ...baseFlags], {
+      extraEnv,
+      timeoutMs: probeTimeout,
+      gcloudBin,
+    }),
+    runGcloudAsync(['run', 'jobs', 'list', ...baseFlags], {
+      extraEnv,
+      timeoutMs: probeTimeout,
+      gcloudBin,
+    }),
+    runGcloudAsync(['sql', 'instances', 'list', ...baseFlags], {
+      extraEnv,
+      timeoutMs: probeTimeout,
+      gcloudBin,
+    }),
+  ];
+
+  if (hasFirebaseMarker) {
+    tasks.push(
+      runGcloudAsync(
+        ['hosting:sites:list', '--project', cleanProjectId, '--json', '--non-interactive'],
+        {
+          extraEnv,
+          timeoutMs: Math.min(probeTimeout, 12000),
+          gcloudBin: firebaseBin,
+        },
+      ),
+    );
+  }
+
+  const settled = await Promise.allSettled(tasks);
+  const unwrap = (idx) => {
+    const entry = settled[idx];
+    if (!entry) return null;
+    if (entry.status === 'fulfilled') return entry.value;
+    return { ok: false, exitCode: 1, stdout: '', stderr: String(entry.reason?.message || entry.reason || '') };
+  };
+
+  const servicesRes = unwrap(0);
+  const domainsRes = unwrap(1);
+  const jobsRes = unwrap(2);
+  const sqlRes = unwrap(3);
+  const firebaseRes = hasFirebaseMarker ? unwrap(4) : null;
+
+  if (servicesRes?.notInstalled && jobsRes?.notInstalled && sqlRes?.notInstalled) {
+    return {
+      ok: false,
+      gcloudInstalled: false,
+      account: cleanAccount,
+      projectId: cleanProjectId,
+      region: cleanRegion,
+      services: [],
+      jobs: [],
+      sqlInstances: [],
+      hostingSites: [],
+      warnings: [],
+      reauthRequired: false,
+      error: 'Google Cloud CLI (gcloud) is not installed on this machine.',
+    };
+  }
+
+  let reauthRequired = false;
+  const warnings = [];
+
+  const domainMappings = domainsRes?.ok ? parseGcloudRunDomainMappingsJson(domainsRes.stdout) : [];
+  if (domainsRes && !domainsRes.ok && detectGcloudReauthRequired(domainsRes.stderr, domainsRes.stdout)) {
+    reauthRequired = true;
+  }
+
+  let services = [];
+  if (servicesRes?.ok) {
+    services = parseGcloudRunServicesJson(servicesRes.stdout, domainMappings);
+  } else if (servicesRes) {
+    const info = classifyGcloudResourceError('Cloud Run Services', servicesRes);
+    if (info.reauthRequired) reauthRequired = true;
+    else if (info.warning) warnings.push(info.warning);
+  }
+
+  let jobs = [];
+  if (jobsRes?.ok) {
+    jobs = parseGcloudRunJobsJson(jobsRes.stdout);
+  } else if (jobsRes) {
+    const info = classifyGcloudResourceError('Cloud Run Jobs', jobsRes);
+    if (info.reauthRequired) reauthRequired = true;
+    else if (info.warning) warnings.push(info.warning);
+  }
+
+  let sqlInstances = [];
+  if (sqlRes?.ok) {
+    sqlInstances = parseGcloudSqlInstancesJson(sqlRes.stdout);
+  } else if (sqlRes) {
+    const info = classifyGcloudResourceError('Cloud SQL', sqlRes);
+    if (info.reauthRequired) reauthRequired = true;
+    else if (info.warning) warnings.push(info.warning);
+  }
+
+  let hostingSites = [];
+  if (firebaseRes?.ok) {
+    hostingSites = parseFirebaseHostingSitesJson(firebaseRes.stdout, cleanProjectId);
+  }
+  // Firebase Hosting discovery is strictly optional — never fail the panel or trigger gcloud reauth if firebase CLI is absent/unauthed.
+
+  if (reauthRequired) {
+    return {
+      ok: false,
+      gcloudInstalled: true,
+      account: cleanAccount,
+      projectId: cleanProjectId,
+      region: cleanRegion,
+      services: [],
+      jobs: [],
+      sqlInstances: [],
+      hostingSites,
+      warnings,
+      reauthRequired: true,
+      error: `Session expired for ${cleanAccount}. Click "Re-auth" to sign in again.`,
+    };
+  }
+
+  const result = {
+    ok: true,
+    gcloudInstalled: true,
+    account: cleanAccount,
+    projectId: cleanProjectId,
+    region: cleanRegion,
+    services,
+    jobs,
+    sqlInstances,
+    hostingSites,
+    warnings,
+    reauthRequired: false,
+    fetchedAt: new Date().toISOString(),
+  };
+
+  cloudResourcesCache.set(cacheKey, { cachedAt: Date.now(), data: result });
+  return result;
+}

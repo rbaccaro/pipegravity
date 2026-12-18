@@ -22,12 +22,13 @@ import type {
   CloudAccountItem,
   CloudAuthResult,
   CloudProjectItem,
+  CloudResourcesResult,
   PipeGravitySnapshot,
   SelectedElementPayload,
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.14' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.15' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -233,6 +234,10 @@ let newGcpProjectIdDraft = '';
 let cloudGcloudInstalled = true;
 let cloudAccounts: CloudAccountItem[] = [];
 const cloudProjectsByAccount: Record<string, CloudProjectItem[]> = {};
+const cloudResourcesByKey: Record<string, CloudResourcesResult> = {};
+let cloudResourcesLoadingKey = '';
+let cloudResourcesError = '';
+let cloudResourceBindingInFlight = '';
 let cloudAuthError = '';
 let cloudReauthRequired = false;
 
@@ -323,7 +328,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.14 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.15 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -2606,6 +2611,109 @@ async function loadCloudProjects(account: string, force = false) {
   }
 }
 
+function cloudResourceCacheKey(account: string, projectId: string): string {
+  return `${account.trim()}::${projectId.trim()}`;
+}
+
+async function loadCloudResources(
+  account: string,
+  projectId: string,
+  region = '',
+  forceRefresh = false,
+) {
+  const cleanAcct = String(account || '').trim();
+  const cleanProj = String(projectId || '').trim();
+  const cleanReg = String(region || '').trim();
+  if (!cleanAcct || !cleanProj) return;
+  const key = cloudResourceCacheKey(cleanAcct, cleanProj);
+  if (cloudResourcesLoadingKey === key) return;
+  if (cloudResourcesByKey[key] && !forceRefresh) return;
+
+  cloudResourcesLoadingKey = key;
+  cloudResourcesError = '';
+  refreshActiveCloudViews();
+  try {
+    const res = await callAppTool('app_list_gcloud_resources', {
+      account: cleanAcct,
+      projectId: cleanProj,
+      region: cleanReg,
+      forceRefresh,
+    });
+    const data = (res.structuredContent as { cloudResourcesResult?: CloudResourcesResult } | undefined)
+      ?.cloudResourcesResult;
+    if (data) {
+      cloudGcloudInstalled = data.gcloudInstalled !== false;
+      if (data.ok) {
+        cloudResourcesByKey[key] = data;
+        cloudReauthRequired = false;
+        cloudResourcesError = '';
+      } else {
+        cloudReauthRequired = Boolean(data.reauthRequired);
+        cloudResourcesError = data.error || `Could not list resources for ${cleanProj}.`;
+      }
+    }
+  } catch (err) {
+    cloudResourcesError = formatMcpErrorForToast(
+      err,
+      `Could not list cloud resources for ${cleanProj}.`,
+    );
+  } finally {
+    if (cloudResourcesLoadingKey === key) {
+      cloudResourcesLoadingKey = '';
+    }
+    refreshActiveCloudViews();
+  }
+}
+
+async function bindDiscoveredCloudResource(
+  target: 'stage' | 'prod',
+  url: string,
+  region = '',
+) {
+  const cleanUrl = String(url || '').trim();
+  const cleanReg = String(region || '').trim();
+  if (!cleanUrl || cloudResourceBindingInFlight) return;
+  cloudResourceBindingInFlight = `${target}::${cleanUrl}`;
+  refreshActiveCloudViews();
+  try {
+    const d = ensureSettingsDraft();
+    const currentReg = (d?.gcpRegion || snapshot?.stack.cloud?.gcpRegion || '').trim();
+    const payload: Record<string, unknown> =
+      target === 'stage' ? { stageUrl: cleanUrl } : { prodUrl: cleanUrl };
+    if (cleanReg && !currentReg) {
+      payload.cloud = {
+        gcpAccount: (d?.gcpAccount || snapshot?.stack.cloud?.gcpAccount || '').trim(),
+        gcpProjectId: (d?.gcpProjectId || snapshot?.stack.cloud?.gcpProjectId || '').trim(),
+        gcpRegion: cleanReg,
+      };
+    }
+    const res = await callAppTool('app_save_settings', payload);
+    if (res.isError) {
+      const errMsg =
+        (res.content?.[0] as { text?: string } | undefined)?.text ||
+        'Could not bind cloud resource URL.';
+      showToast(errMsg);
+      return;
+    }
+    if (res.structuredContent) {
+      applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot, {
+        allowWorkspaceSwitch: true,
+      });
+      ensureSettingsDraft(true);
+    }
+    showToast(
+      target === 'stage'
+        ? `Bound ${formatDisplayHost(cleanUrl)} as Staging URL.`
+        : `Bound ${formatDisplayHost(cleanUrl)} as Production URL.`,
+    );
+  } catch (err) {
+    showToast(formatMcpErrorForToast(err, 'Could not bind cloud resource URL.'));
+  } finally {
+    cloudResourceBindingInFlight = '';
+    refreshActiveCloudViews();
+  }
+}
+
 async function applyCompletedCloudLoginResult(data: CloudAuthResult, fallbackAccount = '') {
   cloudGcloudInstalled = data.gcloudInstalled !== false;
   if (Array.isArray(data.accounts)) {
@@ -3944,7 +4052,30 @@ function renderSettingsDrawer() {
       ) {
         void loadCloudProjects(draft.gcpAccount, false);
       }
+      if (draft.gcpAccount && draft.gcpProjectId && !cloudReauthRequired) {
+        const resKey = cloudResourceCacheKey(draft.gcpAccount, draft.gcpProjectId);
+        if (
+          !cloudResourcesByKey[resKey] &&
+          cloudResourcesLoadingKey !== resKey &&
+          !cloudResourcesError
+        ) {
+          void loadCloudResources(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion, false);
+        }
+      }
     }
+
+    const activeResKey =
+      draft.gcpAccount && draft.gcpProjectId
+        ? cloudResourceCacheKey(draft.gcpAccount, draft.gcpProjectId)
+        : '';
+    const discoveredResources = activeResKey ? cloudResourcesByKey[activeResKey] || null : null;
+    const isResourcesLoading = Boolean(activeResKey && cloudResourcesLoadingKey === activeResKey);
+    const totalDiscoveredCount = discoveredResources
+      ? discoveredResources.services.length +
+        discoveredResources.hostingSites.length +
+        discoveredResources.jobs.length +
+        discoveredResources.sqlInstances.length
+      : 0;
 
     const accountOptions = Array.from(
       new Set([...cloudAccounts.map((a) => a.account), ...(draft.gcpAccount ? [draft.gcpAccount] : [])]),
@@ -4223,6 +4354,156 @@ function renderSettingsDrawer() {
                   : `<button id="btn-setup-cloudrun" class="pg-btn primary" style="flex:1;" type="button">${ICONS.sparkles} Set Up Google Cloud Run in Chat</button>`
               }
             </div>
+            ${
+              draft.gcpAccount && draft.gcpProjectId
+                ? `
+              <div style="border-top:1px solid var(--pg-border);padding-top:10px;margin-top:2px;display:flex;flex-direction:column;gap:8px;">
+                <div class="pg-card-head">
+                  <strong style="font-size:12px;">Existing Cloud Resources</strong>
+                  <div class="pg-actions-row" style="gap:6px;">
+                    ${
+                      isResourcesLoading
+                        ? `<span class="pg-badge">Scanning…</span>`
+                        : cloudReauthRequired
+                          ? `<span class="pg-badge warning">Re-auth needed</span>`
+                          : discoveredResources
+                            ? `<span class="pg-badge ${totalDiscoveredCount > 0 ? 'success' : ''}">${totalDiscoveredCount} found</span>`
+                            : ''
+                    }
+                    <button id="btn-cloud-refresh-resources" class="pg-btn" ${isResourcesLoading ? 'disabled' : ''} type="button" title="Refresh Cloud Run, Cloud SQL &amp; Hosting resources">↻</button>
+                  </div>
+                </div>
+                ${
+                  isResourcesLoading
+                    ? `<div class="pg-subtitle">Scanning Cloud Run services, jobs, Cloud SQL &amp; Hosting sites in <code>${escapeHtml(draft.gcpProjectId)}</code>…</div>`
+                    : cloudReauthRequired
+                      ? `<div class="pg-subcard" style="background:var(--pg-bg-elevated);padding:8px 10px;gap:6px;">
+                           <div class="pg-subtitle" style="color:var(--pg-warning);">Session expired for <strong>${escapeHtml(draft.gcpAccount)}</strong>. Re-authenticate to load existing resources.</div>
+                           <div class="pg-actions-row">
+                             <button id="btn-cloud-resources-reauth" class="pg-btn primary" type="button">Re-auth Google Account</button>
+                           </div>
+                         </div>`
+                      : cloudResourcesError
+                        ? `<div class="pg-subtitle" style="color:var(--pg-danger);">${escapeHtml(cloudResourcesError)}</div>`
+                        : discoveredResources && totalDiscoveredCount === 0
+                          ? `<div class="pg-subtitle">No deployed Cloud Run services, jobs, Cloud SQL instances, or Hosting sites found in <code>${escapeHtml(draft.gcpProjectId)}</code> yet.</div>`
+                          : discoveredResources
+                            ? `
+                              ${
+                                discoveredResources.services.length > 0
+                                  ? `<div style="display:flex;flex-direction:column;gap:6px;">
+                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud Run Services (${discoveredResources.services.length})</div>
+                                       ${discoveredResources.services
+                                         .map((svc) => {
+                                           const primaryUrl = svc.customDomains.length > 0 ? `https://${svc.customDomains[0]}` : svc.url;
+                                           const isStage = Boolean(primaryUrl && draft.stageUrl === primaryUrl);
+                                           const isProd = Boolean(primaryUrl && draft.prodUrl === primaryUrl);
+                                           return `<div class="pg-pub-url-row" style="flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px;">
+                                             <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;">
+                                               <div style="min-width:0;flex:1;">
+                                                 <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;" title="${escapeHtml(svc.name)}">${escapeHtml(svc.name)}</strong>
+                                                 ${
+                                                   primaryUrl
+                                                     ? `<div class="pg-subtitle mono" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(primaryUrl)}">${escapeHtml(formatDisplayHost(primaryUrl))}</div>`
+                                                     : ''
+                                                 }
+                                               </div>
+                                               ${svc.region ? `<span class="pg-badge" style="flex-shrink:0;">${escapeHtml(svc.region)}</span>` : ''}
+                                             </div>
+                                             ${
+                                               primaryUrl
+                                                 ? `<div class="pg-actions-row" style="gap:5px;flex-wrap:wrap;">
+                                                      <button class="pg-btn ${isStage ? 'primary' : ''}" data-bind-cloud-target="stage" data-bind-cloud-url="${escapeHtml(primaryUrl)}" data-bind-cloud-region="${escapeHtml(svc.region)}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button">${isStage ? 'Staging ✓' : 'Use as Staging'}</button>
+                                                      <button class="pg-btn ${isProd ? 'primary' : ''}" data-bind-cloud-target="prod" data-bind-cloud-url="${escapeHtml(primaryUrl)}" data-bind-cloud-region="${escapeHtml(svc.region)}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button">${isProd ? 'Production ✓' : 'Use as Production'}</button>
+                                                      <button class="pg-btn" data-ext-url="${escapeHtml(primaryUrl)}" type="button" title="Open live URL">Open ↗</button>
+                                                    </div>`
+                                                 : ''
+                                             }
+                                           </div>`;
+                                         })
+                                         .join('')}
+                                     </div>`
+                                  : ''
+                              }
+                              ${
+                                discoveredResources.hostingSites.length > 0
+                                  ? `<div style="display:flex;flex-direction:column;gap:6px;">
+                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Firebase Hosting Sites (${discoveredResources.hostingSites.length})</div>
+                                       ${discoveredResources.hostingSites
+                                         .map((site) => {
+                                           const isStage = Boolean(site.url && draft.stageUrl === site.url);
+                                           const isProd = Boolean(site.url && draft.prodUrl === site.url);
+                                           return `<div class="pg-pub-url-row" style="flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px;">
+                                             <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;">
+                                               <div style="min-width:0;flex:1;">
+                                                 <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;">${escapeHtml(site.siteId)}</strong>
+                                                 <div class="pg-subtitle mono" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(site.url)}">${escapeHtml(formatDisplayHost(site.url))}</div>
+                                               </div>
+                                               <span class="pg-badge" style="flex-shrink:0;">Hosting</span>
+                                             </div>
+                                             <div class="pg-actions-row" style="gap:5px;flex-wrap:wrap;">
+                                               <button class="pg-btn ${isStage ? 'primary' : ''}" data-bind-cloud-target="stage" data-bind-cloud-url="${escapeHtml(site.url)}" data-bind-cloud-region="" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button">${isStage ? 'Staging ✓' : 'Use as Staging'}</button>
+                                               <button class="pg-btn ${isProd ? 'primary' : ''}" data-bind-cloud-target="prod" data-bind-cloud-url="${escapeHtml(site.url)}" data-bind-cloud-region="" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button">${isProd ? 'Production ✓' : 'Use as Production'}</button>
+                                               <button class="pg-btn" data-ext-url="${escapeHtml(site.url)}" type="button" title="Open live URL">Open ↗</button>
+                                             </div>
+                                           </div>`;
+                                         })
+                                         .join('')}
+                                     </div>`
+                                  : ''
+                              }
+                              ${
+                                discoveredResources.jobs.length > 0
+                                  ? `<div style="display:flex;flex-direction:column;gap:4px;">
+                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud Run Jobs (${discoveredResources.jobs.length})</div>
+                                       ${discoveredResources.jobs
+                                         .map(
+                                           (job) => `<div class="pg-pub-url-row" style="padding:6px 10px;">
+                                             <div style="min-width:0;flex:1;">
+                                               <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;">${escapeHtml(job.name)}</strong>
+                                               <div class="pg-subtitle" style="font-size:10.5px;">${escapeHtml(job.region || 'managed')}${job.latestExecution ? ` · ${escapeHtml(job.latestExecution)}` : ''}</div>
+                                             </div>
+                                             <span class="pg-badge ${/SUCCEED|READY/i.test(job.status) ? 'success' : ''}" style="flex-shrink:0;">${escapeHtml(job.status)}</span>
+                                           </div>`,
+                                         )
+                                         .join('')}
+                                     </div>`
+                                  : ''
+                              }
+                              ${
+                                discoveredResources.sqlInstances.length > 0
+                                  ? `<div style="display:flex;flex-direction:column;gap:4px;">
+                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud SQL Instances (${discoveredResources.sqlInstances.length})</div>
+                                       ${discoveredResources.sqlInstances
+                                         .map(
+                                           (sql) => `<div class="pg-pub-url-row" style="padding:6px 10px;">
+                                             <div style="min-width:0;flex:1;">
+                                               <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;">${escapeHtml(sql.name)}</strong>
+                                               <div class="pg-subtitle" style="font-size:10.5px;">${escapeHtml([sql.databaseVersion, sql.region].filter(Boolean).join(' · '))}</div>
+                                             </div>
+                                             <span class="pg-badge ${sql.state === 'RUNNABLE' ? 'success' : ''}" style="flex-shrink:0;">${escapeHtml(sql.state)}</span>
+                                           </div>`,
+                                         )
+                                         .join('')}
+                                     </div>`
+                                  : ''
+                              }
+                            `
+                            : ''
+                }
+                ${
+                  discoveredResources && discoveredResources.warnings.length > 0
+                    ? `<details class="pg-details" style="margin-top:0;">
+                         <summary style="font-size:11px;">Discovery notes (${discoveredResources.warnings.length})</summary>
+                         <div class="pg-subtitle" style="margin-top:4px;font-size:10.5px;display:flex;flex-direction:column;gap:2px;">
+                           ${discoveredResources.warnings.map((w) => `<div>• ${escapeHtml(w)}</div>`).join('')}
+                         </div>
+                       </details>`
+                    : ''
+                }
+              </div>`
+                : ''
+            }
           </div>`
             : ''
         }
@@ -4291,6 +4572,7 @@ function renderSettingsDrawer() {
       draft.gcpAccount = acctSel.value.trim();
       cloudReauthRequired = false;
       cloudAuthError = '';
+      cloudResourcesError = '';
       void saveCloudIdentityOnly(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion);
       if (draft.gcpAccount) {
         void loadCloudProjects(draft.gcpAccount, false);
@@ -4307,7 +4589,11 @@ function renderSettingsDrawer() {
       }
       showManualGcpProject = false;
       draft.gcpProjectId = projSel.value.trim();
+      cloudResourcesError = '';
       void saveCloudIdentityOnly(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion);
+      if (draft.gcpAccount && draft.gcpProjectId) {
+        void loadCloudResources(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion, false);
+      }
     });
     projInp?.addEventListener('input', () => {
       draft.gcpProjectId = projInp.value.trim();
@@ -4395,7 +4681,28 @@ function renderSettingsDrawer() {
     document.getElementById('btn-save-cloud-identity')?.addEventListener('click', () => {
       const projVal = (projInp?.value ?? draft.gcpProjectId ?? '').trim();
       draft.gcpProjectId = projVal;
+      cloudResourcesError = '';
       void saveCloudIdentityOnly(draft.gcpAccount, projVal, draft.gcpRegion);
+      if (draft.gcpAccount && projVal) {
+        void loadCloudResources(draft.gcpAccount, projVal, draft.gcpRegion, false);
+      }
+    });
+    document.getElementById('btn-cloud-refresh-resources')?.addEventListener('click', () => {
+      if (draft.gcpAccount && draft.gcpProjectId) {
+        void loadCloudResources(draft.gcpAccount, draft.gcpProjectId, draft.gcpRegion, true);
+      }
+    });
+    document.getElementById('btn-cloud-resources-reauth')?.addEventListener('click', () => {
+      void triggerCloudLogin(draft.gcpAccount);
+    });
+    body.querySelectorAll('[data-bind-cloud-target]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const el = btn as HTMLElement;
+        const target = el.dataset.bindCloudTarget === 'prod' ? 'prod' : 'stage';
+        const url = el.dataset.bindCloudUrl || '';
+        const region = el.dataset.bindCloudRegion || '';
+        if (url) void bindDiscoveredCloudResource(target, url, region);
+      });
     });
     document.getElementById('btn-save-cloud-region')?.addEventListener('click', () => {
       const regVal = (regInp?.value ?? draft.gcpRegion ?? '').trim();
@@ -4459,7 +4766,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:12px;height:12px;"></span>
           <strong style="font-size:13px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.14</span>
+          <span class="pg-badge">v0.3.15</span>
         </div>
         <div class="pg-actions-row">
           <span class="pg-badge ${hasUpdate ? 'warning' : upd?.checked && upd.ok ? 'success' : ''}">
