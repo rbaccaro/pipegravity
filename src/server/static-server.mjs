@@ -254,7 +254,25 @@ export function buildEmptyWorkspaceStarterHtml(projectName = 'My New App') {
  * Starts a zero-dependency loopback (`127.0.0.1`) static file server so plain HTML/CSS/JS
  * and brand-new starter folders preview in 1 click without requiring Node frameworks or Python.
  */
-export async function startBuiltinStaticServer(workspaceDir, preferredPort = 4173) {
+export async function startBuiltinStaticServer(
+  workspaceDir,
+  preferredPort = 4173,
+  { onDiagnostic } = {},
+) {
+  const reportStaticDiag = (source, err) => {
+    try {
+      if (typeof onDiagnostic === 'function') {
+        onDiagnostic({
+          category: 'proxy_error',
+          source,
+          message: err instanceof Error ? err.message : String(err || 'Static server error'),
+          stack: err instanceof Error && err.stack ? err.stack : '',
+        });
+      }
+    } catch {
+      // never interrupt static preview serving
+    }
+  };
   const rootDir = resolveStaticRoot(workspaceDir);
   const projectLabel = path.basename(path.resolve(workspaceDir)) || 'My New App';
   const port = await findAvailablePort([
@@ -323,11 +341,14 @@ export async function startBuiltinStaticServer(workspaceDir, preferredPort = 417
       } else {
         res.end(data);
       }
-    } catch {
+    } catch (err) {
+      reportStaticDiag('static_read', err);
       res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('Internal Server Error');
     }
   });
+
+  server.on('error', (err) => reportStaticDiag('static_server', err));
 
   server.on('connection', (sock) => {
     sockets.add(sock);

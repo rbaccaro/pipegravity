@@ -811,11 +811,26 @@ async function resolveUpgradeUpstreamHost(
 export async function createBridgeProxy({
   getTargetPort,
   getProjectContext,
+  onDiagnostic,
   preferredPorts = CANDIDATE_BRIDGE_PORTS,
   upgradeRetryCount = 5,
   upgradeRetryDelayMs = 200,
   upgradeProbeTimeoutMs = 250,
 } = {}) {
+  const reportProxyDiag = (source, err) => {
+    try {
+      if (typeof onDiagnostic === 'function') {
+        onDiagnostic({
+          category: 'proxy_error',
+          source,
+          message: err instanceof Error ? err.message : String(err || 'Bridge proxy error'),
+          stack: err instanceof Error && err.stack ? err.stack : '',
+        });
+      }
+    } catch {
+      // Diagnostic reporting must never disrupt proxy traffic
+    }
+  };
   const bridgePort = await findAvailablePort(preferredPorts);
   let actualBridgePort = bridgePort;
 
@@ -1029,9 +1044,13 @@ export async function createBridgeProxy({
   server.on('upgrade', handleUpgrade);
 
   await new Promise((resolve, reject) => {
-    server.once('error', reject);
+    server.once('error', (err) => {
+      reportProxyDiag('bridge_bind', err);
+      reject(err);
+    });
     server.listen(bridgePort, '127.0.0.1', () => resolve());
   });
+  server.on('error', (err) => reportProxyDiag('bridge_server', err));
 
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : bridgePort;

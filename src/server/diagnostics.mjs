@@ -18,9 +18,13 @@ const SECRET_REDACTION_PATTERNS = [
   /\bxox[baprs]-[A-Za-z0-9-]{10,}/g,
   /\bhf_[A-Za-z0-9]{20,}/g,
   /\bya29\.[A-Za-z0-9._-]{16,}/g,
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
+  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi,
   /(https?:\/\/|postgres(?:ql)?:\/\/|mysql:\/\/|mongodb(?:\+srv)?:\/\/|rediss?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi,
+  /([?&](?:token|access_token|id_token|api_key|apikey|key|secret|password|auth)=)([^&\s"']+)/gi,
+  /\b((?:CLOUDSDK_AUTH_[A-Z0-9_]+|FIREBASE_TOKEN|GH_TOKEN|GITHUB_TOKEN|NPM_TOKEN|[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY))\s*=\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s"';]+)/g,
 ];
+
+const EMAIL_REDACTION_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
 export function getDiagnosticsFilePath(env = process.env) {
   const pluginDataDir = typeof env?.PLUGIN_DATA === 'string' ? env.PLUGIN_DATA.trim() : '';
@@ -68,10 +72,13 @@ export function sanitizeDiagnosticText(rawInput, maxLen = 1600) {
   for (const regex of SECRET_REDACTION_PATTERNS) {
     if (regex.source.startsWith('(https?:')) {
       text = text.replace(regex, '$1[REDACTED]@');
+    } else if (regex.source.startsWith('([?&]') || regex.source.startsWith('\\b((?:CLOUDSDK_AUTH_')) {
+      text = text.replace(regex, '$1[REDACTED_SECRET]');
     } else {
       text = text.replace(regex, '[REDACTED_SECRET]');
     }
   }
+  text = text.replace(EMAIL_REDACTION_RE, '[REDACTED_EMAIL]');
 
   return text.trim().slice(0, maxLen);
 }
@@ -126,7 +133,7 @@ function saveRawEntries(entries, diagFilePath) {
     fs.mkdirSync(path.dirname(diagFilePath), { recursive: true });
     const capped = entries.slice(-MAX_DIAGNOSTIC_ENTRIES);
     const payload = capped.length > 0 ? `${capped.map((e) => JSON.stringify(e)).join('\n')}\n` : '';
-    fs.writeFileSync(diagFilePath, payload, 'utf8');
+    fs.writeFileSync(diagFilePath, payload, { encoding: 'utf8', mode: 0o600 });
   } catch {
     // Silent ring buffer must never throw or interrupt user workflows
   }
@@ -193,17 +200,36 @@ export function recordDiagnostic(
   return record;
 }
 
-export const PLUGIN_ERROR_CATEGORIES = new Set(['server_error', 'ui_error', 'proxy_error']);
+export const PLUGIN_ERROR_CATEGORIES = new Set([
+  'server_error',
+  'ui_error',
+  'proxy_error',
+  'integration_error',
+]);
 export const UPSTREAM_DIAGNOSTIC_CATEGORIES = new Set([
   'server_error',
   'ui_error',
   'proxy_error',
+  'integration_error',
   'preview_boot_error',
   'mcp_timeout',
 ]);
 
 export function isPluginErrorCategory(category) {
   return PLUGIN_ERROR_CATEGORIES.has(String(category || ''));
+}
+
+/**
+ * Classifies whether a diagnostic category belongs to the user's application
+ * (`'user_app'` -> route to Fix in Chat / Auto-Heal, never GitHub Issue) or
+ * to PipeGravity itself (`'plugin_bug'` -> eligible for Report Plugin Bug / GH Issue).
+ * @param {string} category
+ * @returns {'plugin_bug' | 'user_app'}
+ */
+export function classifyErrorRoute(category) {
+  const cat = String(category || '').trim().toLowerCase();
+  if (UPSTREAM_DIAGNOSTIC_CATEGORIES.has(cat)) return 'plugin_bug';
+  return 'user_app';
 }
 
 export function normalizePluginVersion(version) {

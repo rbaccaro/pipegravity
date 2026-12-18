@@ -98,7 +98,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.20';
+const SERVER_VERSION = '0.3.21';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -484,6 +484,10 @@ async function ensureSessionBridgeProxy(ws) {
 
   session.bridgeProxyPromise = createBridgeProxy({
     preferredPorts: availablePreferred.length > 0 ? availablePreferred : [0],
+    onDiagnostic: (d) => {
+      const entry = recordDiagnostic({ ...d, version: SERVER_VERSION });
+      maybeAutoReportCrash(entry);
+    },
     getTargetPort: () => {
       const stack = detectWorkspaceStack(session.workspace, getWorkspaceOverrides(session.workspace));
       return getEffectiveDevPort(session, stack);
@@ -1559,7 +1563,12 @@ async function handleTogglePreview(ws, action) {
 
   if (stack.devCommand === BUILTIN_STATIC_CMD) {
     if (!session.staticPreviewServer) {
-      const srv = await startBuiltinStaticServer(ws, stack.devPort);
+      const srv = await startBuiltinStaticServer(ws, stack.devPort, {
+        onDiagnostic: (d) => {
+          const entry = recordDiagnostic({ ...d, version: SERVER_VERSION });
+          maybeAutoReportCrash(entry);
+        },
+      });
       session.staticPreviewServer = srv;
       session.staticPreviewPort = srv.port;
     }
@@ -2105,6 +2114,9 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
   setWorkspaceStepRecord(ws, def.recordKey, { status: 'running' });
 
   const extraEnv = {};
+  if (def.prodProtected && confirmProd === true) {
+    extraEnv.PIPEGRAVITY_CONFIRMED_PROD = '1';
+  }
   if (
     stepName === 'deploy_stage' ||
     stepName === 'deploy_stage_fast' ||
@@ -3287,13 +3299,14 @@ async function onJsonRpcLine(rawLine) {
       error: { code: -32601, message: `Method not found: ${method}` },
     });
   } catch (err) {
-    recordDiagnostic({
+    const entry = recordDiagnostic({
       category: 'server_error',
       source: 'rpc',
       message: err instanceof Error ? err.message : String(err),
       stack: err instanceof Error && err.stack ? err.stack : '',
       version: SERVER_VERSION,
     });
+    maybeAutoReportCrash(entry);
     sendJsonRpc({
       jsonrpc: '2.0',
       id,

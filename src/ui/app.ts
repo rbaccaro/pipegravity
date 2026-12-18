@@ -7,6 +7,13 @@ import {
 import { z } from 'zod';
 import { ICONS } from './icons';
 import {
+  diagnoseStepFailure,
+  formatBoundedFailureLog,
+  getStepWhyText,
+  resolvePublishPipeline,
+  sanitizeCommandOrLog,
+} from '../server/publish-pipeline.mjs';
+import {
   AUX_PANE_TIMEOUT_MS,
   UI_MESSAGE_TIMEOUT_MS,
   UPDATE_CONTEXT_TIMEOUT_MS,
@@ -28,7 +35,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.20' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.21' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -185,6 +192,13 @@ let remoteUrlDraft = '';
 let confirmDisconnectRemote = false;
 let showPublishPrForm = false;
 let prSubmitInFlight = false;
+let useFastStageDeploy = false;
+let guidedQueue: string[] = [];
+let guidedActiveStep = '';
+let guidedTotalSteps = 0;
+let guidedCompletedSteps = 0;
+let guidedLastRunId = '';
+let guidedCompletedMsg = '';
 let prTitleDraft = '';
 let prDraftMode = true;
 let prTargetRepoDraft: 'upstream' | 'origin' = 'upstream';
@@ -348,7 +362,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.20 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.21 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -386,7 +400,7 @@ function renderPluginErrorBanner() {
     <div class="pg-subtitle" style="word-break:break-word;font-family:var(--pg-mono);font-size:11px;">${escapeHtml(err.message.slice(0, 220))}</div>
     <div class="pg-actions-row">
       <button id="btn-banner-report-pr" class="pg-btn primary" type="button">${ICONS.sparkles} ${ghAuthed ? 'Fix Locally &amp; Open PR' : 'Fix Locally'}</button>
-      <button id="btn-banner-review-about" class="pg-btn" type="button">${ghAuthed ? 'Review in About' : 'Open Issue / Sign In'}</button>
+      <button id="btn-banner-review-about" class="pg-btn" type="button">${ICONS.github} Report Plugin Bug</button>
     </div>
   `;
 
@@ -397,8 +411,8 @@ function renderPluginErrorBanner() {
   });
 
   document.getElementById('btn-banner-review-about')?.addEventListener('click', () => {
-    feedbackKindDraft = 'pr';
-    evolvePromptDraft = `Fix plugin runtime error: ${err.message}`;
+    feedbackKindDraft = 'bug';
+    evolvePromptDraft = `PipeGravity plugin runtime error: ${err.message}`;
     activePluginError = null;
     renderPluginErrorBanner();
     openDrawer('settings', 'help');
@@ -1697,12 +1711,63 @@ async function switchWorkspaceFromUi(targetWorkspace: string) {
 
 function renderRunConsoleBlock(run: NonNullable<PipeGravitySnapshot['currentRun']>): string {
   const allowMsg = canSendMessage();
+  const safeCmd = sanitizeCommandOrLog(run.command || '');
+  const safeLog = sanitizeCommandOrLog(run.logTail || '');
+  const defaultOpen = run.status === 'running' || run.status === 'failed' || forceExpandConsole;
+  const statusIcon =
+    run.status === 'passed'
+      ? '✓'
+      : run.status === 'failed'
+        ? '✕'
+        : run.status === 'running'
+          ? '◌'
+          : '○';
+  const statusCls =
+    run.status === 'passed'
+      ? 'success'
+      : run.status === 'failed'
+        ? 'danger'
+        : run.status === 'running'
+          ? 'warning'
+          : '';
+  const durationText = formatDuration((run.finishedAt || Date.now()) - run.startedAt);
+  const whyText = getStepWhyText(run.step);
+
+  // Target context badges (never print secret values)
+  const ctxBadges: string[] = [];
+  if (snapshot?.git?.branch) ctxBadges.push(`branch: ${snapshot.git.branch}`);
+  if (run.step === 'git_sync' && (snapshot?.stack?.githubAccount || snapshot?.git?.ghLogin)) {
+    ctxBadges.push(`@${snapshot.stack.githubAccount || snapshot.git.ghLogin}`);
+  }
+  if (
+    (run.step === 'deploy_stage' ||
+      run.step === 'deploy_stage_fast' ||
+      run.step === 'stage_e2e' ||
+      run.step === 'deploy_prod' ||
+      run.step === 'rollback_prod') &&
+    snapshot?.stack?.cloud
+  ) {
+    const c = snapshot.stack.cloud;
+    if (c.gcpProjectId) ctxBadges.push(`gcp: ${c.gcpProjectId}${c.gcpRegion ? ` (${c.gcpRegion})` : ''}`);
+  }
+  if (run.step === 'stage_e2e' && snapshot?.stack?.stageUrl) {
+    ctxBadges.push(`PLAYWRIGHT_BASE_URL=${formatDisplayHost(snapshot.stack.stageUrl)}`);
+  }
+
+  const diagnosis =
+    run.status === 'failed'
+      ? diagnoseStepFailure(safeLog, { step: run.step, command: safeCmd })
+      : null;
+
   return `
-    <div class="pg-console">
-      <div class="pg-console-head">
-        <span id="console-title">${escapeHtml(run.label)} · ${escapeHtml(run.status.toUpperCase())}</span>
-        <div class="pg-actions-row">
-          <span id="console-timer" class="pg-badge">${formatDuration((run.finishedAt || Date.now()) - run.startedAt)}</span>
+    <details class="pg-console pg-step-accordion" ${defaultOpen ? 'open' : ''}>
+      <summary class="pg-console-head" aria-expanded="${defaultOpen ? 'true' : 'false'}">
+        <span id="console-title" style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
+          <span class="pg-badge ${statusCls}" style="font-size:10.5px;">${statusIcon} ${escapeHtml(run.status === 'passed' ? 'Passed' : run.status === 'failed' ? 'Failed' : run.status === 'running' ? 'Running' : 'Stopped')}</span>
+          <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(run.label)}</strong>
+        </span>
+        <div class="pg-actions-row" style="flex-shrink:0;">
+          <span id="console-timer" class="pg-badge" role="status" aria-live="polite">${durationText}</span>
           ${
             run.status === 'running'
               ? `<button id="btn-stop-run" class="pg-pill-btn danger-soft" type="button">Stop</button>`
@@ -1710,8 +1775,8 @@ function renderRunConsoleBlock(run: NonNullable<PipeGravitySnapshot['currentRun'
           }
           ${
             run.status === 'failed' && allowMsg
-              ? `<button id="btn-send-failure" class="pg-pill-btn" type="button">${ICONS.sparkles} Fix</button>
-                 <button id="btn-quiet-failure" class="pg-pill-btn primary" type="button" title="Fix quietly in background">${ICONS.zap}</button>`
+              ? `<button id="btn-send-failure" class="pg-pill-btn primary" type="button">${ICONS.sparkles} Fix in Chat</button>
+                 <button id="btn-quiet-failure" class="pg-pill-btn" type="button" title="Fix quietly in background">${ICONS.zap}</button>`
               : ''
           }
           ${
@@ -1720,20 +1785,69 @@ function renderRunConsoleBlock(run: NonNullable<PipeGravitySnapshot['currentRun'
               : ''
           }
         </div>
+      </summary>
+      <div class="pg-step-accordion-body">
+        <div class="pg-subtitle" style="font-size:11px;">${escapeHtml(whyText)}</div>
+        ${
+          safeCmd
+            ? `<div class="pg-cmd-bar">
+                 <code class="pg-cmd-text" title="${escapeHtml(safeCmd)}">$ ${escapeHtml(safeCmd)}</code>
+                 <button class="pg-header-icon-btn" data-copy-cmd="${escapeHtml(safeCmd)}" type="button" title="Copy command" aria-label="Copy command">${ICONS.copy}</button>
+               </div>`
+            : ''
+        }
+        ${
+          ctxBadges.length > 0
+            ? `<div class="pg-actions-row" style="gap:4px;">${ctxBadges
+                .map((b) => `<span class="pg-badge mono" style="font-size:10px;">${escapeHtml(b)}</span>`)
+                .join('')}</div>`
+            : ''
+        }
+        ${
+          diagnosis
+            ? `<div class="pg-diag-banner" role="alert">
+                 <div style="font-weight:600;font-size:11.5px;color:var(--pg-danger);">${ICONS.alert} ${escapeHtml(diagnosis.title)}</div>
+                 <div class="pg-subtitle" style="font-size:11px;color:var(--pg-text);">${escapeHtml(diagnosis.explanation)}</div>
+                 <div class="pg-subtitle" style="font-size:11px;"><strong>Suggested fix:</strong> ${escapeHtml(diagnosis.suggestion)}</div>
+               </div>`
+            : ''
+        }
+        <pre id="console-pre" class="pg-console-pre" role="log" aria-live="polite">${escapeHtml(safeLog)}</pre>
       </div>
-      <pre id="console-pre" class="pg-console-pre">${escapeHtml(run.logTail || '')}</pre>
-    </div>
+    </details>
   `;
 }
 
 function bindRunConsoleListeners(rootEl: HTMLElement) {
-  rootEl.querySelector('#btn-stop-run')?.addEventListener('click', async () => {
+  rootEl.querySelectorAll('.pg-step-accordion').forEach((det) => {
+    det.addEventListener('toggle', () => {
+      const sum = det.querySelector('summary');
+      if (sum) sum.setAttribute('aria-expanded', (det as HTMLDetailsElement).open ? 'true' : 'false');
+    });
+  });
+
+  rootEl.querySelectorAll('[data-copy-cmd]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const cmd = (btn as HTMLElement).dataset.copyCmd || '';
+      if (cmd) void copyTextToClipboard(cmd, 'Copied command.');
+    });
+  });
+
+  rootEl.querySelector('#btn-stop-run')?.addEventListener('click', async (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    guidedQueue = [];
+    guidedActiveStep = '';
     const res = await callAppTool('app_cancel_run');
     if (res.structuredContent) {
       applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
     }
   });
-  rootEl.querySelector('#btn-hide-log')?.addEventListener('click', () => {
+  rootEl.querySelector('#btn-hide-log')?.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
     forceExpandConsole = false;
     if (publishPopoverOpen) renderPublishPopover();
     if (activeDrawer === 'settings') renderSettingsDrawer();
@@ -1742,24 +1856,35 @@ function bindRunConsoleListeners(rootEl: HTMLElement) {
   const sendRunFailure = async (background: boolean) => {
     if (!snapshot?.currentRun) return;
     const r = snapshot.currentRun;
+    const safeCmd = sanitizeCommandOrLog(r.command || '');
+    const boundedLog = formatBoundedFailureLog(r.logTail || '');
+    const diag = diagnoseStepFailure(r.logTail || '', { step: r.step, command: safeCmd });
     const prompt = [
-      `Step **${r.label}** (\`${r.command}\`) failed in \`${snapshot.workspace}\`. Please inspect the output below and fix the root cause:`,
+      `Step **${r.label}** (\`${safeCmd}\`) failed in \`${snapshot.workspace}\`.`,
+      `- **Diagnosis:** ${diag.title} — ${diag.explanation}`,
+      `- **Suggested direction:** ${diag.suggestion}`,
+      '',
+      'Please inspect the sanitized output below and fix the root cause:',
       '',
       '```text',
-      r.logTail.slice(-6000),
+      boundedLog,
       '```',
     ].join('\n');
     await sendPromptToAgent(
       prompt,
-      background ? 'Dispatched quiet background fix.' : 'Sent failure output to Antigravity chat.',
+      background ? 'Dispatched quiet background fix.' : 'Sent failure diagnosis & log to Antigravity chat.',
       { background },
     );
   };
 
-  rootEl.querySelector('#btn-send-failure')?.addEventListener('click', () => {
+  rootEl.querySelector('#btn-send-failure')?.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
     void sendRunFailure(false);
   });
-  rootEl.querySelector('#btn-quiet-failure')?.addEventListener('click', () => {
+  rootEl.querySelector('#btn-quiet-failure')?.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
     void sendRunFailure(true);
   });
 
@@ -1808,11 +1933,13 @@ function renderPublishPopover() {
     publishSteps.has(run?.step || '') &&
     (run?.status === 'running' || run?.status === 'failed' || forceExpandConsole);
 
-  const checksPassed = Boolean(
-    snapshot.steps.full_verify?.status === 'passed' ||
-      snapshot.steps.fast_check?.status === 'passed',
-  );
-  const stagePassed = Boolean(snapshot.steps.deploy_stage?.status === 'passed');
+  const pipeline = resolvePublishPipeline(snapshot, { useFastStageDeploy });
+  const { stage1, stage2, stage3, stage4, preReleaseSteps, preReleaseLabel } = pipeline;
+
+  const checksPassed = stage4.checksPassed;
+  const stagePassed = stage4.stagePassed;
+  const stageE2ePassed = stage4.stageE2ePassed;
+  const guidedInFlight = Boolean(guidedActiveStep);
 
   const statusLine = hasPreviewErrors
     ? `Fix ${capturedErrors.length} preview error${capturedErrors.length === 1 ? '' : 's'} before releasing`
@@ -1871,6 +1998,26 @@ function renderPublishPopover() {
         ${ecosystem.cloud.providerLabel && hasAnyCloud ? `<span class="pg-badge success">${escapeHtml(ecosystem.cloud.providerLabel)}</span>` : ''}
       </div>
       ${
+        preReleaseSteps.length >= 2
+          ? `<div class="pg-prerelease-bar">
+               <div style="min-width:0;flex:1;">
+                 <div style="font-weight:600;font-size:12px;">${guidedInFlight ? `Running ${guidedCompletedSteps + 1}/${guidedTotalSteps}…` : escapeHtml(preReleaseLabel)}</div>
+                 <div class="pg-subtitle" style="font-size:10.5px;">Chains configured pre-prod stages &amp; pauses before Production.</div>
+               </div>
+               <button id="pub-run-prerelease" class="pg-btn primary" ${isRunning || guidedInFlight ? 'disabled' : ''} type="button">
+                 ${ICONS.play} ${guidedInFlight ? 'Running…' : escapeHtml(preReleaseLabel)}
+               </button>
+             </div>`
+          : ''
+      }
+      ${
+        guidedCompletedMsg
+          ? `<div class="pg-pub-health-strip" role="status" aria-live="polite" style="border-color:var(--pg-success,#22c55e);">
+               <span>✓ ${escapeHtml(guidedCompletedMsg)}</span>
+             </div>`
+          : ''
+      }
+      ${
         !snapshot.openspec.initialized && allowMsg
           ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-radius:8px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:11px;">
                <span class="pg-subtitle" style="font-size:11px;">No <code>openspec/</code> context yet</span>
@@ -1881,12 +2028,13 @@ function renderPublishPopover() {
     }
 
     ${
-      hasChecks || Boolean(snapshot.openspec.initialized && snapshot.openspec.validateCommand)
+      stage1.visible
         ? `
       <div class="pg-pub-stage">
         <div class="pg-pub-stage-head">
-          <span class="pg-pub-stage-title">${ICONS.check}<span>Verify &amp; Test</span></span>
+          <span class="pg-pub-stage-title">${ICONS.check}<span>1 · Preflight &amp; Quality</span></span>
           <div class="pg-actions-row">
+            <span class="pg-stage-pill">Auto</span>
             ${
               renderStepPill('Checks', snapshot.steps.full_verify || snapshot.steps.fast_check) ||
               ''
@@ -1899,23 +2047,44 @@ function renderPublishPopover() {
             }
           </div>
         </div>
-        <div class="pg-actions-row">
-          ${
-            primaryCheckStep
-              ? `<button class="pg-btn" data-run-step="${primaryCheckStep}" ${isRunning ? 'disabled' : ''} type="button">${ICONS.check} Run Checks</button>`
-              : ''
-          }
-          ${
-            gates.e2eTest
-              ? `<button class="pg-btn" data-run-step="e2e_test" ${isRunning ? 'disabled' : ''} type="button">${ICONS.play} Playwright E2E</button>`
-              : ''
-          }
-          ${
-            snapshot.openspec.initialized && snapshot.openspec.validateCommand
-              ? `<button class="pg-btn" data-run-step="openspec_validate" ${isRunning ? 'disabled' : ''} type="button">Validate Specs</button>`
-              : ''
-          }
-        </div>
+        <div class="pg-subtitle" style="font-size:11px;">${escapeHtml(stage1.subtitle)}</div>
+        ${
+          stage1.badges.envMissingCount > 0 || stage1.badges.openTasksCount > 0
+            ? `<div class="pg-actions-row" style="gap:5px;">
+                 ${
+                   stage1.badges.envMissingCount > 0
+                     ? `<span class="pg-badge warning">${stage1.badges.envMissingCount} missing .env key${stage1.badges.envMissingCount === 1 ? '' : 's'}</span>`
+                     : ''
+                 }
+                 ${
+                   stage1.badges.openTasksCount > 0
+                     ? `<span class="pg-badge">${stage1.badges.openTasksCount} open OpenSpec task${stage1.badges.openTasksCount === 1 ? '' : 's'}</span>`
+                     : ''
+                 }
+               </div>`
+            : ''
+        }
+        ${
+          stage1.configured
+            ? `<div class="pg-actions-row">
+                 ${
+                   primaryCheckStep
+                     ? `<button class="pg-btn" data-run-step="${primaryCheckStep}" ${isRunning ? 'disabled' : ''} type="button">${ICONS.check} Run Checks</button>`
+                     : ''
+                 }
+                 ${
+                   gates.e2eTest
+                     ? `<button class="pg-btn" data-run-step="e2e_test" ${isRunning ? 'disabled' : ''} type="button">${ICONS.play} Playwright E2E</button>`
+                     : ''
+                 }
+                 ${
+                   snapshot.openspec.initialized && snapshot.openspec.validateCommand
+                     ? `<button class="pg-btn" data-run-step="openspec_validate" ${isRunning ? 'disabled' : ''} type="button">Validate Specs</button>`
+                     : ''
+                 }
+               </div>`
+            : ''
+        }
       </div>`
         : ''
     }
@@ -1923,23 +2092,19 @@ function renderPublishPopover() {
     ${
       g.isRepo && !releaseBlocked
         ? (() => {
-            const hostType = g.remoteHostType || (g.remoteUrl ? 'github' : 'none');
+            const hostType = stage2.hostType;
             const isNonGithubWebHost = hostType === 'gitlab' || hostType === 'bitbucket';
             const isGithubRemote = !isNonGithubWebHost;
-            const remoteTitle =
-              hostType === 'gitlab'
-                ? 'GitLab & Upstream'
-                : hostType === 'bitbucket'
-                  ? 'Bitbucket & Upstream'
-                  : hostType === 'generic'
-                    ? 'Git Remote'
-                    : 'GitHub & Upstream';
             return `
       <div class="pg-pub-stage">
         <div class="pg-pub-stage-head">
-          <span class="pg-pub-stage-title">${isGithubRemote ? ICONS.github : ICONS.branch}<span>${remoteTitle}</span></span>
-          <span class="pg-badge">${escapeHtml(g.branch)}</span>
+          <span class="pg-pub-stage-title">${isGithubRemote ? ICONS.github : ICONS.branch}<span>2 · ${escapeHtml(stage2.title)}</span></span>
+          <div class="pg-actions-row" style="gap:4px;">
+            ${stage2.githubAccount && isGithubRemote ? `<span class="pg-badge mono" style="font-size:10px;">@${escapeHtml(stage2.githubAccount)}</span>` : ''}
+            <span class="pg-badge">${escapeHtml(g.branch)}</span>
+          </div>
         </div>
+        <div class="pg-subtitle" style="font-size:11px;">${escapeHtml(stage2.subtitle)}${g.behindCount > 0 ? ` (${g.behindCount} behind)` : ''}</div>
         ${
           g.remoteUrl
             ? `
@@ -2018,9 +2183,15 @@ function renderPublishPopover() {
         ? `
       <div class="pg-pub-stage">
         <div class="pg-pub-stage-head">
-          <span class="pg-pub-stage-title">${ICONS.cloud}<span>Staging</span></span>
-          ${renderStepPill('Stage', snapshot.steps.deploy_stage) || ''}
+          <span class="pg-pub-stage-title">${ICONS.cloud}<span>3 · Staging</span></span>
+          <div class="pg-actions-row" style="gap:4px;">
+            <span class="pg-stage-pill">Auto</span>
+            ${renderStepPill('Stage', snapshot.steps.deploy_stage || snapshot.steps.deploy_stage_fast) || ''}
+            ${gates.stageE2e ? renderStepPill('Stage E2E', snapshot.steps.stage_e2e) || '' : ''}
+          </div>
         </div>
+        <div class="pg-subtitle" style="font-size:11px;">${escapeHtml(stage3.subtitle)}</div>
+        ${stage3.cloudIdentityLabel ? `<div class="pg-badge mono" style="font-size:10px;align-self:flex-start;">${escapeHtml(stage3.cloudIdentityLabel)}</div>` : ''}
         ${
           stageUrl
             ? `
@@ -2031,17 +2202,25 @@ function renderPublishPopover() {
                 <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(stageUrl)}">${escapeHtml(formatDisplayHost(stageUrl))}</strong>
               </div>
               <div class="pg-actions-row" style="flex-shrink:0;">
-                <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(stageUrl)}" type="button" title="Copy Staging URL">${ICONS.copy}</button>
-                <button class="pg-header-icon-btn" data-open-url="${escapeHtml(stageUrl)}" type="button" title="Open Staging">${ICONS.external}</button>
+                <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(stageUrl)}" type="button" title="Copy Staging URL" aria-label="Copy Staging URL">${ICONS.copy}</button>
+                <button class="pg-header-icon-btn" data-open-url="${escapeHtml(stageUrl)}" type="button" title="Open Staging" aria-label="Open Staging">${ICONS.external}</button>
               </div>
             </div>
           </div>`
             : ''
         }
+        ${
+          stage3.hasFastToggle
+            ? `<label style="display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--pg-text-secondary);cursor:pointer;">
+                 <input id="pub-fast-stage-toggle" type="checkbox" ${useFastStageDeploy ? 'checked' : ''} />
+                 <span>Use fast incremental staging deploy</span>
+               </label>`
+            : ''
+        }
         <div class="pg-actions-row">
           ${
-            gates.deployStage
-              ? `<button class="pg-btn ${!hasProd ? 'primary' : ''}" data-run-step="deploy_stage" ${isRunning ? 'disabled' : ''} type="button">Deploy to Stage</button>`
+            stage3.activeDeployStep
+              ? `<button class="pg-btn ${!hasProd ? 'primary' : ''}" data-run-step="${stage3.activeDeployStep}" ${isRunning ? 'disabled' : ''} type="button">${useFastStageDeploy && stage3.hasFastToggle ? 'Fast Deploy Stage' : 'Deploy to Stage'}</button>`
               : ''
           }
           ${
@@ -2051,7 +2230,13 @@ function renderPublishPopover() {
           }
         </div>
       </div>`
-        : ''
+        : hasProd && !releaseBlocked
+          ? `<details class="pg-details" style="padding:7px 10px;">
+               <summary style="font-size:11.5px;color:var(--pg-text-secondary);">+ Add Staging Environment (Optional)</summary>
+               <div class="pg-subtitle" style="margin:6px 0;">Verify changes on an isolated preview URL before promoting to Production.</div>
+               <button id="pub-add-staging-link" class="pg-btn" type="button">Configure Staging in Settings →</button>
+             </details>`
+          : ''
     }
 
     ${
@@ -2059,9 +2244,13 @@ function renderPublishPopover() {
         ? `
       <div class="pg-pub-stage">
         <div class="pg-pub-stage-head">
-          <span class="pg-pub-stage-title">${ICONS.globe}<span>Production</span></span>
-          ${renderStepPill('Prod', snapshot.steps.deploy_prod) || ''}
+          <span class="pg-pub-stage-title">${ICONS.globe}<span>4 · Production</span></span>
+          <div class="pg-actions-row" style="gap:4px;">
+            <span class="pg-stage-pill manual">Manual Gate</span>
+            ${renderStepPill('Prod', snapshot.steps.deploy_prod) || ''}
+          </div>
         </div>
+        <div class="pg-subtitle" style="font-size:11px;">${escapeHtml(stage4.subtitle)}</div>
         ${
           prodUrl
             ? `
@@ -2072,8 +2261,8 @@ function renderPublishPopover() {
                 <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(prodUrl)}">${escapeHtml(formatDisplayHost(prodUrl))}</strong>
               </div>
               <div class="pg-actions-row" style="flex-shrink:0;">
-                <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(prodUrl)}" type="button" title="Copy Production URL">${ICONS.copy}</button>
-                <button class="pg-header-icon-btn" data-open-url="${escapeHtml(prodUrl)}" type="button" title="Open Production">${ICONS.external}</button>
+                <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(prodUrl)}" type="button" title="Copy Production URL" aria-label="Copy Production URL">${ICONS.copy}</button>
+                <button class="pg-header-icon-btn" data-open-url="${escapeHtml(prodUrl)}" type="button" title="Open Production" aria-label="Open Production">${ICONS.external}</button>
               </div>
             </div>
           </div>`
@@ -2082,17 +2271,27 @@ function renderPublishPopover() {
         ${
           pendingProdAction
             ? `
-          <div class="pg-confirm-box">
+          <div class="pg-confirm-box" role="alertdialog" aria-label="Confirm Production Action">
             <span>Confirm <strong>${pendingProdAction === 'deploy_prod' ? 'Promote to Production' : 'Rollback Production'}</strong>?</span>
-            ${
-              pendingProdAction === 'deploy_prod'
-                ? `<div class="pg-subtitle">
-                     Preview ${snapshot.preview.running ? '✓' : '○'}
-                     ${hasChecks ? ` · Checks ${checksPassed ? '✓' : '○'}` : ''}
-                     ${hasStage ? ` · Stage ${stagePassed ? '✓' : '○'}` : ''}
-                   </div>`
-                : ''
-            }
+            <div class="pg-prod-summary">
+              ${prodUrl ? `<div><strong>Target:</strong> <span class="mono">${escapeHtml(formatDisplayHost(prodUrl))}</span></div>` : ''}
+              ${stage4.cloudIdentityLabel ? `<div><strong>Identity:</strong> <span class="mono">${escapeHtml(stage4.cloudIdentityLabel)}</span></div>` : ''}
+              ${
+                (pendingProdAction === 'deploy_prod' ? stage4.deployCommand : stage4.rollbackCommand)
+                  ? `<div><strong>Command:</strong> <code style="word-break:break-all;">${escapeHtml(pendingProdAction === 'deploy_prod' ? stage4.deployCommand : stage4.rollbackCommand)}</code></div>`
+                  : ''
+              }
+              ${
+                pendingProdAction === 'deploy_prod'
+                  ? `<div class="pg-subtitle" style="margin-top:2px;">
+                       Preview ${snapshot.preview.running ? '✓' : '○'}
+                       ${hasChecks ? ` · Checks ${checksPassed ? '✓' : '○'}` : ''}
+                       ${hasStage ? ` · Stage ${stagePassed ? '✓' : '○'}` : ''}
+                       ${gates.stageE2e ? ` · Stage E2E ${stageE2ePassed ? '✓' : '○'}` : ''}
+                     </div>`
+                  : ''
+              }
+            </div>
             <div class="pg-actions-row">
               <button id="btn-confirm-prod" class="pg-btn danger" type="button">Confirm</button>
               <button id="btn-cancel-prod" class="pg-btn" type="button">Cancel</button>
@@ -2102,7 +2301,7 @@ function renderPublishPopover() {
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
             ${
               gates.deployProd
-                ? `<button id="btn-req-prod" class="pg-pub-cta-pill" style="height:32px;padding:0 14px;" ${isRunning ? 'disabled' : ''} type="button">Promote to Production</button>`
+                ? `<button id="btn-req-prod" class="pg-pub-cta-pill" style="height:34px;padding:0 14px;" ${isRunning ? 'disabled' : ''} type="button">Promote to Production</button>`
                 : `<button id="pub-set-url-link" class="pg-pub-link-btn" type="button">Configure deploy command →</button>`
             }
             ${
@@ -2151,6 +2350,26 @@ function renderPublishPopover() {
   if (showPublishRunLog && run) {
     bindRunConsoleListeners(pop);
   }
+
+  pop.querySelector('#pub-run-prerelease')?.addEventListener('click', () => {
+    if (!snapshot || isRunning || guidedInFlight || preReleaseSteps.length === 0) return;
+    guidedCompletedMsg = '';
+    guidedTotalSteps = preReleaseSteps.length;
+    guidedCompletedSteps = 0;
+    guidedQueue = preReleaseSteps.slice(1);
+    guidedActiveStep = preReleaseSteps[0];
+    guidedLastRunId = snapshot.currentRun?.runId || '';
+    void triggerStep(guidedActiveStep, false);
+  });
+  const fastToggle = pop.querySelector('#pub-fast-stage-toggle') as HTMLInputElement | null;
+  fastToggle?.addEventListener('change', () => {
+    useFastStageDeploy = Boolean(fastToggle.checked);
+    renderPublishPopover();
+  });
+  pop.querySelector('#pub-add-staging-link')?.addEventListener('click', () => {
+    setPublishPopoverOpen(false);
+    openDrawer('settings', 'hosting');
+  });
 
   pop.querySelector('#pub-start-preview')?.addEventListener('click', () => {
     void startOrTogglePreview('start');
@@ -5483,7 +5702,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:12px;height:12px;"></span>
           <strong style="font-size:13px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.20</span>
+          <span class="pg-badge">v0.3.21</span>
         </div>
         <div class="pg-actions-row">
           <span class="pg-badge ${hasUpdate ? 'warning' : upd?.checked && upd.ok ? 'success' : ''}">
@@ -5605,11 +5824,18 @@ function renderSettingsDrawer() {
       ${
         proposalPreviewCache
           ? `
-        <div class="pg-details" style="display:flex;flex-direction:column;gap:8px;">
-          <div style="font-weight:600;font-size:12px;">Sanitized Issue Preview (Zero Secrets):</div>
+        <div class="pg-details" role="region" aria-label="Sanitized GitHub Issue Preview" style="display:flex;flex-direction:column;gap:8px;">
+          <div class="pg-card-head">
+            <span style="font-weight:600;font-size:12px;">Sanitized Issue Preview (Zero Secrets)</span>
+            <div class="pg-actions-row" style="gap:4px;">
+              <span class="pg-badge">${feedbackKindDraft === 'bug' ? 'bug' : 'enhancement'}</span>
+              <span class="pg-badge">triage</span>
+            </div>
+          </div>
           <pre class="pg-error-stack" style="max-height:130px;">${escapeHtml(`# ${proposalPreviewCache.title}\n\n${proposalPreviewCache.body}`)}</pre>
           <div class="pg-actions-row">
             <button id="btn-confirm-upstream-issue" class="pg-btn primary" type="button">${ICONS.github} Submit Issue ↗</button>
+            <button id="btn-copy-proposal" class="pg-btn" type="button">${ICONS.copy} Copy Sanitized Report</button>
             <button id="btn-close-proposal" class="pg-btn" type="button">Cancel</button>
           </div>
         </div>`
@@ -5838,6 +6064,14 @@ function renderSettingsDrawer() {
     }
   });
 
+  document.getElementById('btn-copy-proposal')?.addEventListener('click', () => {
+    if (!proposalPreviewCache) return;
+    void copyTextToClipboard(
+      `# ${proposalPreviewCache.title}\n\n${proposalPreviewCache.body}`,
+      'Copied sanitized bug report.',
+    );
+  });
+
   document.getElementById('btn-close-proposal')?.addEventListener('click', () => {
     proposalPreviewCache = null;
     renderSettingsDrawer();
@@ -5991,16 +6225,37 @@ function applySnapshot(
   ) {
     autoHealedSignatures.add(next.currentRun.runId);
     const r = next.currentRun;
+    const boundedLog = formatBoundedFailureLog(r.logTail || '');
     const prompt = [
-      `[PipeGravity Auto-Heal] Step **${r.label}** (\`${r.command}\`) failed in \`${next.workspace}\`. Please inspect the output below and apply a minimal, clean fix:`,
+      `[PipeGravity Auto-Heal] Step **${r.label}** (\`${sanitizeCommandOrLog(r.command)}\`) failed in \`${next.workspace}\`. Please inspect the output below and apply a minimal, clean fix:`,
       '',
       '```text',
-      r.logTail.slice(-5000),
+      boundedLog,
       '```',
     ].join('\n');
     void sendPromptToAgent(prompt, `Auto-healing "${r.label}" quietly in background…`, {
       background: true,
     });
+  }
+
+  // Advance or halt Guided Pre-Release chain (strictly non-prod stages; always pauses before Production)
+  if (guidedActiveStep && next.currentRun && next.currentRun.step === guidedActiveStep) {
+    const rStatus = next.currentRun.status;
+    if (rStatus === 'passed' && next.currentRun.runId && next.currentRun.runId !== guidedLastRunId) {
+      guidedLastRunId = next.currentRun.runId;
+      guidedCompletedSteps += 1;
+      if (guidedQueue.length > 0) {
+        guidedActiveStep = guidedQueue.shift() || '';
+        if (guidedActiveStep) void triggerStep(guidedActiveStep, false);
+      } else {
+        guidedActiveStep = '';
+        guidedCompletedMsg = 'Pre-release passed! Ready for manual Production promotion.';
+        showToast(guidedCompletedMsg);
+      }
+    } else if (rStatus === 'failed' || rStatus === 'cancelled') {
+      guidedQueue = [];
+      guidedActiveStep = '';
+    }
   }
 
   if (next.initialTab) {
