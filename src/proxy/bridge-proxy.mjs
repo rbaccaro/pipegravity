@@ -621,15 +621,24 @@ export function buildStandbyHtml(targetPort, context = {}) {
 </html>`;
 }
 
-function rewriteBridgeOriginValue(rawValue, bridgePort, targetPort) {
+export function rewriteBridgeOriginValue(rawValue, bridgePort, targetPort) {
   if (!rawValue || !bridgePort || !targetPort) return rawValue;
-  const re = new RegExp(`^https?://(?:localhost|127\\.0\\.0\\.1):${bridgePort}(?=/|$)`, 'i');
-  return String(rawValue).replace(re, `http://localhost:${targetPort}`);
+  const re = new RegExp(
+    `^(https?|wss?)://(?:localhost|127\\.0\\.0\\.1|\\[::1\\]):${bridgePort}(?=/|$)`,
+    'i',
+  );
+  return String(rawValue).replace(re, (_match, scheme) => {
+    const outScheme = String(scheme || '').toLowerCase().startsWith('ws') ? 'ws' : 'http';
+    return `${outScheme}://localhost:${targetPort}`;
+  });
 }
 
 function rewriteUpstreamLocationValue(rawValue, bridgePort, targetPort) {
   if (!rawValue || !bridgePort || !targetPort) return rawValue;
-  const re = new RegExp(`^https?://(?:localhost|127\\.0\\.0\\.1):${targetPort}(?=/|$)`, 'i');
+  const re = new RegExp(
+    `^https?://(?:localhost|127\\.0\\.0\\.1|\\[::1\\]):${targetPort}(?=/|$)`,
+    'i',
+  );
   return String(rawValue).replace(re, `http://localhost:${bridgePort}`);
 }
 
@@ -745,25 +754,61 @@ function writeOfflineResponse(req, res, targetPort, context = {}, statusOnDocErr
   res.end(payload);
 }
 
+function configureUpgradeSocket(sock) {
+  try {
+    sock.setTimeout(0);
+    sock.setNoDelay(true);
+    sock.setKeepAlive(true, 15000);
+  } catch {
+    // ignore on already-closed sockets
+  }
+}
+
+async function resolveUpgradeUpstreamHost(
+  targetPort,
+  clientSocket,
+  { retries = 5, retryDelayMs = 200, probeTimeoutMs = 250 } = {},
+) {
+  if (!Number.isInteger(targetPort) || targetPort <= 0 || targetPort > 65535) {
+    return null;
+  }
+  const attempts = Math.max(1, Number(retries) || 1);
+  for (let i = 0; i < attempts; i += 1) {
+    if (clientSocket.destroyed) return null;
+    const host = await probeLocalPort(targetPort, probeTimeoutMs);
+    if (host) return host;
+    if (i < attempts - 1 && retryDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+  }
+  return null;
+}
+
 /**
- * Starts the local PipeGravity reverse proxy (`127.0.0.1:<bridgePort>` -> `127.0.0.1`/`::1`:`<targetPort>`)
+ * Starts the local PipeGravity reverse proxy (`127.0.0.1`/`::1`:`<bridgePort>` -> `127.0.0.1`/`::1`:`<targetPort>`)
  * with HTML bridge injection and full raw TCP WebSocket upgrade passthrough for Vite/Next/Astro HMR.
  *
  * @param {{
  *   getTargetPort?: () => number,
  *   getProjectContext?: () => { projectName?: string, framework?: string },
- *   preferredPorts?: number[]
+ *   preferredPorts?: number[],
+ *   upgradeRetryCount?: number,
+ *   upgradeRetryDelayMs?: number,
+ *   upgradeProbeTimeoutMs?: number,
  * }} [options]
  */
 export async function createBridgeProxy({
   getTargetPort,
   getProjectContext,
   preferredPorts = CANDIDATE_BRIDGE_PORTS,
+  upgradeRetryCount = 5,
+  upgradeRetryDelayMs = 200,
+  upgradeProbeTimeoutMs = 250,
 } = {}) {
   const bridgePort = await findAvailablePort(preferredPorts);
   let actualBridgePort = bridgePort;
 
-  const server = http.createServer(async (req, res) => {
+  const handleHttpRequest = async (req, res) => {
     const rawUrl = String(req.url || '/');
     const pathname = rawUrl.split('?')[0] || '/';
     const targetPort = Number(getTargetPort?.() || 0);
@@ -858,37 +903,81 @@ export async function createBridgeProxy({
     });
 
     req.pipe(upstreamReq);
-  });
+  };
 
   const activeSockets = new Set();
-  server.on('connection', (sock) => {
+  const trackConnection = (sock) => {
     activeSockets.add(sock);
     sock.on('close', () => activeSockets.delete(sock));
-  });
+  };
 
   // WebSocket Upgrade Passthrough for Vite/Next/Astro HMR
-  server.on('upgrade', async (req, clientSocket, head) => {
+  const handleUpgrade = async (req, clientSocket, head) => {
     activeSockets.add(clientSocket);
     clientSocket.on('close', () => activeSockets.delete(clientSocket));
     clientSocket.on('error', () => {});
+    // Pause clientSocket while awaiting upstream probe/connect so early frames are never dropped
+    clientSocket.pause();
+    configureUpgradeSocket(clientSocket);
+
     const targetPort = Number(getTargetPort?.() || 0);
-    const upstreamHost = (await probeLocalPort(targetPort, 300)) || '127.0.0.1';
+    const upstreamHost = await resolveUpgradeUpstreamHost(targetPort, clientSocket, {
+      retries: upgradeRetryCount,
+      retryDelayMs: upgradeRetryDelayMs,
+      probeTimeoutMs: upgradeProbeTimeoutMs,
+    });
+
+    if (clientSocket.destroyed) return;
+
+    if (!upstreamHost) {
+      try {
+        clientSocket.end(
+          'HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+        );
+      } catch {
+        try {
+          clientSocket.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
 
     const upstreamSocket = net.connect(targetPort, upstreamHost, () => {
+      if (clientSocket.destroyed) {
+        try {
+          upstreamSocket.destroy();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
       activeSockets.add(upstreamSocket);
       upstreamSocket.on('close', () => activeSockets.delete(upstreamSocket));
-      const headerLines = [`${req.method || 'GET'} ${req.url || '/'} HTTP/${req.httpVersion || '1.1'}`];
-      for (let i = 0; i < req.rawHeaders.length; i += 2) {
-        const k = req.rawHeaders[i];
-        const v = req.rawHeaders[i + 1];
+      configureUpgradeSocket(upstreamSocket);
+
+      const headerLines = [
+        `${req.method || 'GET'} ${req.url || '/'} HTTP/${req.httpVersion || '1.1'}`,
+      ];
+      let sawHost = false;
+      const rawHeaders = Array.isArray(req.rawHeaders) ? req.rawHeaders : [];
+      for (let i = 0; i < rawHeaders.length; i += 2) {
+        const k = rawHeaders[i];
+        const v = rawHeaders[i + 1];
         const lower = k.toLowerCase();
         if (lower === 'host') {
+          sawHost = true;
           headerLines.push(`Host: localhost:${targetPort}`);
         } else if (lower === 'origin' || lower === 'referer') {
           headerLines.push(`${k}: ${rewriteBridgeOriginValue(v, actualBridgePort, targetPort)}`);
         } else {
           headerLines.push(`${k}: ${v}`);
         }
+      }
+      if (!sawHost) {
+        headerLines.push(`Host: localhost:${targetPort}`);
       }
       headerLines.push('', '');
       upstreamSocket.write(headerLines.join('\r\n'));
@@ -897,16 +986,36 @@ export async function createBridgeProxy({
       }
       upstreamSocket.pipe(clientSocket);
       clientSocket.pipe(upstreamSocket);
+      clientSocket.resume();
     });
 
-    upstreamSocket.on('error', () => {
-      try {
-        clientSocket.destroy();
-      } catch {
-        // ignore
+    const teardownUpstream = () => {
+      if (!upstreamSocket.destroyed) {
+        try {
+          upstreamSocket.destroy();
+        } catch {
+          // ignore
+        }
       }
-    });
-  });
+    };
+    const teardownClient = () => {
+      if (!clientSocket.destroyed) {
+        try {
+          clientSocket.destroy();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    clientSocket.on('close', teardownUpstream);
+    upstreamSocket.on('close', teardownClient);
+    upstreamSocket.on('error', teardownClient);
+  };
+
+  const server = http.createServer(handleHttpRequest);
+  server.on('connection', trackConnection);
+  server.on('upgrade', handleUpgrade);
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -917,10 +1026,33 @@ export async function createBridgeProxy({
   const actualPort = typeof addr === 'object' && addr ? addr.port : bridgePort;
   actualBridgePort = actualPort;
 
+  // Best-effort IPv6 loopback (`::1`) listener on the same port so `http://localhost:<port>`
+  // and `ws://localhost:<port>` succeed whether the browser resolves `localhost` to IPv4 or IPv6.
+  let ipv6Server = null;
+  if (actualPort > 0) {
+    const candidateV6 = http.createServer(handleHttpRequest);
+    candidateV6.on('connection', trackConnection);
+    candidateV6.on('upgrade', handleUpgrade);
+    const v6Bound = await new Promise((resolve) => {
+      candidateV6.once('error', () => resolve(false));
+      candidateV6.listen(actualPort, '::1', () => resolve(true));
+    });
+    if (v6Bound) {
+      ipv6Server = candidateV6;
+    } else {
+      try {
+        candidateV6.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   return {
     port: actualPort,
     url: `http://127.0.0.1:${actualPort}`,
     localhostUrl: `http://localhost:${actualPort}`,
+    ipv6Listening: Boolean(ipv6Server),
     close: () =>
       new Promise((resolve) => {
         for (const s of activeSockets) {
@@ -930,8 +1062,14 @@ export async function createBridgeProxy({
             // ignore
           }
         }
-        server.closeAllConnections?.();
-        server.close(() => resolve());
+        const closeServer = (srv) =>
+          srv
+            ? new Promise((done) => {
+                srv.closeAllConnections?.();
+                srv.close(() => done());
+              })
+            : Promise.resolve();
+        Promise.all([closeServer(server), closeServer(ipv6Server)]).then(() => resolve());
       }),
   };
 }
