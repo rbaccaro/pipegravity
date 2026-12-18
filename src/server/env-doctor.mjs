@@ -16,15 +16,16 @@ function resolveEnvScanDir(workspaceDir) {
     return false;
   };
 
+  const matches = [];
   if (hasAnyAt(workspaceDir)) {
-    return { scanDir: workspaceDir, relativePrefix: '' };
+    matches.push({ scanDir: workspaceDir, relativePrefix: '' });
   }
 
   for (const hint of MONOREPO_SUBDIR_HINTS) {
     const sub = path.join(workspaceDir, hint);
     if (!fs.existsSync(sub) || !fs.statSync(sub).isDirectory()) continue;
     if (hasAnyAt(sub)) {
-      return { scanDir: sub, relativePrefix: hint };
+      matches.push({ scanDir: sub, relativePrefix: hint });
     }
     if (hint === 'apps' || hint === 'packages') {
       try {
@@ -35,7 +36,7 @@ function resolveEnvScanDir(workspaceDir) {
           }
           const nested = path.join(sub, child.name);
           if (hasAnyAt(nested)) {
-            return { scanDir: nested, relativePrefix: path.posix.join(hint, child.name) };
+            matches.push({ scanDir: nested, relativePrefix: path.posix.join(hint, child.name) });
           }
         }
       } catch {
@@ -44,7 +45,15 @@ function resolveEnvScanDir(workspaceDir) {
     }
   }
 
-  return { scanDir: workspaceDir, relativePrefix: '' };
+  if (matches.length > 0) {
+    return {
+      scanDir: matches[0].scanDir,
+      relativePrefix: matches[0].relativePrefix,
+      additionalEnvDirs: matches.slice(1).map((m) => m.relativePrefix),
+    };
+  }
+
+  return { scanDir: workspaceDir, relativePrefix: '', additionalEnvDirs: [] };
 }
 
 function parseKeyAndValuePresence(trimmed) {
@@ -156,7 +165,7 @@ export function parseEnvTemplateMetadata(content) {
  * are recognized as valid optional blank keys rather than false-positive errors.
  */
 export function runEnvDoctor(workspaceDir) {
-  const { scanDir, relativePrefix } = resolveEnvScanDir(workspaceDir);
+  const { scanDir, relativePrefix, additionalEnvDirs } = resolveEnvScanDir(workspaceDir);
   const displayRel = (name) => (relativePrefix ? path.posix.join(relativePrefix, name) : name);
 
   let exampleFile = null;
@@ -241,6 +250,7 @@ export function runEnvDoctor(workspaceDir) {
     envFilesFound,
     primaryEnvFileUri: primaryEnvPath ? pathToFileUri(primaryEnvPath) : null,
     scanSubdir: relativePrefix,
+    additionalEnvDirs,
     detectedKeyCount,
     requiredCount,
     configuredCount,

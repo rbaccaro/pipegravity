@@ -11,10 +11,16 @@ function refreshOpenspecCliAsync() {
   if (openspecRefreshInFlight) return;
   openspecRefreshInFlight = true;
   try {
-    const child = spawn('openspec', ['--version'], {
-      env: buildChildEnv(),
-      stdio: 'ignore',
-    });
+    const child = IS_WINDOWS
+      ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'openspec', '--version'], {
+          env: buildChildEnv(),
+          stdio: 'ignore',
+          windowsHide: true,
+        })
+      : spawn('openspec', ['--version'], {
+          env: buildChildEnv(),
+          stdio: 'ignore',
+        });
     const timer = setTimeout(() => {
       try {
         child.kill('SIGTERM');
@@ -47,11 +53,18 @@ function checkGlobalOpenspecCli() {
   }
   let available = false;
   try {
-    const res = spawnSync('openspec', ['--version'], {
-      env: buildChildEnv(),
-      encoding: 'utf8',
-      timeout: 2000,
-    });
+    const res = IS_WINDOWS
+      ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'openspec', '--version'], {
+          env: buildChildEnv(),
+          encoding: 'utf8',
+          timeout: 2000,
+          windowsHide: true,
+        })
+      : spawnSync('openspec', ['--version'], {
+          env: buildChildEnv(),
+          encoding: 'utf8',
+          timeout: 2000,
+        });
     available = res.status === 0;
   } catch {
     available = false;

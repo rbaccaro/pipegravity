@@ -25,7 +25,7 @@ PipeGravity (`pipegravity_pipegravity`) embeds a streamlined visual **`Preview`*
      "initialTab": "preview"
    }
    ```
-   Supported `initialTab` values: `"preview"`, `"publish"`, `"history"`, `"settings"`, `"support"`, or `"about"`.
+   Supported `initialTab` values: `"preview"`, `"publish"`, `"history"`, `"settings"`, `"general"`, `"github"`, `"hosting"`, `"quality"`, `"support"`, or `"about"`.
    - **Friendly Side-by-Side Onboarding Tip:** When opening PipeGravity for a non-technical user or a brand-new project, encourage them to drag the Side Pane divider to **50%+ width** (or click **Maximize `⤢`** on the Side Pane header to use full-screen preview with the floating chat bar).
 2. **Chat-Driven Configuration (`configure_pipegravity`) + Manual Editability:**
    - Call `configure_pipegravity` whenever the user asks in chat to change preview commands/ports, default base branches, Lint/Playwright/Deploy commands (`gates.fastCheck`, `gates.fullVerify`, `gates.e2eTest`, `gates.deployStage`, `gates.stageE2e`, `gates.deployProd`, `gates.rollbackProd`), or Stage/Prod URLs—or to export `.pipegravity.json`.
@@ -70,6 +70,6 @@ PipeGravity (`pipegravity_pipegravity`) embeds a streamlined visual **`Preview`*
 
 Whenever helping a user install PipeGravity for a team project, initialize Git, sign into GitHub (`gh`), clone/fork an existing repository, manage branches, sync with upstream, or open a Pull Request, read [references/git-collaboration-guide.md](references/git-collaboration-guide.md).
 
-## 4. Autonomous Self-Heal, Local Customization & Agnostic Upstream PRs
+## 5. Autonomous Self-Heal, Local Customization & Agnostic Upstream PRs
 
 Whenever triggered by PipeGravity's background Auto-Heal, **Evolve My Version**, or **Propose Agnostic Source PR** (`rbaccaro/pipegravity`), read [references/self-heal-and-upstream.md](references/self-heal-and-upstream.md) and strictly keep all PipeGravity source improvements **100% project-agnostic, additive, and non-restrictive**.

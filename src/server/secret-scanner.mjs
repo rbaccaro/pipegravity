@@ -31,10 +31,16 @@ const BLOCKED_BASENAME_PATTERNS = [
 
 const TOKEN_PATTERNS = [
   { rule: 'anthropic-api-key', regex: /\bsk-ant-[A-Za-z0-9_-]{10,}/, reason: 'Anthropic API key prefix (sk-ant-) detected.' },
-  { rule: 'openai-api-key', regex: /\bsk-(?:proj|live)-[A-Za-z0-9_-]{12,}/, reason: 'Live API key prefix (sk-proj- / sk-live-) detected.' },
+  { rule: 'openai-api-key', regex: /\bsk-(?:proj|live|svcacct)-[A-Za-z0-9_-]{12,}/, reason: 'Live API key prefix (sk-proj- / sk-live- / sk-svcacct-) detected.' },
+  { rule: 'stripe-live-key', regex: /\b(?:rk_live_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{20,})/, reason: 'Stripe live key or webhook secret detected.' },
+  { rule: 'aws-access-key', regex: /\bAKIA[0-9A-Z]{16}\b/, reason: 'AWS Access Key ID (AKIA...) detected.' },
   { rule: 'google-api-key', regex: /\bAIzaSy[A-Za-z0-9_-]{25,}/, reason: 'Google Cloud / Firebase API key prefix (AIzaSy) detected.' },
   { rule: 'github-pat', regex: /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,})/, reason: 'GitHub Personal Access / OAuth token detected.' },
+  { rule: 'gitlab-pat', regex: /\bglpat-[A-Za-z0-9_-]{16,}/, reason: 'GitLab Personal Access Token (glpat-) detected.' },
+  { rule: 'slack-token', regex: /\bxox[baprs]-[A-Za-z0-9-]{16,}/, reason: 'Slack API token (xox*-) detected.' },
+  { rule: 'huggingface-token', regex: /\bhf_[A-Za-z0-9]{20,}/, reason: 'HuggingFace access token (hf_) detected.' },
   { rule: 'google-oauth-token', regex: /\bya29\.[A-Za-z0-9._-]{20,}/, reason: 'Google OAuth2 access token prefix (ya29.) detected.' },
+  { rule: 'db-url-with-password', regex: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s"']+:((?!(?:password|pass|changeme|example|secret|postgres|root|admin|test|local|your[-_]?password)[@/\s])[^@\s"'<>]{6,})@[^\s"'<>]+/i, reason: 'Database connection URL with embedded password detected.' },
   { rule: 'private-key-header', regex: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/, reason: 'PEM PRIVATE KEY block detected.' },
 ];
 

@@ -1036,6 +1036,16 @@ describe('MCP Stdio Server End-to-End Integration', () => {
       'Active revision: https://rev-2.run.app',
     ].join('\n');
     expect(extractDeployedUrlFromLog(unlabeledLog)).toBe('https://rev-2.run.app');
+
+    expect(
+      extractDeployedUrlFromLog('Website Draft URL: https://draft-123--demo.netlify.app'),
+    ).toBe('https://draft-123--demo.netlify.app');
+    expect(
+      extractDeployedUrlFromLog('Published worker at https://edge-api.acme.workers.dev'),
+    ).toBe('https://edge-api.acme.workers.dev');
+    expect(
+      extractDeployedUrlFromLog('Live at https://my-svc-prod.up.railway.app and https://demo.onrender.com'),
+    ).toBe('https://demo.onrender.com');
   });
 
   it('persists per-workspace cloud config via configure_pipegravity and injects CLOUDSDK_* env vars strictly per workspace', async () => {

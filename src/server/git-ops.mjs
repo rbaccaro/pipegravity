@@ -231,6 +231,65 @@ export function parseGithubRepoSlug(remoteUrl) {
   return '';
 }
 
+/**
+ * Detects the Git hosting provider (`github`, `gitlab`, `bitbucket`, or `generic`)
+ * and derives a safe web base URL + Merge Request / Pull Request creation URL when known.
+ */
+function stripUrlCredentials(rawUrl) {
+  return String(rawUrl || '')
+    .trim()
+    .replace(/^(https?:\/\/)[^/@\s]+@/i, '$1');
+}
+
+export function detectGitRemoteHost(remoteUrl, branch = '') {
+  const raw = stripUrlCredentials(remoteUrl);
+  if (!raw) {
+    return { hostType: 'none', webBaseUrl: '', prCreateUrl: '' };
+  }
+  const cleanBranch = encodeURIComponent(String(branch || '').trim());
+
+  const ghSlug = parseGithubRepoSlug(raw);
+  if (ghSlug) {
+    const webBaseUrl = `https://github.com/${ghSlug}`;
+    return {
+      hostType: 'github',
+      webBaseUrl,
+      prCreateUrl: cleanBranch ? `${webBaseUrl}/pull/new/${cleanBranch}` : `${webBaseUrl}/pulls`,
+    };
+  }
+
+  const glMatch = raw.match(/gitlab\.com[/:]([^\s]+?)(?:\.git)?\/?$/i);
+  if (glMatch) {
+    const webBaseUrl = `https://gitlab.com/${glMatch[1]}`;
+    return {
+      hostType: 'gitlab',
+      webBaseUrl,
+      prCreateUrl: cleanBranch
+        ? `${webBaseUrl}/-/merge_requests/new?merge_request[source_branch]=${cleanBranch}`
+        : `${webBaseUrl}/-/merge_requests/new`,
+    };
+  }
+
+  const bbMatch = raw.match(/bitbucket\.org[/:]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i);
+  if (bbMatch) {
+    const webBaseUrl = `https://bitbucket.org/${bbMatch[1]}/${bbMatch[2]}`;
+    return {
+      hostType: 'bitbucket',
+      webBaseUrl,
+      prCreateUrl: cleanBranch
+        ? `${webBaseUrl}/pull-requests/new?source=${cleanBranch}`
+        : `${webBaseUrl}/pull-requests/new`,
+    };
+  }
+
+  const httpMatch = raw.match(/^(https?:\/\/[^\s]+?)(?:\.git)?\/?$/i);
+  return {
+    hostType: 'generic',
+    webBaseUrl: httpMatch ? httpMatch[1] : '',
+    prCreateUrl: '',
+  };
+}
+
 export function normalizeBranchName(rawInput, fallbackPrefix = 'feat') {
   const trimmed = String(rawInput || '').trim();
   if (!trimmed) {
@@ -481,16 +540,18 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
 
     const r = runGit(workspaceDir, ['remote', 'get-url', 'origin'], 2500);
     if (r.status === 0 && r.stdout.trim()) {
-      remoteUrl = r.stdout.trim();
+      remoteUrl = stripUrlCredentials(r.stdout.trim());
     }
 
     const up = runGit(workspaceDir, ['remote', 'get-url', 'upstream'], 2500);
     if (up.status === 0 && up.stdout.trim()) {
-      upstreamUrl = up.stdout.trim();
+      upstreamUrl = stripUrlCredentials(up.stdout.trim());
     }
   } catch {
     // ignore
   }
+
+  const remoteHost = detectGitRemoteHost(remoteUrl, branch);
 
   return {
     isRepo,
@@ -503,6 +564,9 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
     behindCount,
     headCommit,
     remoteUrl,
+    remoteHostType: remoteHost.hostType,
+    remoteWebUrl: remoteHost.webBaseUrl,
+    remotePrUrl: remoteHost.prCreateUrl,
     upstreamUrl,
     isFork: Boolean(upstreamUrl),
     ghInstalled: gh.installed,

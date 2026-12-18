@@ -8,13 +8,18 @@ const MAX_DIAGNOSTIC_ENTRIES = 150;
 
 const SECRET_REDACTION_PATTERNS = [
   /\bsk-ant-[A-Za-z0-9_-]{8,}/g,
-  /\bsk-(?:proj|live)-[A-Za-z0-9_-]{8,}/g,
+  /\bsk-(?:proj|live|svcacct)-[A-Za-z0-9_-]{8,}/g,
   /\bAIzaSy[A-Za-z0-9_-]{20,}/g,
   /\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{16,}/g,
   /\bgithub_pat_[A-Za-z0-9_]{16,}/g,
+  /\bglpat-[A-Za-z0-9_-]{16,}/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /\b(?:rk_live|whsec)_[A-Za-z0-9]{16,}/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/g,
+  /\bhf_[A-Za-z0-9]{20,}/g,
   /\bya29\.[A-Za-z0-9._-]{16,}/g,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
-  /(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi,
+  /(https?:\/\/|postgres(?:ql)?:\/\/|mysql:\/\/|mongodb(?:\+srv)?:\/\/|rediss?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi,
 ];
 
 export function getDiagnosticsFilePath(env = process.env) {

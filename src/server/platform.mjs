@@ -535,13 +535,28 @@ export function buildPreviewCommandForPort(devCommand, framework, targetPort, de
 
   const extraEnv = { PORT: String(targetPort) };
   const isNpmRun = /^npm\s+run\s+/i.test(cleanCmd);
-  const hasExplicitPortFlag = /(?:^|\s)(?:--port|-p)(?:=|\s+)\d+\b/.test(cleanCmd);
+  const hasExplicitPortFlag = /(?:^|\s)(?:--server\.port|--port|-p)(?:=|\s+)\d+\b/.test(cleanCmd);
 
   if (hasExplicitPortFlag) {
     const rewritten = cleanCmd.replace(
-      /((?:^|\s)(?:--port|-p)(?:=|\s+))\d+\b/,
+      /((?:^|\s)(?:--server\.port|--port|-p)(?:=|\s+))\d+\b/,
       `$1${targetPort}`,
     );
+    return { command: rewritten, extraEnv };
+  }
+
+  // Django `manage.py runserver 127.0.0.1:8000` or PHP `php -S 127.0.0.1:8000`
+  if (/(?:manage\.py\s+runserver|php\s+-S)\s+[\w.:-]+:\d+\b/i.test(cleanCmd)) {
+    const rewritten = cleanCmd.replace(
+      /((?:manage\.py\s+runserver|php\s+-S)\s+[\w.-]+:)\d+\b/i,
+      `$1${targetPort}`,
+    );
+    return { command: rewritten, extraEnv };
+  }
+
+  // Python `http.server 8000`
+  if (/\bhttp\.server\s+\d+\b/i.test(cleanCmd)) {
+    const rewritten = cleanCmd.replace(/(\bhttp\.server\s+)\d+\b/i, `$1${targetPort}`);
     return { command: rewritten, extraEnv };
   }
 
@@ -569,12 +584,32 @@ export function buildPreviewCommandForPort(devCommand, framework, targetPort, de
     };
   }
 
-  if (framework === 'angular' || /\bng\s+serve\b/i.test(cleanCmd)) {
+  if (
+    framework === 'nuxt' ||
+    framework === 'angular' ||
+    framework === 'expo' ||
+    framework === 'hugo' ||
+    /\b(?:nuxi\s+dev|ng\s+serve|expo\s+start|hugo\s+server|uvicorn|flask\s+run|trunk\s+serve)\b/i.test(
+      cleanCmd,
+    )
+  ) {
     const flagStr = `--port ${targetPort}`;
     return {
       command: isNpmRun ? `${cleanCmd} -- ${flagStr}` : `${cleanCmd} ${flagStr}`,
       extraEnv,
     };
+  }
+
+  if (/\bstreamlit\s+run\b/i.test(cleanCmd)) {
+    return { command: `${cleanCmd} --server.port ${targetPort}`, extraEnv };
+  }
+
+  if (/\bphp\s+artisan\s+serve\b/i.test(cleanCmd)) {
+    return { command: `${cleanCmd} --port=${targetPort}`, extraEnv };
+  }
+
+  if (framework === 'rails' || /\brails\s+server\b/i.test(cleanCmd)) {
+    return { command: `${cleanCmd} -p ${targetPort}`, extraEnv };
   }
 
   return { command: cleanCmd, extraEnv };

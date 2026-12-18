@@ -170,6 +170,8 @@ export async function installLatestPluginUpdate(
   const sumsUrl = `${baseDownload}/SHA256SUMS.txt`;
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-update-'));
+  let stagingDir = '';
+  let backupDir = '';
   const downloadController = new AbortController();
   const downloadTimer = setTimeout(() => downloadController.abort(), 45000);
   try {
@@ -196,17 +198,32 @@ export async function installLatestPluginUpdate(
     const zipBuf = Buffer.from(await zipRes.arrayBuffer());
     const actualSha = crypto.createHash('sha256').update(zipBuf).digest('hex');
 
-    if (sumsRes.ok) {
-      const sumsText = await sumsRes.text();
-      const match = sumsText.match(/^([a-f0-9]{64})\s+\*?pipegravity\.zip$/im);
-      if (match && match[1].toLowerCase() !== actualSha.toLowerCase()) {
-        return {
-          ok: false,
-          updated: false,
-          error: 'SHA-256 checksum verification failed for downloaded release archive.',
-          updateInfo: info,
-        };
-      }
+    if (!sumsRes.ok) {
+      return {
+        ok: false,
+        updated: false,
+        error: `Could not download SHA256SUMS.txt for ${tag} (HTTP ${sumsRes.status}). Aborting unverified update.`,
+        updateInfo: info,
+      };
+    }
+
+    const sumsText = await sumsRes.text();
+    const match = sumsText.match(/^([a-f0-9]{64})\s+\*?pipegravity\.zip$/im);
+    if (!match) {
+      return {
+        ok: false,
+        updated: false,
+        error: `SHA256SUMS.txt for ${tag} did not contain a checksum for pipegravity.zip. Aborting update.`,
+        updateInfo: info,
+      };
+    }
+    if (match[1].toLowerCase() !== actualSha.toLowerCase()) {
+      return {
+        ok: false,
+        updated: false,
+        error: 'SHA-256 checksum verification failed for downloaded release archive.',
+        updateInfo: info,
+      };
     }
 
     const zipFile = path.join(tmpDir, 'pipegravity.zip');
@@ -214,7 +231,7 @@ export async function installLatestPluginUpdate(
     fs.writeFileSync(zipFile, zipBuf);
     fs.mkdirSync(extractDir, { recursive: true });
 
-    const extractRes =
+    let extractRes =
       process.platform === 'win32'
         ? await runProcessAsync(
             'powershell',
@@ -229,6 +246,15 @@ export async function installLatestPluginUpdate(
             cwd: tmpDir,
             timeoutMs: 30000,
           });
+
+    // Fallback to Python 3 zipfile on minimal Linux containers without `unzip`
+    if (process.platform !== 'win32' && extractRes.status !== 0) {
+      extractRes = await runProcessAsync(
+        'python3',
+        ['-m', 'zipfile', '-e', zipFile, extractDir],
+        { cwd: tmpDir, timeoutMs: 30000 },
+      );
+    }
 
     if (extractRes.status !== 0) {
       return {
@@ -254,10 +280,33 @@ export async function installLatestPluginUpdate(
 
     const parentDir = path.dirname(targetPluginDir);
     fs.mkdirSync(parentDir, { recursive: true });
-    const stagingDir = path.join(parentDir, `.pipegravity-update-${Date.now()}`);
+    const stamp = Date.now();
+    stagingDir = path.join(parentDir, `.pipegravity-update-${stamp}`);
+    backupDir = path.join(parentDir, `.pipegravity-backup-${stamp}`);
     copyDirSync(payloadDir, stagingDir);
-    fs.rmSync(targetPluginDir, { recursive: true, force: true });
-    fs.renameSync(stagingDir, targetPluginDir);
+
+    const hadExisting = fs.existsSync(targetPluginDir);
+    if (hadExisting) {
+      fs.renameSync(targetPluginDir, backupDir);
+    }
+    try {
+      fs.renameSync(stagingDir, targetPluginDir);
+      stagingDir = '';
+    } catch (swapErr) {
+      if (hadExisting && fs.existsSync(backupDir) && !fs.existsSync(targetPluginDir)) {
+        try {
+          fs.renameSync(backupDir, targetPluginDir);
+          backupDir = '';
+        } catch {
+          // best-effort rollback
+        }
+      }
+      throw swapErr;
+    }
+    if (backupDir && fs.existsSync(backupDir)) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+      backupDir = '';
+    }
 
     const updatedInfo = {
       ...info,
@@ -289,5 +338,11 @@ export async function installLatestPluginUpdate(
   } finally {
     clearTimeout(downloadTimer);
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (stagingDir && fs.existsSync(stagingDir)) {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+    if (backupDir && fs.existsSync(backupDir) && fs.existsSync(targetPluginDir)) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    }
   }
 }
