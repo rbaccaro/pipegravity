@@ -63,6 +63,7 @@ import {
   readGitSnapshot,
   restoreCheckpoint,
   saveCheckpoint,
+  syncWorkspaceGithubNoreplyEmail,
 } from './git-ops.mjs';
 import { inspectOpenSpec, scaffoldOpenSpecWorkspace } from './openspec.mjs';
 import {
@@ -101,7 +102,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.22';
+const SERVER_VERSION = '0.3.23';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -1894,6 +1895,11 @@ async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {
   persistProjectState(ws, pState);
   savePersistedState(persistedState);
 
+  if (args.githubAccount !== undefined && String(args.githubAccount).trim()) {
+    // Sync repo-local git user.email to `<id>+<login>@users.noreply.github.com` (never touches global git config)
+    syncWorkspaceGithubNoreplyEmail(ws, String(args.githubAccount).trim());
+  }
+
   const mergedStack = detectWorkspaceStack(ws, nextOverrides);
   let exportedPath = null;
   if (args.exportToRepo === true) {
@@ -2042,6 +2048,7 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
       },
       {
         signal: abortController.signal,
+        githubAccount: stack.githubAccount || '',
         onChild: (child) => {
           session.activeChild = child;
         },

@@ -620,12 +620,21 @@ export function initGitRepository(
   }
 
   const cleanName = String(userName || '').trim();
-  const cleanEmail = String(userEmail || '').trim();
+  let cleanEmail = String(userEmail || '').trim();
+  if (!cleanEmail) {
+    const existingEmail = runGit(workspaceDir, ['config', 'user.email'], 2000).stdout.trim();
+    if (!existingEmail) {
+      const noreply = resolveGithubNoreplyIdentity('');
+      if (noreply?.email) {
+        cleanEmail = noreply.email;
+      }
+    }
+  }
   if (cleanName) {
-    runGit(workspaceDir, ['config', 'user.name', cleanName]);
+    runGit(workspaceDir, ['config', '--local', 'user.name', cleanName]);
   }
   if (cleanEmail) {
-    runGit(workspaceDir, ['config', 'user.email', cleanEmail]);
+    runGit(workspaceDir, ['config', '--local', 'user.email', cleanEmail]);
   }
 
   const gitignorePath = path.join(workspaceDir, '.gitignore');
@@ -935,6 +944,235 @@ export async function stageWorkspaceChangesAsync(
 }
 
 /**
+ * Detects GitHub's `GH007` private-email push rejection in `git push` or `gh repo create --push` output.
+ * @param {string} output
+ * @returns {boolean}
+ */
+export function detectGh007PrivateEmailError(output) {
+  return /\bGH007\b|publish a private email address|email privacy restrictions/i.test(
+    String(output || ''),
+  );
+}
+
+/**
+ * Parses `gh api user` JSON into a GitHub noreply author identity (`<id>+<login>@users.noreply.github.com`).
+ * @param {string | Record<string, any>} raw
+ * @returns {{ login: string, id: number | null, name: string, email: string } | null}
+ */
+export function formatGithubNoreplyIdentity(raw) {
+  try {
+    const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!data || typeof data !== 'object') return null;
+    const login = String(data.login || '').trim();
+    if (!login || !/^[A-Za-z0-9-]+$/.test(login)) return null;
+    const numericId = Number(data.id);
+    const id = Number.isInteger(numericId) && numericId > 0 ? numericId : null;
+    const name = String(data.name || login).trim() || login;
+    const email = id
+      ? `${id}+${login}@users.noreply.github.com`
+      : `${login}@users.noreply.github.com`;
+    return { login, id, name, email };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the active or workspace-pinned GitHub account's noreply email via `gh api user`
+ * without mutating global `gh auth` state.
+ *
+ * @param {string} [githubAccount]
+ * @param {{ ghBin?: string, env?: Record<string, string | undefined> }} [opts]
+ */
+export function resolveGithubNoreplyIdentity(githubAccount = '', { ghBin = 'gh', env } = {}) {
+  try {
+    const childEnv = env || buildChildEnv(resolveGhAccountEnv(githubAccount));
+    const res = spawnSync(ghBin, ['api', 'user', '--jq', '{id,login,name}'], {
+      encoding: 'utf8',
+      timeout: 6000,
+      env: childEnv,
+      windowsHide: true,
+    });
+    if (res.status !== 0 || !res.stdout) return null;
+    return formatGithubNoreplyIdentity(res.stdout.trim());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sets repo-local `user.email` (and `user.name` if unset) to the given GitHub noreply identity.
+ * Never mutates global `~/.gitconfig`.
+ *
+ * @param {string} workspaceDir
+ * @param {{ login: string, name: string, email: string }} identity
+ */
+export function applyRepoLocalGithubAuthor(workspaceDir, identity) {
+  if (!identity?.email) return { ok: false, email: '' };
+  const setEmail = runGit(workspaceDir, ['config', '--local', 'user.email', identity.email], 3000);
+  if (setEmail.status !== 0) {
+    return { ok: false, email: '' };
+  }
+  const existingName = runGit(workspaceDir, ['config', 'user.name'], 2000).stdout.trim();
+  if (!existingName && identity.name) {
+    runGit(workspaceDir, ['config', '--local', 'user.name', identity.name], 3000);
+  }
+  return { ok: true, email: identity.email };
+}
+
+/**
+ * Syncs repo-local `user.email` to the pinned workspace GitHub account's noreply address
+ * so commits match the workspace's GitHub identity without touching global `git config`.
+ *
+ * @param {string} workspaceDir
+ * @param {string} githubAccount
+ * @param {{ ghBin?: string }} [opts]
+ */
+export function syncWorkspaceGithubNoreplyEmail(workspaceDir, githubAccount = '', opts = {}) {
+  const cleanAcct = String(githubAccount || '').trim();
+  if (!cleanAcct) return { ok: false, email: '' };
+  const snap = readGitSnapshot(workspaceDir);
+  if (!snap.isRepo) return { ok: false, email: '' };
+  const identity = resolveGithubNoreplyIdentity(cleanAcct, opts);
+  if (!identity) return { ok: false, email: '' };
+  return applyRepoLocalGithubAuthor(workspaceDir, identity);
+}
+
+/**
+ * Rewrites ONLY unpushed local commits in `workspaceDir` to use the repo-local GitHub noreply
+ * author email (never rewriting pushed history). Safely aborts rebase on any error.
+ *
+ * @param {string} workspaceDir
+ * @param {{ login: string, name: string, email: string }} identity
+ * @param {{ log?: (chunk: string) => void }} [opts]
+ */
+export function rewriteUnpushedCommitAuthors(workspaceDir, identity, { log = () => {} } = {}) {
+  const applied = applyRepoLocalGithubAuthor(workspaceDir, identity);
+  if (!applied.ok) {
+    return { ok: false, rewrittenCount: 0, email: '', error: 'Failed to set repo-local user.email.' };
+  }
+
+  let baseRef = '';
+  if (runGit(workspaceDir, ['rev-parse', '--verify', '@{u}'], 2500).status === 0) {
+    baseRef = '@{u}';
+  } else {
+    for (const candidate of ['origin/main', 'origin/master']) {
+      if (runGit(workspaceDir, ['rev-parse', '--verify', candidate], 2500).status === 0) {
+        baseRef = candidate;
+        break;
+      }
+    }
+  }
+
+  const countRange = baseRef ? `${baseRef}..HEAD` : 'HEAD';
+  const countRes = runGit(workspaceDir, ['rev-list', '--count', countRange], 3000);
+  const aheadCount = Number.parseInt(String(countRes.stdout || '0').trim(), 10) || 0;
+
+  if (aheadCount <= 0) {
+    return { ok: true, rewrittenCount: 0, email: identity.email };
+  }
+
+  if (aheadCount === 1) {
+    log(`Updating repo-local author to ${identity.email} and amending unpushed commit...\n`);
+    const amend = runGit(workspaceDir, ['commit', '--amend', '--reset-author', '--no-edit'], 15000);
+    if (amend.status !== 0) {
+      return {
+        ok: false,
+        rewrittenCount: 0,
+        email: identity.email,
+        error: amend.stderr || 'Failed to amend unpushed commit author.',
+      };
+    }
+    return { ok: true, rewrittenCount: 1, email: identity.email };
+  }
+
+  if (baseRef && aheadCount <= 50) {
+    log(`Updating repo-local author to ${identity.email} across ${aheadCount} unpushed commit(s)...\n`);
+    const reb = runGit(
+      workspaceDir,
+      [
+        'rebase',
+        '--onto',
+        baseRef,
+        baseRef,
+        '--exec',
+        'git commit --amend --reset-author --no-edit',
+      ],
+      30000,
+    );
+    if (reb.status !== 0) {
+      runGit(workspaceDir, ['rebase', '--abort'], 5000);
+      return {
+        ok: false,
+        rewrittenCount: 0,
+        email: identity.email,
+        error:
+          reb.stderr ||
+          `Set repo-local user.email to ${identity.email}, but rewriting ${aheadCount} unpushed commits failed cleanly.`,
+      };
+    }
+    return { ok: true, rewrittenCount: aheadCount, email: identity.email };
+  }
+
+  return {
+    ok: false,
+    rewrittenCount: 0,
+    email: identity.email,
+    manualRequired: true,
+    error: `Set repo-local user.email to ${identity.email}. Rewriting ${aheadCount} local commits without an upstream tracking ref requires manual rebase.`,
+  };
+}
+
+/**
+ * Recovers automatically from GitHub's `GH007` private-email rejection by resolving the account's
+ * noreply email, rewriting unpushed commit author(s), and retrying `git push`.
+ */
+async function recoverFromGh007AndRetryPush(
+  workspaceDir,
+  {
+    branch,
+    githubAccount = '',
+    log = () => {},
+    signal = null,
+    onChild = null,
+    ghBin = 'gh',
+  },
+) {
+  log('\nDetected GitHub GH007 private email block — resolving GitHub noreply email automatically...\n');
+  const identity = resolveGithubNoreplyIdentity(githubAccount, { ghBin });
+  if (!identity) {
+    return {
+      ok: false,
+      error:
+        'GitHub blocked the push (GH007: private email). Set a GitHub noreply email (`<id>+<user>@users.noreply.github.com`) via `git config --local user.email` and amend your commit.',
+    };
+  }
+  const rewrite = rewriteUnpushedCommitAuthors(workspaceDir, identity, { log });
+  if (!rewrite.ok) {
+    return { ok: false, error: rewrite.error || 'Failed to update unpushed commit author.' };
+  }
+  const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
+  log(`$ git push -u origin ${branch}\n`);
+  const retryPush = await runProcessAsync('git', ['push', '-u', 'origin', branch], {
+    cwd: workspaceDir,
+    env: ghEnv,
+    timeoutMs: 45000,
+    log,
+    signal,
+    onChild,
+  });
+  if (retryPush.status !== 0) {
+    return {
+      ok: false,
+      exitCode: retryPush.status || 1,
+      cancelled: retryPush.cancelled,
+      error: retryPush.stderr || retryPush.stdout || 'Retry push failed after GH007 recovery.',
+    };
+  }
+  return { ok: true, exitCode: 0, email: identity.email, rewrittenCount: rewrite.rewrittenCount };
+}
+
+/**
  * Non-blocking `git fetch --prune` for `origin` (and `upstream` if fork) with optional
  * auto-fast-forward on a clean default branch (`dirtyCount === 0 && aheadCount === 0 && behindCount > 0`).
  */
@@ -1211,13 +1449,13 @@ export function restoreCheckpoint(
  * @param {string} workspaceDir
  * @param {string} [rawCommitMessage]
  * @param {(chunk: string) => void} [log]
- * @param {{ signal?: AbortSignal | null, onChild?: ((child: any) => void) | null }} [opts]
+ * @param {{ signal?: AbortSignal | null, onChild?: ((child: any) => void) | null, githubAccount?: string, ghBin?: string }} [opts]
  */
 export async function executeGitSync(
   workspaceDir,
   rawCommitMessage = '',
   log = () => {},
-  { signal = null, onChild = null } = {},
+  { signal = null, onChild = null, githubAccount = '', ghBin = 'gh' } = {},
 ) {
   log('Running PipeGravity pre-stage secret scanner...\n');
   const scan = scanWorkspaceSecrets(workspaceDir);
@@ -1277,9 +1515,15 @@ export async function executeGitSync(
     return { ok: true, exitCode: 0 };
   }
 
+  const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
+  const isFeatureBranch =
+    snap.branch !== snap.defaultBranch && snap.branch !== 'main' && snap.branch !== 'master';
+  let useForceWithLease = false;
+
   log(`$ git fetch origin ${snap.branch}\n`);
   const fetchRes = await runProcessAsync('git', ['fetch', 'origin', snap.branch], {
     cwd: workspaceDir,
+    env: ghEnv,
     timeoutMs: 30000,
     log,
     signal,
@@ -1289,30 +1533,78 @@ export async function executeGitSync(
     return { ok: false, exitCode: 130, cancelled: true };
   }
   if (fetchRes.status === 0) {
-    log(`$ git rebase origin/${snap.branch}\n`);
-    const rebaseRes = await runProcessAsync('git', ['rebase', `origin/${snap.branch}`], {
-      cwd: workspaceDir,
-      timeoutMs: 30000,
-      log,
-      signal,
-      onChild,
-    });
-    if (rebaseRes.status !== 0) {
-      runGit(workspaceDir, ['rebase', '--abort']);
-      log('Rebase conflict detected — aborted cleanly so your files stay safe.\n');
-      return { ok: false, exitCode: rebaseRes.status || 1, cancelled: rebaseRes.cancelled };
+    // If a feature branch was already rebased onto a newer `origin/<defaultBranch>` than `origin/<branch>`,
+    // do not rebase backwards onto stale pre-rebase commits on `origin/<branch>` — use `--force-with-lease`.
+    const headHasMain =
+      isFeatureBranch &&
+      runGit(workspaceDir, ['merge-base', '--is-ancestor', `origin/${snap.defaultBranch}`, 'HEAD'], 2500)
+        .status === 0;
+    const remoteBranchHasMain =
+      headHasMain &&
+      runGit(
+        workspaceDir,
+        ['merge-base', '--is-ancestor', `origin/${snap.defaultBranch}`, `origin/${snap.branch}`],
+        2500,
+      ).status === 0;
+
+    if (headHasMain && !remoteBranchHasMain) {
+      useForceWithLease = true;
+      log(
+        `Branch "${snap.branch}" is already rebased onto latest origin/${snap.defaultBranch} — pushing with --force-with-lease.\n`,
+      );
+    } else {
+      log(`$ git rebase origin/${snap.branch}\n`);
+      const rebaseRes = await runProcessAsync('git', ['rebase', `origin/${snap.branch}`], {
+        cwd: workspaceDir,
+        env: ghEnv,
+        timeoutMs: 30000,
+        log,
+        signal,
+        onChild,
+      });
+      if (rebaseRes.status !== 0) {
+        runGit(workspaceDir, ['rebase', '--abort']);
+        log('Rebase conflict detected — aborted cleanly so your files stay safe.\n');
+        return { ok: false, exitCode: rebaseRes.status || 1, cancelled: rebaseRes.cancelled };
+      }
     }
   }
 
-  log(`$ git push -u origin ${snap.branch}\n`);
-  const pushRes = await runProcessAsync('git', ['push', '-u', 'origin', snap.branch], {
+  const pushArgs = useForceWithLease
+    ? ['push', '--force-with-lease', '-u', 'origin', snap.branch]
+    : ['push', '-u', 'origin', snap.branch];
+  log(`$ git ${pushArgs.join(' ')}\n`);
+  const pushRes = await runProcessAsync('git', pushArgs, {
     cwd: workspaceDir,
+    env: ghEnv,
     timeoutMs: 45000,
     log,
     signal,
     onChild,
   });
   if (pushRes.status !== 0) {
+    if (
+      !pushRes.cancelled &&
+      detectGh007PrivateEmailError(`${pushRes.stderr || ''}\n${pushRes.stdout || ''}`)
+    ) {
+      const recovered = await recoverFromGh007AndRetryPush(workspaceDir, {
+        branch: snap.branch,
+        githubAccount,
+        log,
+        signal,
+        onChild,
+        ghBin,
+      });
+      if (recovered.ok) {
+        return { ok: true, exitCode: 0, recoveredGh007Email: recovered.email };
+      }
+      return {
+        ok: false,
+        exitCode: recovered.exitCode || 1,
+        cancelled: Boolean(recovered.cancelled),
+        error: recovered.error,
+      };
+    }
     if (/403|denied|permission/i.test(String(pushRes.stderr || ''))) {
       log(
         '\nTip: You do not have direct push access to `origin`. Click "Fork to My GitHub" to push to your own fork and open a Pull Request!\n',
@@ -1415,6 +1707,29 @@ export async function githubCollabAction(
     );
 
     if (createRes.status !== 0) {
+      const combinedOut = `${createRes.stderr || ''}\n${createRes.stdout || ''}`;
+      if (detectGh007PrivateEmailError(combinedOut)) {
+        const afterCreate = readGitSnapshot(workspaceDir, baseBranch);
+        if (afterCreate.remoteUrl) {
+          const recovered = await recoverFromGh007AndRetryPush(workspaceDir, {
+            branch: afterCreate.branch || baseBranch || 'main',
+            githubAccount,
+            log: log || (() => {}),
+            signal,
+            onChild,
+          });
+          if (recovered.ok) {
+            const updated = readGitSnapshot(workspaceDir, baseBranch);
+            return {
+              ok: true,
+              action: 'publish_repo',
+              repoUrl: updated.remoteUrl.replace(/\.git$/, ''),
+              message: `Published ${visibility} repository on GitHub (auto-switched author to ${recovered.email})!`,
+            };
+          }
+          return { ok: false, error: recovered.error || combinedOut };
+        }
+      }
       return {
         ok: false,
         error: createRes.stderr || createRes.stdout || 'Failed to create GitHub repository.',
@@ -1488,6 +1803,49 @@ export async function githubCollabAction(
     const onDefault = fresh.branch === targetBase;
     const hasBranchRemote =
       runGit(workspaceDir, ['rev-parse', '--verify', `origin/${fresh.branch}`], 2500).status === 0;
+
+    // If a feature branch is already rebased onto latest `origin/<defaultBranch>` while `origin/<branch>`
+    // still points to stale pre-rebase commits, sync `origin/<branch>` with `--force-with-lease`
+    // instead of rebasing backwards onto stale commits.
+    const headHasBase =
+      !onDefault &&
+      hasBranchRemote &&
+      fresh.baseBehindCount === 0 &&
+      runGit(
+        workspaceDir,
+        ['merge-base', '--is-ancestor', `${baseRemote}/${targetBase}`, 'HEAD'],
+        2500,
+      ).status === 0;
+    const remoteBranchHasBase =
+      headHasBase &&
+      runGit(
+        workspaceDir,
+        ['merge-base', '--is-ancestor', `${baseRemote}/${targetBase}`, `origin/${fresh.branch}`],
+        2500,
+      ).status === 0;
+
+    if (headHasBase && !remoteBranchHasBase && fresh.behindCount > 0) {
+      const fwl = await runProcessAsync(
+        'git',
+        ['push', '--force-with-lease', 'origin', fresh.branch],
+        { cwd: workspaceDir, env: ghEnv, timeoutMs: 30000, log, signal, onChild },
+      );
+      if (fwl.status === 0) {
+        return {
+          ok: true,
+          action: 'rebase_latest',
+          message: `Synced rebased branch "${fresh.branch}" to origin/${fresh.branch} (--force-with-lease).`,
+        };
+      }
+      return {
+        ok: false,
+        action: 'rebase_latest',
+        error:
+          fwl.stderr ||
+          `Branch "${fresh.branch}" is already rebased onto ${baseRemote}/${targetBase}, but pushing --force-with-lease failed.`,
+      };
+    }
+
     const targetRef =
       !onDefault && fresh.baseBehindCount > 0
         ? `${baseRemote}/${targetBase}`
@@ -1566,10 +1924,25 @@ export async function githubCollabAction(
       }
     }
 
+    let pushedAfterRebase = false;
+    if (!onDefault && targetRef === `${baseRemote}/${targetBase}` && hasBranchRemote) {
+      const afterRebSnap = readGitSnapshot(workspaceDir, baseBranch);
+      if (afterRebSnap.behindCount > 0) {
+        const fwl = await runProcessAsync(
+          'git',
+          ['push', '--force-with-lease', 'origin', fresh.branch],
+          { cwd: workspaceDir, env: ghEnv, timeoutMs: 30000, log, signal, onChild },
+        );
+        if (fwl.status === 0) {
+          pushedAfterRebase = true;
+        }
+      }
+    }
+
     return {
       ok: true,
       action: 'rebase_latest',
-      message: `Rebased "${fresh.branch}" cleanly onto latest ${targetRef}${stashed ? ' and restored local edits' : ''}.`,
+      message: `Rebased "${fresh.branch}" cleanly onto latest ${targetRef}${stashed ? ', restored local edits' : ''}${pushedAfterRebase ? `, and synced origin/${fresh.branch}` : ''}.`,
     };
   }
 
@@ -1764,6 +2137,7 @@ export async function createPullRequest(
 
   const push = await runProcessAsync('git', ['push', '-u', 'origin', activeBranch], {
     cwd: workspaceDir,
+    env: ghEnv,
     timeoutMs: 45000,
     log,
     signal,
@@ -1771,14 +2145,26 @@ export async function createPullRequest(
   });
   if (push.status !== 0) {
     const stderr = String(push.stderr || '');
-    if (/403|denied|permission/i.test(stderr)) {
+    if (detectGh007PrivateEmailError(`${stderr}\n${push.stdout || ''}`)) {
+      const recovered = await recoverFromGh007AndRetryPush(workspaceDir, {
+        branch: activeBranch,
+        githubAccount,
+        log: log || (() => {}),
+        signal,
+        onChild,
+      });
+      if (!recovered.ok) {
+        return { ok: false, error: recovered.error || stderr };
+      }
+    } else if (/403|denied|permission/i.test(stderr)) {
       return {
         ok: false,
         error:
           'You do not have push access to `origin`. Click "Fork to My GitHub" first so you can push to your fork and open a Pull Request!',
       };
+    } else {
+      return { ok: false, error: stderr || 'Failed to push branch to origin.' };
     }
-    return { ok: false, error: stderr || 'Failed to push branch to origin.' };
   }
 
   // Determine exact target repo slug (`upstream` vs `origin`)

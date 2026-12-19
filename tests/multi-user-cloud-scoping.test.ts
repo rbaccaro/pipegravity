@@ -6,12 +6,15 @@ import { spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildSafeStagePlan,
+  detectGh007PrivateEmailError,
   detectUntrackedSecondaryLockfiles,
   ensureEnvGitignored,
   executeGitSync,
   fetchGitRemotesAsync,
+  formatGithubNoreplyIdentity,
   githubCollabAction,
   readGitSnapshot,
+  rewriteUnpushedCommitAuthors,
   saveCheckpoint,
 } from '../src/server/git-ops.mjs';
 import {
@@ -345,5 +348,178 @@ describe('Part 2: Cloud DB Discovery, Per-App Resource Scoping & Cross-Workspace
     expect(conflicts.length).toBe(3);
     expect(conflicts.map((c) => c.kind).sort()).toEqual(['hostingSite', 'service', 'url']);
     expect(conflicts[0].otherProjectName).toBe('App Alpha');
+  });
+
+  it('detects GH007 private-email rejections, formats GitHub noreply identity, rewrites single & multi unpushed commits, and auto-recovers push', async () => {
+    expect(
+      detectGh007PrivateEmailError(
+        'remote: error: GH007: Your push would publish a private email address.',
+      ),
+    ).toBe(true);
+    expect(detectGh007PrivateEmailError('email privacy restrictions enabled')).toBe(true);
+    expect(detectGh007PrivateEmailError('Everything up-to-date')).toBe(false);
+
+    expect(
+      formatGithubNoreplyIdentity(
+        JSON.stringify({ id: 98765, login: 'octocat', name: 'The Octocat' }),
+      ),
+    ).toEqual({
+      id: 98765,
+      login: 'octocat',
+      name: 'The Octocat',
+      email: '98765+octocat@users.noreply.github.com',
+    });
+    expect(formatGithubNoreplyIdentity({ login: 'octocat' })).toEqual({
+      id: null,
+      login: 'octocat',
+      name: 'octocat',
+      email: 'octocat@users.noreply.github.com',
+    });
+    expect(formatGithubNoreplyIdentity('not-json')).toBeNull();
+
+    // Real bare remote with a pre-receive hook that rejects `private@secret.org` with GH007
+    const root = makeTempDir('pg-gh007-');
+    const bareDir = path.join(root, 'origin.git');
+    const localDir = path.join(root, 'local');
+    const binDir = path.join(root, 'bin');
+    fs.mkdirSync(bareDir, { recursive: true });
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+
+    git(bareDir, ['init', '--bare', '-b', 'main']);
+
+    // Initial pushed commit with an allowed email
+    git(localDir, ['init', '-b', 'main']);
+    git(localDir, ['config', 'user.name', 'Octo']);
+    git(localDir, ['config', 'user.email', '98765+octocat@users.noreply.github.com']);
+    git(localDir, ['remote', 'add', 'origin', bareDir]);
+    writeFile(localDir, 'README.md', '# Hello\n');
+    git(localDir, ['add', 'README.md']);
+    git(localDir, ['commit', '-m', 'init']);
+    git(localDir, ['push', '-u', 'origin', 'main']);
+
+    // Install GH007 pre-receive hook on bare remote (rejects private@secret.org in any new commit)
+    const hookPath = path.join(bareDir, 'hooks', 'pre-receive');
+    fs.writeFileSync(
+      hookPath,
+      [
+        '#!/bin/sh',
+        'while read oldrev newrev refname; do',
+        '  if git log "$oldrev..$newrev" --format="%ae" | grep -q "private@secret.org"; then',
+        '    echo "remote: error: GH007: Your push would publish a private email address." >&2',
+        '    exit 1',
+        '  fi',
+        'done',
+        'exit 0',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    // Stub `gh` CLI that returns our noreply identity JSON
+    const ghStub = path.join(binDir, 'gh');
+    fs.writeFileSync(
+      ghStub,
+      [
+        '#!/bin/sh',
+        'echo \'{"id":98765,"login":"octocat","name":"The Octocat"}\'',
+        'exit 0',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    // 1. Multi-commit unpushed author rewrite (aheadCount === 2 above @{u})
+    git(localDir, ['config', '--local', 'user.email', 'private@secret.org']);
+    writeFile(localDir, 'a.txt', 'one\n');
+    git(localDir, ['add', 'a.txt']);
+    git(localDir, ['commit', '-m', 'commit 1']);
+    writeFile(localDir, 'b.txt', 'two\n');
+    git(localDir, ['add', 'b.txt']);
+    git(localDir, ['commit', '-m', 'commit 2']);
+
+    const multiRes = rewriteUnpushedCommitAuthors(localDir, {
+      login: 'octocat',
+      name: 'The Octocat',
+      email: '98765+octocat@users.noreply.github.com',
+    });
+    expect(multiRes.ok).toBe(true);
+    expect(multiRes.rewrittenCount).toBe(2);
+    const emailsAfterMulti = git(localDir, ['log', '@{u}..HEAD', '--format=%ae'])
+      .split(/\r?\n/)
+      .filter(Boolean);
+    expect(emailsAfterMulti).toEqual([
+      '98765+octocat@users.noreply.github.com',
+      '98765+octocat@users.noreply.github.com',
+    ]);
+    git(localDir, ['push', 'origin', 'main']);
+
+    // 2. End-to-end executeGitSync GH007 auto-recovery (private email commit -> hook rejects GH007 -> auto-amend -> retry push succeeds)
+    git(localDir, ['config', '--local', 'user.email', 'private@secret.org']);
+    writeFile(localDir, 'c.txt', 'three\n');
+    const syncLogs: string[] = [];
+    const syncRes = await executeGitSync(
+      localDir,
+      'feat: add c.txt',
+      (chunk) => syncLogs.push(chunk),
+      { ghBin: ghStub },
+    );
+    expect(syncRes.ok).toBe(true);
+    expect(syncRes.exitCode).toBe(0);
+    expect(syncRes.recoveredGh007Email).toBe('98765+octocat@users.noreply.github.com');
+    expect(git(localDir, ['config', '--local', 'user.email'])).toBe(
+      '98765+octocat@users.noreply.github.com',
+    );
+    expect(git(localDir, ['log', '-1', '--format=%ae'])).toBe(
+      '98765+octocat@users.noreply.github.com',
+    );
+  });
+
+  it('clears behindCount after rebasing a pushed feature branch onto newer origin/main via --force-with-lease', async () => {
+    const root = makeTempDir('pg-rebase-fwl-');
+    const bareDir = path.join(root, 'origin.git');
+    const devA = path.join(root, 'devA');
+    const devB = path.join(root, 'devB');
+    fs.mkdirSync(bareDir, { recursive: true });
+    git(bareDir, ['init', '--bare', '-b', 'main']);
+
+    // devA creates initial commit and pushes main
+    fs.mkdirSync(devA, { recursive: true });
+    git(devA, ['init', '-b', 'main']);
+    git(devA, ['config', 'user.name', 'Dev A']);
+    git(devA, ['config', 'user.email', 'deva@example.com']);
+    git(devA, ['remote', 'add', 'origin', bareDir]);
+    writeFile(devA, 'index.ts', 'export const a = 1;\n');
+    git(devA, ['add', 'index.ts']);
+    git(devA, ['commit', '-m', 'init']);
+    git(devA, ['push', '-u', 'origin', 'main']);
+
+    // devB clones, creates a feature branch, commits & pushes it (like after opening a PR)
+    git(root, ['clone', bareDir, devB]);
+    git(devB, ['config', 'user.name', 'Dev B']);
+    git(devB, ['config', 'user.email', 'devb@example.com']);
+    git(devB, ['checkout', '-b', 'feat-ui']);
+    writeFile(devB, 'feature.ts', 'export const feat = true;\n');
+    git(devB, ['add', 'feature.ts']);
+    git(devB, ['commit', '-m', 'feat: add feature']);
+    git(devB, ['push', '-u', 'origin', 'feat-ui']);
+
+    // devA merges another commit onto origin/main
+    writeFile(devA, 'main-update.ts', 'export const m = 2;\n');
+    git(devA, ['add', 'main-update.ts']);
+    git(devA, ['commit', '-m', 'chore: update main']);
+    git(devA, ['push', 'origin', 'main']);
+
+    // devB runs rebase_latest: must rebase onto origin/main AND sync origin/feat-ui via --force-with-lease
+    const res = (await githubCollabAction(devB, {
+      action: 'rebase_latest',
+      baseBranch: 'main',
+    } as any)) as { ok: boolean; message?: string };
+    expect(res.ok).toBe(true);
+
+    const after = readGitSnapshot(devB, 'main');
+    expect(after.baseBehindCount).toBe(0);
+    expect(after.behindCount).toBe(0);
+    expect(after.aheadCount).toBe(0);
   });
 });
