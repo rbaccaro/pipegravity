@@ -706,21 +706,70 @@ export function resolveActiveWorkspace({
   return os.homedir();
 }
 
-export function detectPackageManager(workspaceDir, pkgJson = null) {
+export function isCommandOnPath(cmd, pathEnv = process.env.PATH || '') {
+  const clean = String(cmd || '').trim();
+  if (!clean) return false;
+  const dirs = String(pathEnv || '')
+    .split(path.delimiter)
+    .filter(Boolean);
+  const exts =
+    process.platform === 'win32'
+      ? ['', '.cmd', '.exe', '.bat', '.ps1']
+      : [''];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const full = path.join(dir, `${clean}${ext}`);
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          return true;
+        }
+      } catch {
+        // ignore unreadable PATH entry
+      }
+    }
+  }
+  return false;
+}
+
+export function resolveInstalledPackageManager(preferredPm, { pathEnv = process.env.PATH || '' } = {}) {
+  if (!preferredPm) return { pm: null, fallbackFrom: null };
+  if (isCommandOnPath(preferredPm, pathEnv)) {
+    return { pm: preferredPm, fallbackFrom: null };
+  }
+  for (const candidate of ['npm', 'pnpm', 'yarn', 'bun']) {
+    if (candidate !== preferredPm && isCommandOnPath(candidate, pathEnv)) {
+      return { pm: candidate, fallbackFrom: preferredPm };
+    }
+  }
+  return { pm: preferredPm, fallbackFrom: null };
+}
+
+export function detectPackageManager(workspaceDir, pkgJson = null, opts = {}) {
+  let detected = null;
   if (pkgJson && typeof pkgJson.packageManager === 'string') {
     const pm = pkgJson.packageManager.split('@')[0].trim();
-    if (['bun', 'pnpm', 'yarn', 'npm'].includes(pm)) return pm;
+    if (['bun', 'pnpm', 'yarn', 'npm'].includes(pm)) detected = pm;
   }
   if (
-    fs.existsSync(path.join(workspaceDir, 'bun.lockb')) ||
-    fs.existsSync(path.join(workspaceDir, 'bun.lock'))
+    !detected &&
+    (fs.existsSync(path.join(workspaceDir, 'bun.lockb')) ||
+      fs.existsSync(path.join(workspaceDir, 'bun.lock')))
   ) {
-    return 'bun';
+    detected = 'bun';
+  } else if (!detected && fs.existsSync(path.join(workspaceDir, 'pnpm-lock.yaml'))) {
+    detected = 'pnpm';
+  } else if (!detected && fs.existsSync(path.join(workspaceDir, 'yarn.lock'))) {
+    detected = 'yarn';
+  } else if (!detected && fs.existsSync(path.join(workspaceDir, 'package-lock.json'))) {
+    detected = 'npm';
+  } else if (!detected) {
+    detected = pkgJson ? 'npm' : null;
   }
-  if (fs.existsSync(path.join(workspaceDir, 'pnpm-lock.yaml'))) return 'pnpm';
-  if (fs.existsSync(path.join(workspaceDir, 'yarn.lock'))) return 'yarn';
-  if (fs.existsSync(path.join(workspaceDir, 'package-lock.json'))) return 'npm';
-  return pkgJson ? 'npm' : null;
+
+  if (detected && opts.verifyInstalled) {
+    return resolveInstalledPackageManager(detected, { pathEnv: opts.pathEnv }).pm;
+  }
+  return detected;
 }
 
 const PROD_CONFIRMATION_FLAGS = [
@@ -913,23 +962,125 @@ export function readProjectConfigFile(workspaceDir) {
   return null;
 }
 
+function normalizeStringList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const clean = String(item || '').trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+/**
+ * Checks `persistedState.workspaceOverrides` and `<ws>/.pipegravity.json` across other
+ * known local workspaces to detect whether a Cloud Run service, Firebase Hosting site,
+ * or Stage/Production URL is already claimed by another workspace.
+ * @param {string} activeWorkspace
+ * @param {any} [candidate]
+ * @param {{ recentWorkspaces?: string[], workspaceOverrides?: Record<string, any> }} [state]
+ */
+export function detectCrossWorkspaceCloudConflicts(
+  activeWorkspace,
+  candidate = {},
+  { recentWorkspaces = [], workspaceOverrides = {} } = {},
+) {
+  const canonActive = activeWorkspace ? path.resolve(activeWorkspace) : '';
+  const candStageSvc = String(candidate.cloud?.stageService || '').trim().toLowerCase();
+  const candProdSvc = String(candidate.cloud?.prodService || '').trim().toLowerCase();
+  const candSites = new Set(
+    normalizeStringList(candidate.cloud?.linkedHostingSites).map((s) => s.toLowerCase()),
+  );
+  const normUrl = (u) =>
+    String(u || '')
+      .trim()
+      .replace(/\/+$/, '')
+      .toLowerCase();
+  const candStageUrl = normUrl(candidate.stageUrl);
+  const candProdUrl = normUrl(candidate.prodUrl);
+
+  const otherPaths = new Set();
+  for (const w of recentWorkspaces || []) {
+    if (w) otherPaths.add(path.resolve(w));
+  }
+  for (const w of Object.keys(workspaceOverrides || {})) {
+    if (w) otherPaths.add(path.resolve(w));
+  }
+  otherPaths.delete(canonActive);
+
+  const conflicts = [];
+  for (const otherWs of otherPaths) {
+    const ov = workspaceOverrides[otherWs] || {};
+    let fileCfg = {};
+    try {
+      const cfgPath = path.join(otherWs, '.pipegravity.json');
+      if (fs.existsSync(cfgPath)) {
+        fileCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) || {};
+      }
+    } catch {
+      fileCfg = {};
+    }
+    const mergedCloud = { ...(fileCfg.cloud || {}), ...(ov.cloud || {}) };
+    const otherName = String(ov.projectName || fileCfg.projectName || path.basename(otherWs)).trim();
+    const otherStageSvc = String(mergedCloud.stageService || '').trim().toLowerCase();
+    const otherProdSvc = String(mergedCloud.prodService || '').trim().toLowerCase();
+    const otherSites = new Set(
+      normalizeStringList(mergedCloud.linkedHostingSites).map((s) => s.toLowerCase()),
+    );
+    const otherStageUrl = normUrl(ov.stageUrl || fileCfg.stageUrl);
+    const otherProdUrl = normUrl(ov.prodUrl || fileCfg.prodUrl);
+
+    if (candProdSvc && (candProdSvc === otherProdSvc || candProdSvc === otherStageSvc)) {
+      conflicts.push({ resource: candidate.cloud.prodService, kind: 'service', otherWorkspace: otherWs, otherProjectName: otherName });
+    }
+    if (candStageSvc && candStageSvc !== candProdSvc && (candStageSvc === otherStageSvc || candStageSvc === otherProdSvc)) {
+      conflicts.push({ resource: candidate.cloud.stageService, kind: 'service', otherWorkspace: otherWs, otherProjectName: otherName });
+    }
+    for (const site of candSites) {
+      if (otherSites.has(site)) {
+        conflicts.push({ resource: site, kind: 'hostingSite', otherWorkspace: otherWs, otherProjectName: otherName });
+      }
+    }
+    if (candProdUrl && (candProdUrl === otherProdUrl || candProdUrl === otherStageUrl)) {
+      conflicts.push({ resource: candidate.prodUrl, kind: 'url', otherWorkspace: otherWs, otherProjectName: otherName });
+    }
+    if (candStageUrl && candStageUrl !== candProdUrl && (candStageUrl === otherStageUrl || candStageUrl === otherProdUrl)) {
+      conflicts.push({ resource: candidate.stageUrl, kind: 'url', otherWorkspace: otherWs, otherProjectName: otherName });
+    }
+  }
+  return conflicts;
+}
+
 /**
  * Exports non-secret project defaults and gate commands to `<workspace>/.pipegravity.json`.
  */
 export function writeProjectConfigFile(workspaceDir, config) {
+  const linkedJobs = normalizeStringList(config.cloud?.linkedJobs);
+  const linkedDatabases = normalizeStringList(config.cloud?.linkedDatabases);
+  const linkedHostingSites = normalizeStringList(config.cloud?.linkedHostingSites);
   const cloudCfg = {
     gcpAccount: String(config.cloud?.gcpAccount || '').trim() || undefined,
     gcpProjectId: String(config.cloud?.gcpProjectId || '').trim() || undefined,
     gcpRegion: String(config.cloud?.gcpRegion || '').trim() || undefined,
     stageService: String(config.cloud?.stageService || '').trim() || undefined,
     prodService: String(config.cloud?.prodService || '').trim() || undefined,
+    linkedJobs: linkedJobs.length > 0 ? linkedJobs : undefined,
+    linkedDatabases: linkedDatabases.length > 0 ? linkedDatabases : undefined,
+    linkedHostingSites: linkedHostingSites.length > 0 ? linkedHostingSites : undefined,
   };
   const hasCloudCfg = Boolean(
     cloudCfg.gcpAccount ||
       cloudCfg.gcpProjectId ||
       cloudCfg.gcpRegion ||
       cloudCfg.stageService ||
-      cloudCfg.prodService,
+      cloudCfg.prodService ||
+      cloudCfg.linkedJobs ||
+      cloudCfg.linkedDatabases ||
+      cloudCfg.linkedHostingSites,
   );
   const clean = {
     projectName: String(config.projectName || '').trim() || undefined,
@@ -1030,7 +1181,7 @@ function detectMonorepoFrontendApp(workspaceDir, rootPm) {
   return null;
 }
 
-export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
+export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detectOpts = {}) {
   const projectFileConfig = readProjectConfigFile(workspaceDir) || {};
   const mergedOverrides = {
     ...projectFileConfig,
@@ -1113,7 +1264,14 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     fs.existsSync(path.join(workspaceDir, 'bin', 'rails'));
   const denoConfig = findExistingFile(workspaceDir, ['deno.json', 'deno.jsonc']);
 
-  const pm = detectPackageManager(workspaceDir, pkgJson);
+  const verifyInstalled =
+    typeof detectOpts.verifyPackageManagerInstalled === 'boolean'
+      ? detectOpts.verifyPackageManagerInstalled
+      : !process.env.VITEST;
+  const pm = detectPackageManager(workspaceDir, pkgJson, {
+    verifyInstalled,
+    pathEnv: detectOpts.pathEnv,
+  });
   const scripts = pkgJson?.scripts && typeof pkgJson.scripts === 'object' ? pkgJson.scripts : {};
   const allDeps = {
     ...(pkgJson?.dependencies || {}),
@@ -1327,6 +1485,9 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}) {
     gcpRegion: String(mergedOverrides.cloud?.gcpRegion ?? '').trim(),
     stageService: String(mergedOverrides.cloud?.stageService ?? '').trim(),
     prodService: String(mergedOverrides.cloud?.prodService ?? '').trim(),
+    linkedJobs: normalizeStringList(mergedOverrides.cloud?.linkedJobs),
+    linkedDatabases: normalizeStringList(mergedOverrides.cloud?.linkedDatabases),
+    linkedHostingSites: normalizeStringList(mergedOverrides.cloud?.linkedHostingSites),
   };
   const githubAccount = String(mergedOverrides.githubAccount ?? '').trim();
 

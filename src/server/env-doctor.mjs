@@ -243,11 +243,46 @@ export function runEnvDoctor(workspaceDir) {
     ? missingKeys.length === 0 && emptyKeys.length === 0
     : emptyKeys.length === 0;
 
+  // Detect `.env` / `.env.*` files on disk that are NOT ignored by `.gitignore`
+  const unignoredEnvFiles = [];
+  if (envFilesFound.length > 0) {
+    let gitignoreLines = [];
+    try {
+      const giPath = path.join(workspaceDir, '.gitignore');
+      if (fs.existsSync(giPath)) {
+        gitignoreLines = fs
+          .readFileSync(giPath, 'utf8')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l && !l.startsWith('#'));
+      }
+    } catch {
+      gitignoreLines = [];
+    }
+    const isIgnoredByGitignore = (fileName) => {
+      const base = path.basename(fileName);
+      for (const pat of gitignoreLines) {
+        if (pat === base || pat === `/${base}`) return true;
+        if (pat === '.env*' || pat === '.env.*' || pat === '/.env*' || pat === '/.env.*') {
+          if (base.startsWith('.env')) return true;
+        }
+        if (pat === '*.local' && base.endsWith('.local')) return true;
+      }
+      return false;
+    };
+    for (const ef of envFilesFound) {
+      if (!isIgnoredByGitignore(ef)) {
+        unignoredEnvFiles.push(ef);
+      }
+    }
+  }
+
   return {
     hasExample: Boolean(exampleFile),
     exampleFile,
     exampleFileUri: exampleFullPath ? pathToFileUri(exampleFullPath) : null,
     envFilesFound,
+    unignoredEnvFiles,
     primaryEnvFileUri: primaryEnvPath ? pathToFileUri(primaryEnvPath) : null,
     scanSubdir: relativePrefix,
     additionalEnvDirs,

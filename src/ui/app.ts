@@ -35,7 +35,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.21' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.3.22' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -192,6 +192,7 @@ let remoteUrlDraft = '';
 let confirmDisconnectRemote = false;
 let showPublishPrForm = false;
 let prSubmitInFlight = false;
+let rebaseConflictFiles: string[] = [];
 let useFastStageDeploy = false;
 let guidedQueue: string[] = [];
 let guidedActiveStep = '';
@@ -362,7 +363,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.21 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.3.22 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -2106,6 +2107,25 @@ function renderPublishPopover() {
         </div>
         <div class="pg-subtitle" style="font-size:11px;">${escapeHtml(stage2.subtitle)}${g.behindCount > 0 ? ` (${g.behindCount} behind)` : ''}</div>
         ${
+          (g.behindCount > 0 || (g.baseBehindCount || 0) > 0) && g.remoteUrl
+            ? `<div class="pg-pub-preview-gate" style="padding:7px 9px;gap:5px;">
+                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                   <span style="font-size:11.5px;font-weight:600;color:var(--pg-warning);">GitHub is ${Math.max(g.behindCount, g.baseBehindCount || 0)} commit${Math.max(g.behindCount, g.baseBehindCount || 0) === 1 ? '' : 's'} ahead</span>
+                   <button id="pub-rebase-latest" class="pg-btn primary" style="height:24px;padding:0 8px;font-size:11px;" ${isRunning ? 'disabled' : ''} type="button">Rebase onto Latest</button>
+                 </div>
+               </div>`
+            : ''
+        }
+        ${
+          rebaseConflictFiles.length > 0 && allowMsg
+            ? `<div class="pg-diag-banner" role="alert">
+                 <div style="font-size:11.5px;font-weight:600;color:var(--pg-danger);">Rebase conflict aborted safely</div>
+                 <div class="pg-subtitle mono" style="font-size:10.5px;">${escapeHtml(rebaseConflictFiles.slice(0, 4).join(', '))}</div>
+                 <button id="pub-resolve-conflict-chat" class="pg-btn primary" style="align-self:flex-start;" type="button">${ICONS.sparkles} Resolve Conflict in Chat</button>
+               </div>`
+            : ''
+        }
+        ${
           g.remoteUrl
             ? `
           <div class="pg-actions-row">
@@ -2251,6 +2271,20 @@ function renderPublishPopover() {
           </div>
         </div>
         <div class="pg-subtitle" style="font-size:11px;">${escapeHtml(stage4.subtitle)}</div>
+        ${
+          Array.isArray(snapshot.cloudConflicts) && snapshot.cloudConflicts.length > 0
+            ? `<div class="pg-diag-banner" role="alert">
+                 <div style="font-size:11.5px;font-weight:600;color:var(--pg-danger);">${ICONS.alert} Cross-Workspace Cloud Conflict</div>
+                 ${snapshot.cloudConflicts
+                   .slice(0, 2)
+                   .map(
+                     (c) =>
+                       `<div class="pg-subtitle" style="font-size:11px;"><code>${escapeHtml(c.resource)}</code> is already linked to <strong>${escapeHtml(c.otherProjectName)}</strong> — deploying here could overwrite another app!</div>`,
+                   )
+                   .join('')}
+               </div>`
+            : ''
+        }
         ${
           prodUrl
             ? `
@@ -2475,6 +2509,26 @@ function renderPublishPopover() {
       if (publishPopoverOpen) renderPublishPopover();
     }
   });
+  pop.querySelector('#pub-rebase-latest')?.addEventListener('click', async () => {
+    const res = await callAppTool('app_github_collab', { action: 'rebase_latest' });
+    const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
+    const cr = nextSnap?.collabResult as
+      | { ok?: boolean; message?: string; error?: string; conflict?: boolean; conflictingFiles?: string[] }
+      | undefined;
+    rebaseConflictFiles = cr?.conflict && Array.isArray(cr.conflictingFiles) ? cr.conflictingFiles : [];
+    if (nextSnap) applySnapshot(nextSnap);
+    showToast(cr?.ok ? cr.message || 'Rebased onto latest!' : cr?.error || 'Rebase failed.');
+  });
+  pop.querySelector('#pub-resolve-conflict-chat')?.addEventListener('click', () => {
+    const files = rebaseConflictFiles.join(', ');
+    rebaseConflictFiles = [];
+    setPublishPopoverOpen(false);
+    void sendPromptToAgent(
+      `Rebasing \`${snapshot?.workspace || ''}\` onto the latest remote branch hit overlapping edits in: ${files}. Please inspect these files, merge both sets of changes cleanly without losing work, and verify tests pass.`,
+      'Sent merge conflict files to chat.',
+    );
+  });
+
   pop.querySelector('#pub-git-sync')?.addEventListener('click', () => {
     void triggerStep('git_sync', false, '');
   });
@@ -3584,23 +3638,30 @@ function buildCloudSetupPrompt(provider: 'firebase' | 'cloudrun'): string {
   const reg = (d?.gcpRegion ?? snapshot?.stack.cloud?.gcpRegion ?? '').trim();
   const stageSvc = (d?.stageService ?? snapshot?.stack.cloud?.stageService ?? '').trim();
   const prodSvc = (d?.prodService ?? snapshot?.stack.cloud?.prodService ?? '').trim();
+  const linkedJobs = snapshot?.stack.cloud?.linkedJobs || [];
+  const linkedDbs = snapshot?.stack.cloud?.linkedDatabases || [];
+  const linkedSites = snapshot?.stack.cloud?.linkedHostingSites || [];
   const providerDesc =
     provider === 'firebase'
       ? 'Firebase Hosting (or Firebase App Hosting if SSR) with preview channels and live deployment'
       : 'Google Cloud Run deployment (staging preview + production)';
 
-  if (acct || proj || reg || stageSvc || prodSvc) {
+  if (acct || proj || reg || stageSvc || prodSvc || linkedJobs.length > 0 || linkedDbs.length > 0) {
     const parts: string[] = [];
     if (acct) parts.push(`--account=${acct}`);
     if (proj) parts.push(`--project=${proj}`);
     if (reg) parts.push(`--region=${reg}`);
     if (provider === 'cloudrun' && stageSvc) parts.push(`staging service=${stageSvc}`);
     if (provider === 'cloudrun' && prodSvc) parts.push(`production service=${prodSvc}`);
+    if (linkedJobs.length > 0) parts.push(`linked jobs=${linkedJobs.join(',')}`);
+    if (linkedDbs.length > 0) parts.push(`linked databases=${linkedDbs.join(',')}`);
+    if (linkedSites.length > 0) parts.push(`linked hosting sites=${linkedSites.join(',')}`);
     return (
       `Please help me set up ${providerDesc} for \`${ws}\` using ONLY these workspace-scoped Google Cloud targets: ${parts.join(', ')}. ` +
       `IMPORTANT: NEVER run \`gcloud config set account\` or \`gcloud config set project\` globally—always pass explicit \`--account\` / \`--project\` / \`--region\` flags (or per-command \`CLOUDSDK_*\` env vars) so other open workspaces stay isolated. ` +
+      `SHARED PROJECT GUARDRAIL: NEVER touch, modify, rotate, or overwrite any unlinked sibling Cloud Run services, Cloud Run Jobs, Firebase Hosting sites, Cloud SQL databases, or Firestore databases in this project. ` +
       `${stageSvc || prodSvc ? 'Reuse the existing linked Cloud Run service(s) above instead of creating duplicate services. ' : ''}` +
-      `Then wire the deploy commands, URLs, and \`cloud\` settings (\`gcpAccount\`, \`gcpProjectId\`, \`gcpRegion\`) into PipeGravity via \`configure_pipegravity\`.`
+      `Then wire the deploy commands, URLs, and \`cloud\` settings into PipeGravity via \`configure_pipegravity\`.`
     );
   }
 
@@ -3891,6 +3952,14 @@ function renderSettingsDrawer() {
           }
         </div>
         ${
+          Array.isArray(ed.unignoredEnvFiles) && ed.unignoredEnvFiles.length > 0
+            ? `<div class="pg-diag-banner" role="alert" style="margin-top:4px;">
+                 <div style="font-size:11px;font-weight:600;color:var(--pg-danger);">${ICONS.alert} ${escapeHtml(ed.unignoredEnvFiles.join(', '))} is not ignored by <code>.gitignore</code></div>
+                 <button id="btn-fix-env-gitignore" class="pg-btn primary" style="align-self:flex-start;" type="button">Add .env to .gitignore</button>
+               </div>`
+            : ''
+        }
+        ${
           Array.isArray(ed.additionalEnvDirs) && ed.additionalEnvDirs.length > 0
             ? `<div class="pg-subtitle" style="font-size:11px;">Also found <code>.env</code> files in: ${ed.additionalEnvDirs.map((dir) => `<code>${escapeHtml(dir)}</code>`).join(', ')}</div>`
             : ''
@@ -4017,6 +4086,14 @@ function renderSettingsDrawer() {
     });
     document.getElementById('btn-open-config-file')?.addEventListener('click', () => {
       if (s.configFileUri) void openWorkspaceFile(s.configFileUri);
+    });
+
+    document.getElementById('btn-fix-env-gitignore')?.addEventListener('click', async () => {
+      const res = await callAppTool('app_github_collab', { action: 'fix_env_gitignore' });
+      const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
+      if (nextSnap) applySnapshot(nextSnap);
+      const cr = nextSnap?.collabResult;
+      showToast(cr?.ok ? cr.message || 'Updated .gitignore!' : cr?.error || 'Could not update .gitignore.');
     });
 
     document.getElementById('btn-save-app-name')?.addEventListener('click', () => void saveSettings(false));
@@ -4647,6 +4724,14 @@ function renderSettingsDrawer() {
         'Asked agent to add Playwright E2E test.',
       );
     });
+    document.getElementById('btn-fix-env-gitignore')?.addEventListener('click', async () => {
+      const res = await callAppTool('app_github_collab', { action: 'fix_env_gitignore' });
+      const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
+      if (nextSnap) applySnapshot(nextSnap);
+      const cr = nextSnap?.collabResult;
+      showToast(cr?.ok ? cr.message || 'Updated .gitignore!' : cr?.error || 'Could not update .gitignore.');
+    });
+
     document.getElementById('btn-save-app-name')?.addEventListener('click', () => void saveSettings(false));
     document.getElementById('btn-save-settings')?.addEventListener('click', () => void saveSettings(false));
     return;
@@ -5097,6 +5182,29 @@ function renderSettingsDrawer() {
                   </div>
                 </div>
                 ${
+                  Array.isArray(snapshot.cloudConflicts) && snapshot.cloudConflicts.length > 0
+                    ? `<div class="pg-diag-banner" role="alert">
+                         <div style="font-size:11.5px;font-weight:600;color:var(--pg-danger);">${ICONS.alert} Resource Conflict Across Workspaces</div>
+                         ${snapshot.cloudConflicts
+                           .slice(0, 3)
+                           .map(
+                             (c) =>
+                               `<div class="pg-subtitle" style="font-size:11px;"><code>${escapeHtml(c.resource)}</code> is already linked to <strong>${escapeHtml(c.otherProjectName)}</strong> — linking or deploying here could overwrite another app!</div>`,
+                           )
+                           .join('')}
+                       </div>`
+                    : ''
+                }
+                ${
+                  s.ecosystem.cloud.dataTargets?.projectId &&
+                  draft.gcpProjectId &&
+                  s.ecosystem.cloud.dataTargets.projectId !== draft.gcpProjectId
+                    ? `<div class="pg-pub-health-strip" style="font-size:11px;">
+                         <span>ℹ App config (${escapeHtml(s.ecosystem.cloud.dataTargets.sources.join(', ') || 'config')}) points database/auth to <code>${escapeHtml(s.ecosystem.cloud.dataTargets.projectId)}</code>${s.ecosystem.cloud.dataTargets.databaseId ? ` (DB: <code>${escapeHtml(s.ecosystem.cloud.dataTargets.databaseId)}</code>)` : ''}, while compute uses <code>${escapeHtml(draft.gcpProjectId)}</code>.</span>
+                       </div>`
+                    : ''
+                }
+                ${
                   activeProvider === 'cloudrun' &&
                   discoveredResources &&
                   draft.gcpRegion &&
@@ -5220,23 +5328,75 @@ function renderSettingsDrawer() {
                                   : ''
                               }
                               ${
-                                activeProvider === 'cloudrun' && visibleJobs.length > 0
-                                  ? `<div style="display:flex;flex-direction:column;gap:4px;">
-                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud Run Jobs (${visibleJobs.length})</div>
-                                       ${visibleJobs
-                                         .map(
-                                           (job) => `<div class="pg-pub-url-row" style="padding:6px 10px;">
+                                  activeProvider === 'cloudrun' && visibleJobs.length > 0
+                                    ? (() => {
+                                        const linkedJobsSet = new Set(s.cloud?.linkedJobs || []);
+                                        return `<div style="display:flex;flex-direction:column;gap:4px;">
+                                         <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud Run Jobs (${visibleJobs.length})</div>
+                                         ${visibleJobs
+                                           .map((job) => {
+                                             const isLinked = linkedJobsSet.has(job.name);
+                                             return `<div class="pg-pub-url-row" style="padding:6px 10px;">
+                                               <div style="min-width:0;flex:1;">
+                                                 <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;">${escapeHtml(job.name)}</strong>
+                                                 <div class="pg-subtitle" style="font-size:10.5px;">${escapeHtml(job.region || 'managed')}${job.latestExecution ? ` · ${escapeHtml(job.latestExecution)}` : ''}</div>
+                                               </div>
+                                               <div class="pg-actions-row" style="gap:5px;flex-shrink:0;">
+                                                 <button class="pg-btn ${isLinked ? 'primary' : ''}" data-toggle-linked-kind="linkedJobs" data-toggle-linked-id="${escapeHtml(job.name)}" type="button" style="height:24px;padding:0 8px;font-size:10.5px;">${isLinked ? 'Linked ✓' : 'Link'}</button>
+                                                 <span class="pg-badge ${/SUCCEED|READY/i.test(job.status) ? 'success' : ''}">${escapeHtml(job.status)}</span>
+                                               </div>
+                                             </div>`;
+                                           })
+                                           .join('')}
+                                       </div>`;
+                                      })()
+                                    : ''
+                                }
+                                ${
+                                  activeProvider === 'cloudrun' &&
+                                  ((discoveredResources.firestoreDatabases?.length || 0) > 0 ||
+                                    (discoveredResources.sqlDatabases?.length || 0) > 0)
+                                    ? (() => {
+                                        const linkedDbSet = new Set(s.cloud?.linkedDatabases || []);
+                                        const allDbs = [
+                                          ...(discoveredResources.firestoreDatabases || []).map((db) => ({
+                                            id: db.id,
+                                            label: `Firestore · ${db.name}`,
+                                            meta: [db.location, db.type].filter(Boolean).join(' · '),
+                                          })),
+                                          ...(discoveredResources.sqlDatabases || []).map((db) => ({
+                                            id: db.id,
+                                            label: `SQL · ${db.instance}/${db.name}`,
+                                            meta: db.charset || 'Cloud SQL',
+                                          })),
+                                        ];
+                                        const appDbs = allDbs.filter((d) => linkedDbSet.has(d.id));
+                                        const otherDbs = allDbs.filter((d) => !linkedDbSet.has(d.id));
+                                        const renderDbRow = (d: { id: string; label: string; meta: string }, isLinked: boolean) =>
+                                          `<div class="pg-pub-url-row" style="padding:6px 10px;">
                                              <div style="min-width:0;flex:1;">
-                                               <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;">${escapeHtml(job.name)}</strong>
-                                               <div class="pg-subtitle" style="font-size:10.5px;">${escapeHtml(job.region || 'managed')}${job.latestExecution ? ` · ${escapeHtml(job.latestExecution)}` : ''}</div>
+                                               <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;">${escapeHtml(d.label)}</strong>
+                                               <div class="pg-subtitle" style="font-size:10.5px;">${escapeHtml(d.meta)}</div>
                                              </div>
-                                             <span class="pg-badge ${/SUCCEED|READY/i.test(job.status) ? 'success' : ''}" style="flex-shrink:0;">${escapeHtml(job.status)}</span>
-                                           </div>`,
-                                         )
-                                         .join('')}
-                                     </div>`
-                                  : ''
-                              }
+                                             <button class="pg-btn ${isLinked ? 'primary' : ''}" data-toggle-linked-kind="linkedDatabases" data-toggle-linked-id="${escapeHtml(d.id)}" type="button" style="height:24px;padding:0 8px;font-size:10.5px;flex-shrink:0;">${isLinked ? 'Linked ✓' : 'Link'}</button>
+                                           </div>`;
+                                        return `<div style="display:flex;flex-direction:column;gap:5px;">
+                                          <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Databases (${allDbs.length})</div>
+                                          ${appDbs.map((d) => renderDbRow(d, true)).join('')}
+                                          ${
+                                            appDbs.length > 0 && otherDbs.length > 0
+                                              ? `<details class="pg-details" style="padding:5px 8px;">
+                                                   <summary style="font-size:11px;color:var(--pg-text-secondary);">Other Databases in ${escapeHtml(draft.gcpProjectId)} (${otherDbs.length})</summary>
+                                                   <div style="display:flex;flex-direction:column;gap:4px;margin-top:6px;">
+                                                     ${otherDbs.map((d) => renderDbRow(d, false)).join('')}
+                                                   </div>
+                                                 </details>`
+                                              : otherDbs.map((d) => renderDbRow(d, false)).join('')
+                                          }
+                                        </div>`;
+                                      })()
+                                    : ''
+                                }
                               ${
                                 activeProvider === 'cloudrun' && visibleSqlInstances.length > 0
                                   ? `<div style="display:flex;flex-direction:column;gap:4px;">
@@ -5282,6 +5442,29 @@ function renderSettingsDrawer() {
                                     <button id="btn-cloud-bind-cancel" class="pg-btn" type="button">Cancel</button>
                                   </div>`
                          }
+                       </div>`
+                    : ''
+                }
+                ${
+                  Array.isArray(snapshot.cloudConflicts) && snapshot.cloudConflicts.length > 0
+                    ? `<div class="pg-diag-banner" role="alert">
+                         <div style="font-size:11.5px;font-weight:600;color:var(--pg-danger);">${ICONS.alert} Resource Conflict Across Workspaces</div>
+                         ${snapshot.cloudConflicts
+                           .slice(0, 3)
+                           .map(
+                             (c) =>
+                               `<div class="pg-subtitle" style="font-size:11px;"><code>${escapeHtml(c.resource)}</code> is already linked to <strong>${escapeHtml(c.otherProjectName)}</strong> — linking or deploying here could overwrite another app!</div>`,
+                           )
+                           .join('')}
+                       </div>`
+                    : ''
+                }
+                ${
+                  s.ecosystem.cloud.dataTargets?.projectId &&
+                  draft.gcpProjectId &&
+                  s.ecosystem.cloud.dataTargets.projectId !== draft.gcpProjectId
+                    ? `<div class="pg-pub-health-strip" style="font-size:11px;">
+                         <span>ℹ App config (${escapeHtml(s.ecosystem.cloud.dataTargets.sources.join(', ') || 'config')}) points database/auth to <code>${escapeHtml(s.ecosystem.cloud.dataTargets.projectId)}</code>${s.ecosystem.cloud.dataTargets.databaseId ? ` (DB: <code>${escapeHtml(s.ecosystem.cloud.dataTargets.databaseId)}</code>)` : ''}, while compute uses <code>${escapeHtml(draft.gcpProjectId)}</code>.</span>
                        </div>`
                     : ''
                 }
@@ -5542,6 +5725,26 @@ function renderSettingsDrawer() {
       showAllCloudRegions = !showAllCloudRegions;
       renderSettingsDrawer();
     });
+    body.querySelectorAll('[data-toggle-linked-kind]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const el = btn as HTMLElement;
+        const kind = el.dataset.toggleLinkedKind as 'linkedJobs' | 'linkedDatabases' | 'linkedHostingSites';
+        const resId = (el.dataset.toggleLinkedId || '').trim();
+        if (!kind || !resId || !snapshot) return;
+        const current = new Set(snapshot.stack.cloud?.[kind] || []);
+        const wasLinked = current.has(resId);
+        if (wasLinked) current.delete(resId);
+        else current.add(resId);
+        const res = await callAppTool('app_save_settings', {
+          cloud: { [kind]: Array.from(current) },
+        });
+        if (res.structuredContent) {
+          applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+          showToast(wasLinked ? `Unlinked ${resId} (live cloud resource untouched).` : `Linked ${resId} to this app.`);
+        }
+      });
+    });
+
     body.querySelectorAll('[data-bind-cloud-target]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const el = btn as HTMLElement;
@@ -5659,6 +5862,14 @@ function renderSettingsDrawer() {
         'Asked agent to set up Google Cloud Run.',
       );
     });
+    document.getElementById('btn-fix-env-gitignore')?.addEventListener('click', async () => {
+      const res = await callAppTool('app_github_collab', { action: 'fix_env_gitignore' });
+      const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
+      if (nextSnap) applySnapshot(nextSnap);
+      const cr = nextSnap?.collabResult;
+      showToast(cr?.ok ? cr.message || 'Updated .gitignore!' : cr?.error || 'Could not update .gitignore.');
+    });
+
     document.getElementById('btn-save-app-name')?.addEventListener('click', () => void saveSettings(false));
     document.getElementById('btn-save-settings')?.addEventListener('click', () => void saveSettings(false));
     document.getElementById('btn-export-config')?.addEventListener('click', () => void saveSettings(true));
@@ -5702,7 +5913,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:12px;height:12px;"></span>
           <strong style="font-size:13px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.21</span>
+          <span class="pg-badge">v0.3.22</span>
         </div>
         <div class="pg-actions-row">
           <span class="pg-badge ${hasUpdate ? 'warning' : upd?.checked && upd.ok ? 'success' : ''}">
@@ -6236,6 +6447,10 @@ function applySnapshot(
     void sendPromptToAgent(prompt, `Auto-healing "${r.label}" quietly in background…`, {
       background: true,
     });
+  }
+
+  if (next.autoSyncedMessage) {
+    showToast(next.autoSyncedMessage);
   }
 
   // Advance or halt Guided Pre-Release chain (strictly non-prod stages; always pauses before Production)

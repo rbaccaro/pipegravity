@@ -440,6 +440,7 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
   let dirtyCount = 0;
   let aheadCount = 0;
   let behindCount = 0;
+  let baseBehindCount = 0;
   let headCommit = '';
   let remoteUrl = '';
   let upstreamUrl = '';
@@ -459,6 +460,7 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
         dirtyCount: 0,
         aheadCount: 0,
         behindCount: 0,
+        baseBehindCount: 0,
         headCommit: '',
         remoteUrl: '',
         upstreamUrl: '',
@@ -547,6 +549,20 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
     if (up.status === 0 && up.stdout.trim()) {
       upstreamUrl = stripUrlCredentials(up.stdout.trim());
     }
+
+    const baseRemote = upstreamUrl ? 'upstream' : remoteUrl ? 'origin' : '';
+    if (baseRemote && defaultBranch) {
+      const baseRef = `${baseRemote}/${defaultBranch}`;
+      const blr = runGit(
+        workspaceDir,
+        ['rev-list', '--left-right', '--count', `${baseRef}...HEAD`],
+        3000,
+      );
+      if (blr.status === 0 && blr.stdout.trim()) {
+        const [baseBehindRaw] = blr.stdout.trim().split(/\s+/);
+        baseBehindCount = Number.parseInt(baseBehindRaw, 10) || 0;
+      }
+    }
   } catch {
     // ignore
   }
@@ -562,6 +578,7 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
     dirtyCount,
     aheadCount,
     behindCount,
+    baseBehindCount,
     headCommit,
     remoteUrl,
     remoteHostType: remoteHost.hostType,
@@ -626,7 +643,10 @@ export function initGitRepository(
   if (afterInit.hasGitIdentity && afterInit.dirtyCount > 0 && !afterInit.headCommit) {
     const scan = scanWorkspaceSecrets(workspaceDir);
     if (scan.ok) {
-      runGit(workspaceDir, ['add', '-A']);
+      const stageRes = stageWorkspaceChangesSync(workspaceDir);
+      if (!stageRes.ok) {
+        return { ok: false, error: stageRes.stderr || 'Failed to stage changes.' };
+      }
       runGit(workspaceDir, ['commit', '-m', '[checkpoint] Initialize project history']);
     }
   }
@@ -693,7 +713,21 @@ export function manageBranch(
     };
   }
 
-  const createRes = runGit(workspaceDir, ['checkout', '-b', cleanBranch]);
+  // Fetch latest remote default branch before branching off so new branches never start stale
+  if (snap.remoteUrl) {
+    runGit(workspaceDir, ['fetch', '--prune', 'origin'], 8000);
+  }
+  const baseRef = `origin/${snap.defaultBranch}`;
+  const hasRemoteBase =
+    Boolean(snap.remoteUrl) &&
+    snap.branch === snap.defaultBranch &&
+    snap.dirtyCount === 0 &&
+    runGit(workspaceDir, ['rev-parse', '--verify', baseRef], 2500).status === 0;
+
+  const createArgs = hasRemoteBase
+    ? ['checkout', '-b', cleanBranch, baseRef]
+    : ['checkout', '-b', cleanBranch];
+  const createRes = runGit(workspaceDir, createArgs);
   if (createRes.status !== 0) {
     return {
       ok: false,
@@ -704,8 +738,289 @@ export function manageBranch(
   return {
     ok: true,
     branch: cleanBranch,
-    message: `Created and switched to safe branch "${cleanBranch}".`,
+    message: hasRemoteBase
+      ? `Created and switched to safe branch "${cleanBranch}" off latest ${baseRef}.`
+      : `Created and switched to safe branch "${cleanBranch}".`,
   };
+}
+
+const KNOWN_LOCKFILES = ['bun.lock', 'bun.lockb', 'pnpm-lock.yaml', 'yarn.lock', 'package-lock.json'];
+
+/**
+ * Detects untracked secondary lockfiles when the repository already tracks a primary lockfile
+ * (e.g. repo tracks `bun.lock` and a collaborator's fallback tool created `package-lock.json`).
+ * @param {string} workspaceDir
+ * @returns {string[]}
+ */
+export function detectUntrackedSecondaryLockfiles(workspaceDir) {
+  try {
+    const trackedRes = runGit(workspaceDir, ['ls-files', '--', ...KNOWN_LOCKFILES], 3000);
+    if (trackedRes.status !== 0) return [];
+    const tracked = new Set(
+      trackedRes.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    );
+    if (tracked.size === 0) return [];
+    const untracked = [];
+    for (const lf of KNOWN_LOCKFILES) {
+      if (!tracked.has(lf) && fs.existsSync(path.join(workspaceDir, lf))) {
+        untracked.push(lf);
+      }
+    }
+    return untracked;
+  } catch {
+    return [];
+  }
+}
+
+const PROTECTED_ENV_CANDIDATES = [
+  '.env',
+  '.env.local',
+  '.env.development',
+  '.env.development.local',
+  '.env.production',
+  '.env.production.local',
+];
+
+const SAFE_ENV_TEMPLATES = new Set([
+  '.env.example',
+  '.env.sample',
+  '.env.template',
+  '.env.defaults',
+]);
+
+/**
+ * Builds a safe `git add -A` argument list and protected-file unstage list.
+ * Only passes `:(exclude)<file>` for candidates that are NOT already ignored by `.gitignore`
+ * (Git's `builtin/add.c` exits 1 if any explicit pathspec—even `:(exclude)`—matches a gitignored file).
+ *
+ * @param {string} workspaceDir
+ */
+export function buildSafeStagePlan(workspaceDir) {
+  const secondaryLockfiles = detectUntrackedSecondaryLockfiles(workspaceDir);
+  const candidateSet = new Set([...PROTECTED_ENV_CANDIDATES, ...secondaryLockfiles]);
+
+  try {
+    for (const entry of fs.readdirSync(workspaceDir)) {
+      if ((entry === '.env' || entry.startsWith('.env.')) && !SAFE_ENV_TEMPLATES.has(entry)) {
+        candidateSet.add(entry);
+      }
+    }
+  } catch {
+    // Ignore unreadable workspace root; fixed candidates still apply.
+  }
+
+  const excludePathspecs = [];
+  const existingProtectedFiles = [];
+
+  for (const relFile of candidateSet) {
+    const absPath = path.join(workspaceDir, relFile);
+    const existsOnDisk = fs.existsSync(absPath);
+    if (existsOnDisk) {
+      existingProtectedFiles.push(relFile);
+    }
+    // Check whether Git already ignores this path; passing `:(exclude)` for an ignored file
+    // causes `git add` to fail with "The following paths are ignored by one of your .gitignore files".
+    const checkIgnore = runGit(workspaceDir, ['check-ignore', '-q', '--', relFile], 2000);
+    if (checkIgnore.status !== 0 && existsOnDisk) {
+      excludePathspecs.push(`:(exclude)${relFile}`);
+    }
+  }
+
+  const addArgs = ['add', '-A', '--', '.', ...excludePathspecs];
+  return {
+    addArgs,
+    secondaryLockfiles,
+    existingProtectedFiles,
+  };
+}
+
+/**
+ * Belt-and-suspenders guard: unstages any protected `.env*` or untracked secondary lockfiles
+ * after `git add`, even if previously tracked or unignored.
+ *
+ * @param {string} workspaceDir
+ * @param {string[]} existingProtectedFiles
+ */
+function unstageProtectedFiles(workspaceDir, existingProtectedFiles) {
+  if (!existingProtectedFiles || existingProtectedFiles.length === 0) return;
+  const hasHead = runGit(workspaceDir, ['rev-parse', '--verify', 'HEAD'], 2000).status === 0;
+  if (hasHead) {
+    runGit(workspaceDir, ['reset', '-q', 'HEAD', '--', ...existingProtectedFiles], 5000);
+  } else {
+    runGit(
+      workspaceDir,
+      ['rm', '--cached', '-q', '--ignore-unmatch', '--', ...existingProtectedFiles],
+      5000,
+    );
+  }
+}
+
+/**
+ * Synchronous safe staging helper for `saveCheckpoint` and `createPullRequest`.
+ *
+ * @param {string} workspaceDir
+ */
+export function stageWorkspaceChangesSync(workspaceDir) {
+  const plan = buildSafeStagePlan(workspaceDir);
+  const addRes = runGit(workspaceDir, plan.addArgs, 15000);
+  if (addRes.status !== 0) {
+    return {
+      ok: false,
+      status: addRes.status,
+      stdout: addRes.stdout,
+      stderr: addRes.stderr,
+      secondaryLockfiles: plan.secondaryLockfiles,
+      addArgs: plan.addArgs,
+    };
+  }
+  unstageProtectedFiles(workspaceDir, plan.existingProtectedFiles);
+  return {
+    ok: true,
+    status: 0,
+    stdout: addRes.stdout,
+    stderr: addRes.stderr,
+    secondaryLockfiles: plan.secondaryLockfiles,
+    addArgs: plan.addArgs,
+  };
+}
+
+/**
+ * Asynchronous safe staging helper for `executeGitSync`.
+ *
+ * @param {string} workspaceDir
+ * @param {{ log?: (chunk: string) => void, signal?: AbortSignal | null, onChild?: ((child: any) => void) | null }} [opts]
+ */
+export async function stageWorkspaceChangesAsync(
+  workspaceDir,
+  { log = () => {}, signal = null, onChild = null } = {},
+) {
+  const plan = buildSafeStagePlan(workspaceDir);
+  if (plan.secondaryLockfiles.length > 0) {
+    log(
+      `Skipping untracked secondary lockfile(s) (${plan.secondaryLockfiles.join(', ')}) because this repo already tracks a primary lockfile.\n`,
+    );
+  }
+  log(`$ git ${plan.addArgs.join(' ')}\n`);
+  const addRes = await runProcessAsync('git', plan.addArgs, {
+    cwd: workspaceDir,
+    timeoutMs: 15000,
+    log,
+    signal,
+    onChild,
+  });
+  if (addRes.status !== 0) {
+    return {
+      ok: false,
+      status: addRes.status || 1,
+      cancelled: Boolean(addRes.cancelled),
+      stdout: addRes.stdout,
+      stderr: addRes.stderr,
+      secondaryLockfiles: plan.secondaryLockfiles,
+      addArgs: plan.addArgs,
+    };
+  }
+  unstageProtectedFiles(workspaceDir, plan.existingProtectedFiles);
+  return {
+    ok: true,
+    status: 0,
+    cancelled: false,
+    stdout: addRes.stdout,
+    stderr: addRes.stderr,
+    secondaryLockfiles: plan.secondaryLockfiles,
+    addArgs: plan.addArgs,
+  };
+}
+
+/**
+ * Non-blocking `git fetch --prune` for `origin` (and `upstream` if fork) with optional
+ * auto-fast-forward on a clean default branch (`dirtyCount === 0 && aheadCount === 0 && behindCount > 0`).
+ */
+export async function fetchGitRemotesAsync(
+  workspaceDir,
+  { baseBranch = 'main', githubAccount = '', autoFastForward = false } = {},
+) {
+  const before = readGitSnapshot(workspaceDir, baseBranch);
+  if (!before.isRepo || !before.remoteUrl) {
+    return { ok: true, fetched: false, fastForwardedCommits: 0, message: '' };
+  }
+  const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
+  const originFetch = await runProcessAsync('git', ['fetch', '--prune', 'origin'], {
+    cwd: workspaceDir,
+    env: ghEnv,
+    timeoutMs: 25000,
+  });
+  if (before.isFork) {
+    await runProcessAsync('git', ['fetch', '--prune', 'upstream'], {
+      cwd: workspaceDir,
+      env: ghEnv,
+      timeoutMs: 25000,
+    });
+  }
+  if (originFetch.status !== 0) {
+    return {
+      ok: false,
+      fetched: false,
+      fastForwardedCommits: 0,
+      error: originFetch.stderr || 'git fetch failed.',
+    };
+  }
+
+  let fastForwardedCommits = 0;
+  let message = '';
+  if (autoFastForward) {
+    const afterFetch = readGitSnapshot(workspaceDir, baseBranch);
+    if (
+      afterFetch.branch === afterFetch.defaultBranch &&
+      afterFetch.dirtyCount === 0 &&
+      afterFetch.aheadCount === 0 &&
+      afterFetch.behindCount > 0
+    ) {
+      const ff = await runProcessAsync(
+        'git',
+        ['merge', '--ff-only', `origin/${afterFetch.defaultBranch}`],
+        { cwd: workspaceDir, env: ghEnv, timeoutMs: 15000 },
+      );
+      if (ff.status === 0) {
+        fastForwardedCommits = afterFetch.behindCount;
+        message = `Synced ${fastForwardedCommits} new commit${fastForwardedCommits === 1 ? '' : 's'} from GitHub.`;
+      }
+    }
+  }
+
+  return { ok: true, fetched: true, fastForwardedCommits, message };
+}
+
+/**
+ * Ensures `.env` and `.env.*` (preserving `!.env.example`) are ignored in `<workspace>/.gitignore`.
+ */
+export function ensureEnvGitignored(workspaceDir) {
+  const gitignorePath = path.join(workspaceDir, '.gitignore');
+  let content = '';
+  try {
+    if (fs.existsSync(gitignorePath)) {
+      content = fs.readFileSync(gitignorePath, 'utf8');
+    }
+  } catch {
+    content = '';
+  }
+  const lines = content.split(/\r?\n/).map((l) => l.trim());
+  const toAdd = [];
+  if (!lines.includes('.env')) toAdd.push('.env');
+  if (!lines.includes('.env.*')) toAdd.push('.env.*');
+  if (!lines.includes('!.env.example')) toAdd.push('!.env.example');
+  if (toAdd.length === 0) {
+    return { ok: true, updated: false, message: '.gitignore already ignores .env files.' };
+  }
+  const prefix = content && !content.endsWith('\n') ? '\n' : '';
+  fs.appendFileSync(
+    gitignorePath,
+    `${prefix}\n# Environment secrets (added by PipeGravity)\n${toAdd.join('\n')}\n`,
+    'utf8',
+  );
+  return { ok: true, updated: true, message: 'Added .env protection rules to .gitignore.' };
 }
 
 /**
@@ -791,8 +1106,8 @@ export function saveCheckpoint(workspaceDir, message = '') {
     return { ok: false, error: 'Working tree is already clean — nothing to checkpoint.' };
   }
 
-  const add = runGit(workspaceDir, ['add', '-A', '--', '.']);
-  if (add.status !== 0) {
+  const add = stageWorkspaceChangesSync(workspaceDir);
+  if (!add.ok) {
     return { ok: false, error: add.stderr || 'git add failed.' };
   }
 
@@ -933,15 +1248,12 @@ export async function executeGitSync(
     const commitMsg =
       String(rawCommitMessage || '').trim() ||
       `chore: sync ${snap.branch} via PipeGravity`;
-    log(`$ git add -A -- .\n`);
-    const addRes = await runProcessAsync('git', ['add', '-A', '--', '.'], {
-      cwd: workspaceDir,
-      timeoutMs: 15000,
+    const addRes = await stageWorkspaceChangesAsync(workspaceDir, {
       log,
       signal,
       onChild,
     });
-    if (addRes.status !== 0) {
+    if (!addRes.ok) {
       return { ok: false, exitCode: addRes.status || 1, cancelled: addRes.cancelled };
     }
 
@@ -1070,7 +1382,10 @@ export async function githubCollabAction(
     }
 
     if (snap.dirtyCount > 0 || !snap.headCommit) {
-      runGit(workspaceDir, ['add', '-A']);
+      const stageRes = stageWorkspaceChangesSync(workspaceDir);
+      if (!stageRes.ok) {
+        return { ok: false, error: stageRes.stderr || 'Failed to stage changes.' };
+      }
       const commit = runGit(workspaceDir, ['commit', '-m', 'feat: initial commit']);
       if (commit.status !== 0 && !snap.headCommit) {
         return {
@@ -1154,6 +1469,107 @@ export async function githubCollabAction(
       repoUrl: updated.remoteUrl.replace(/\.git$/, ''),
       upstreamUrl: updated.upstreamUrl,
       message: 'Forked repository to your GitHub (`origin`) and linked original as `upstream`!',
+    };
+  }
+
+  if (action === 'rebase_latest') {
+    const snap = readGitSnapshot(workspaceDir, baseBranch);
+    if (!snap.isRepo) {
+      return { ok: false, error: 'Workspace is not a Git repository.' };
+    }
+    if (!snap.remoteUrl && !snap.upstreamUrl) {
+      return { ok: false, error: 'No Git remote configured to rebase from.' };
+    }
+
+    await fetchGitRemotesAsync(workspaceDir, { baseBranch, githubAccount, autoFastForward: false });
+    const fresh = readGitSnapshot(workspaceDir, baseBranch);
+    const targetBase = String(baseBranch || fresh.defaultBranch || 'main').trim();
+    const baseRemote = fresh.upstreamUrl ? 'upstream' : 'origin';
+    const onDefault = fresh.branch === targetBase;
+    const hasBranchRemote =
+      runGit(workspaceDir, ['rev-parse', '--verify', `origin/${fresh.branch}`], 2500).status === 0;
+    const targetRef =
+      !onDefault && fresh.baseBehindCount > 0
+        ? `${baseRemote}/${targetBase}`
+        : hasBranchRemote
+          ? `origin/${fresh.branch}`
+          : `${baseRemote}/${targetBase}`;
+
+    let stashed = false;
+    if (fresh.dirtyCount > 0) {
+      const st = await runProcessAsync(
+        'git',
+        ['stash', 'push', '-u', '-m', 'pipegravity-autostash-rebase'],
+        { cwd: workspaceDir, env: ghEnv, timeoutMs: 20000, log, signal, onChild },
+      );
+      if (st.status !== 0) {
+        return { ok: false, error: st.stderr || 'Failed to auto-stash local edits before rebase.' };
+      }
+      stashed = !/No local changes to save/i.test(String(st.stdout || ''));
+    }
+
+    const reb = await runProcessAsync('git', ['rebase', targetRef], {
+      cwd: workspaceDir,
+      env: ghEnv,
+      timeoutMs: 30000,
+      log,
+      signal,
+      onChild,
+    });
+    if (reb.status !== 0) {
+      const unmerged = runGit(workspaceDir, ['diff', '--name-only', '--diff-filter=U'], 3000);
+      const conflictingFiles = unmerged.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      runGit(workspaceDir, ['rebase', '--abort'], 5000);
+      if (stashed) {
+        runGit(workspaceDir, ['stash', 'pop'], 10000);
+      }
+      return {
+        ok: false,
+        action: 'rebase_latest',
+        conflict: true,
+        conflictingFiles,
+        error:
+          conflictingFiles.length > 0
+            ? `Rebase conflict in ${conflictingFiles.slice(0, 5).join(', ')} — aborted cleanly so your files stay safe.`
+            : 'Rebase conflict detected — aborted cleanly so your files stay safe.',
+      };
+    }
+
+    if (stashed) {
+      const popRes = await runProcessAsync('git', ['stash', 'pop'], {
+        cwd: workspaceDir,
+        env: ghEnv,
+        timeoutMs: 15000,
+        log,
+        signal,
+        onChild,
+      });
+      if (popRes.status !== 0) {
+        const unmerged = runGit(workspaceDir, ['diff', '--name-only', '--diff-filter=U'], 3000);
+        const conflictingFiles = unmerged.stdout
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        return {
+          ok: false,
+          action: 'rebase_latest',
+          conflict: true,
+          conflictingFiles,
+          error:
+            conflictingFiles.length > 0
+              ? `Rebased onto ${targetRef}, but re-applying local edits conflicted in ${conflictingFiles.slice(0, 5).join(', ')}.`
+              : `Rebased onto ${targetRef}, but re-applying your stashed edits had a conflict.`,
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      action: 'rebase_latest',
+      message: `Rebased "${fresh.branch}" cleanly onto latest ${targetRef}${stashed ? ' and restored local edits' : ''}.`,
     };
   }
 
@@ -1335,7 +1751,10 @@ export async function createPullRequest(
         error: 'Set your Git Name & Email first before committing changes for a Pull Request.',
       };
     }
-    runGit(workspaceDir, ['add', '-A']);
+    const stageRes = stageWorkspaceChangesSync(workspaceDir);
+    if (!stageRes.ok) {
+      return { ok: false, error: stageRes.stderr || 'Failed to stage changes.' };
+    }
     const msg = String(commitMessage || prTitle || `feat: ${activeBranch}`).trim();
     const commit = runGit(workspaceDir, ['commit', '-m', msg]);
     if (commit.status !== 0) {

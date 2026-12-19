@@ -16,6 +16,7 @@ import {
 } from '../proxy/bridge-proxy.mjs';
 import {
   browseDirectoryEntries,
+  detectCrossWorkspaceCloudConflicts,
   detectSafeProjectsParentDir,
   detectWorkspaceStack,
   expandUserPath,
@@ -51,7 +52,9 @@ import {
   cloneGitRepository,
   createBranchAndDraftPr,
   createPullRequest,
+  ensureEnvGitignored,
   executeGitSync,
+  fetchGitRemotesAsync,
   githubCollabAction,
   initGitRepository,
   listCheckpoints,
@@ -98,7 +101,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.3.21';
+const SERVER_VERSION = '0.3.22';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -671,6 +674,21 @@ const CLOUD_CONFIG_SCHEMA = {
     prodService: {
       type: 'string',
       description: 'Optional linked Cloud Run service name for Production (preserves external custom domains).',
+    },
+    linkedJobs: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Optional Cloud Run Job names owned by this workspace.',
+    },
+    linkedDatabases: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Optional logical databases owned by this workspace (e.g. sql:<instance>/<db> or firestore:<dbId>).',
+    },
+    linkedHostingSites: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Optional Firebase Hosting site IDs owned by this workspace.',
     },
   },
   additionalProperties: false,
@@ -1489,10 +1507,45 @@ async function buildSnapshot(ws, extra = {}) {
       startupError: !devListening ? session.previewStartupError : '',
     },
     envDoctor: envSummary,
+    cloudConflicts: detectCrossWorkspaceCloudConflicts(ws, stack, persistedState),
+    autoSyncedMessage: (() => {
+      const msg = session.pendingSyncToast || '';
+      session.pendingSyncToast = '';
+      return msg;
+    })(),
     steps: getWorkspaceStepsReadOnly(ws),
     currentRun: session.currentRun ? { ...session.currentRun } : null,
     ...extra,
   };
+}
+
+const GIT_FETCH_THROTTLE_MS = 90_000;
+
+function maybeScheduleBackgroundGitFetch(ws, stack, { force = false, autoFastForward = false } = {}) {
+  if (!ws || !isValidDirectory(ws) || isUnboundWorkspaceDir(ws)) return;
+  const session = getOrCreateWorkspaceSession(ws);
+  const now = Date.now();
+  if (!force && (session.gitFetchInFlight || now - (session.lastGitFetchAt || 0) < GIT_FETCH_THROTTLE_MS)) {
+    return;
+  }
+  session.gitFetchInFlight = true;
+  session.lastGitFetchAt = now;
+  void fetchGitRemotesAsync(ws, {
+    baseBranch: stack.baseBranch,
+    githubAccount: stack.githubAccount,
+    autoFastForward,
+  })
+    .then((res) => {
+      if (res?.fastForwardedCommits > 0 && res.message) {
+        session.pendingSyncToast = res.message;
+      }
+    })
+    .catch(() => {
+      // background fetch must never crash server
+    })
+    .finally(() => {
+      session.gitFetchInFlight = false;
+    });
 }
 
 function needsNodeModulesInstall(ws, stack) {
@@ -1819,6 +1872,15 @@ async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {
             ...(args.cloud.prodService !== undefined
               ? { prodService: String(args.cloud.prodService).trim() }
               : {}),
+            ...(Array.isArray(args.cloud.linkedJobs)
+              ? { linkedJobs: args.cloud.linkedJobs.map((v) => String(v || '').trim()).filter(Boolean) }
+              : {}),
+            ...(Array.isArray(args.cloud.linkedDatabases)
+              ? { linkedDatabases: args.cloud.linkedDatabases.map((v) => String(v || '').trim()).filter(Boolean) }
+              : {}),
+            ...(Array.isArray(args.cloud.linkedHostingSites)
+              ? { linkedHostingSites: args.cloud.linkedHostingSites.map((v) => String(v || '').trim()).filter(Boolean) }
+              : {}),
           },
         }
       : {}),
@@ -2124,7 +2186,10 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
     stepName === 'deploy_prod' ||
     stepName === 'rollback_prod'
   ) {
-    Object.assign(extraEnv, buildCloudStepEnv(stack.cloud));
+    Object.assign(
+      extraEnv,
+      buildCloudStepEnv(stack.cloud, { stageUrl: stack.stageUrl, prodUrl: stack.prodUrl }),
+    );
   }
   if (stepName === 'git_sync' && commitMessage) {
     extraEnv.GIT_SYNC_MESSAGE = String(commitMessage).trim().slice(0, 200);
@@ -2265,6 +2330,8 @@ async function handleToolCall(name, args = {}) {
     });
     if (!unbound) {
       savePersistedState(persistedState);
+      const openStack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+      maybeScheduleBackgroundGitFetch(ws, openStack, { force: true, autoFastForward: true });
       await maybeAutoStartPreview(ws, { forceResetStop: true });
     }
     const snap = await buildSnapshot(ws, {
@@ -2322,6 +2389,9 @@ async function handleToolCall(name, args = {}) {
     });
     if (!unbound) {
       const session = getOrCreateWorkspaceSession(ws);
+      maybeScheduleBackgroundGitFetch(ws, detectWorkspaceStack(ws, getWorkspaceOverrides(ws)), {
+        autoFastForward: false,
+      });
       if (!isPassive && !session.userStoppedPreview && !session.previewStartupError) {
         await maybeAutoStartPreview(ws, { forceResetStop: false });
       }
@@ -2807,11 +2877,19 @@ async function handleToolCall(name, args = {}) {
             remoteUrl: args.remoteUrl,
             remoteName: args.remoteName || 'origin',
           })
-        : await githubCollabAction(ws, {
-            ...args,
-            baseBranch: args.baseBranch || stack.baseBranch,
-            githubAccount: args.githubAccount || stack.githubAccount,
-          });
+        : args.action === 'fetch_remotes'
+          ? await fetchGitRemotesAsync(ws, {
+              baseBranch: args.baseBranch || stack.baseBranch,
+              githubAccount: args.githubAccount || stack.githubAccount,
+              autoFastForward: Boolean(args.autoFastForward),
+            })
+          : args.action === 'fix_env_gitignore'
+            ? ensureEnvGitignored(ws)
+            : await githubCollabAction(ws, {
+                ...args,
+                baseBranch: args.baseBranch || stack.baseBranch,
+                githubAccount: args.githubAccount || stack.githubAccount,
+              });
     if (
       collabResult.ok &&
       (args.action === 'connect_remote' || args.action === 'publish_repo')
