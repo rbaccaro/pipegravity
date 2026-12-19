@@ -38,6 +38,11 @@ export interface EcosystemSnapshot {
       hasAppHosting: boolean;
     };
     backends: string[];
+    dataTargets?: {
+      projectId: string;
+      databaseId: string;
+      sources: string[];
+    };
   };
 }
 
@@ -76,6 +81,9 @@ export interface WorkspaceCloudConfig {
   gcpRegion: string;
   stageService?: string;
   prodService?: string;
+  linkedJobs?: string[];
+  linkedDatabases?: string[];
+  linkedHostingSites?: string[];
 }
 
 export interface CloudAccountItem {
@@ -146,6 +154,8 @@ export interface CloudResourcesResult {
   services: CloudRunServiceItem[];
   jobs: CloudRunJobItem[];
   sqlInstances: CloudSqlInstanceItem[];
+  sqlDatabases?: Array<{ id: string; instance: string; name: string; charset: string }>;
+  firestoreDatabases?: Array<{ id: string; name: string; location: string; type: string }>;
   hostingSites: FirebaseHostingSiteItem[];
   warnings: string[];
   reauthRequired: boolean;
@@ -189,6 +199,7 @@ export interface GitSnapshot {
   dirtyCount: number;
   aheadCount: number;
   behindCount: number;
+  baseBehindCount?: number;
   headCommit: string;
   remoteUrl: string;
   remoteHostType?: 'github' | 'gitlab' | 'bitbucket' | 'generic' | 'none';
@@ -222,6 +233,7 @@ export interface EnvDoctorReport {
   exampleFile: string | null;
   exampleFileUri?: string | null;
   envFilesFound: string[];
+  unignoredEnvFiles?: string[];
   primaryEnvFileUri?: string | null;
   scanSubdir?: string;
   additionalEnvDirs?: string[];
@@ -333,6 +345,13 @@ export interface PipeGravitySnapshot {
   git: GitSnapshot;
   preview: PreviewInfo;
   envDoctor: EnvDoctorReport;
+  cloudConflicts?: Array<{
+    resource: string;
+    kind: 'service' | 'hostingSite' | 'url';
+    otherWorkspace: string;
+    otherProjectName: string;
+  }>;
+  autoSyncedMessage?: string;
   steps: Record<string, StepRecord>;
   currentRun: ActiveRun | null;
   exportedConfigPath?: string | null;

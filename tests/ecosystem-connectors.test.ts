@@ -228,6 +228,9 @@ describe('OpenSpec, Lint, Playwright & Google Cloud / Firebase Connectors', () =
       gcpRegion: 'us-west1',
       stageService: '',
       prodService: '',
+      linkedJobs: [],
+      linkedDatabases: [],
+      linkedHostingSites: [],
     });
     expect(stackA.ecosystem.cloud.gcloud.projectId).toBe('uni-portal-prod');
     expect(buildCloudStepEnv(stackA.cloud)).toEqual({
@@ -243,6 +246,9 @@ describe('OpenSpec, Lint, Playwright & Google Cloud / Firebase Connectors', () =
       gcpRegion: '',
       stageService: '',
       prodService: '',
+      linkedJobs: [],
+      linkedDatabases: [],
+      linkedHostingSites: [],
     });
     expect(buildCloudStepEnv(stackB.cloud)).toEqual({});
   });
@@ -546,7 +552,7 @@ console.log(JSON.stringify({
       .trim()
       .split('\n')
       .map((l) => JSON.parse(l));
-    expect(calls.length).toBe(5);
+    expect(calls.length).toBe(7);
     for (const call of calls) {
       expect(call.args.join(' ')).not.toMatch(/\bconfig\s+set\b|\buse\b/i);
       if (call.bin === 'gcloud') {
@@ -567,7 +573,7 @@ console.log(JSON.stringify({
     });
     expect(cached.ok).toBe(true);
     expect(cached.cached).toBe(true);
-    expect(fs.readFileSync(logPath, 'utf8').trim().split('\n').length).toBe(5);
+    expect(fs.readFileSync(logPath, 'utf8').trim().split('\n').length).toBe(7);
 
     // 4. Partial API-disabled & PERMISSION_DENIED degrades gracefully on forceRefresh
     process.env.PG_MOCK_MODE = 'partial';
@@ -663,6 +669,9 @@ console.log(JSON.stringify({
       gcpRegion: '',
       stageService: '',
       prodService: '',
+      linkedJobs: [],
+      linkedDatabases: [],
+      linkedHostingSites: [],
     });
     expect(disconnected.stageUrl).toBe('');
     expect(disconnected.prodUrl).toBe('');

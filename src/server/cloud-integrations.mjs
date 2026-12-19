@@ -66,14 +66,22 @@ function probeGcloudCli() {
  * @param {{ gcpAccount?: string, gcpProjectId?: string, gcpRegion?: string } | null | undefined} cloudConfig
  * @returns {Record<string, string>}
  */
-export function buildCloudStepEnv(cloudConfig) {
+export function buildCloudStepEnv(cloudConfig, { stageUrl = '', prodUrl = '' } = {}) {
   const env = {};
   const account = String(cloudConfig?.gcpAccount || '').trim();
   const projectId = String(cloudConfig?.gcpProjectId || '').trim();
   const region = String(cloudConfig?.gcpRegion || '').trim();
+  const stageService = String(cloudConfig?.stageService || '').trim();
+  const prodService = String(cloudConfig?.prodService || '').trim();
+  const cleanStageUrl = String(stageUrl || '').trim();
+  const cleanProdUrl = String(prodUrl || '').trim();
   if (account) env.CLOUDSDK_CORE_ACCOUNT = account;
   if (projectId) env.CLOUDSDK_CORE_PROJECT = projectId;
   if (region) env.CLOUDSDK_RUN_REGION = region;
+  if (stageService) env.PIPEGRAVITY_STAGE_SERVICE = stageService;
+  if (prodService) env.PIPEGRAVITY_PROD_SERVICE = prodService;
+  if (cleanStageUrl) env.PIPEGRAVITY_STAGE_URL = cleanStageUrl;
+  if (cleanProdUrl) env.PIPEGRAVITY_PROD_URL = cleanProdUrl;
   return env;
 }
 
@@ -1042,19 +1050,43 @@ export function inspectCloudAndQuality(workspaceDir, pkgJson = null) {
     providerLabel = 'Fly.io';
   }
 
-  // 5. Backend / Data Layer Indicators
+  // 5. Backend / Data Layer Indicators + Non-Secret Config Data Target Inspection
   const backends = [];
+  let dataTargetProjectId = '';
+  let dataTargetDatabaseId = '';
+  const dataTargetSources = [];
+
   if (fs.existsSync(path.join(workspaceDir, 'supabase', 'config.toml')) || allDeps['@supabase/supabase-js']) {
     backends.push('Supabase');
+    dataTargetSources.push('Supabase');
   }
   if (fs.existsSync(path.join(workspaceDir, 'firestore.rules')) || allDeps.firebase || allDeps['firebase-admin']) {
     backends.push('Firebase');
   }
   if (fs.existsSync(path.join(workspaceDir, 'prisma', 'schema.prisma')) || allDeps['@prisma/client']) {
     backends.push('Prisma');
+    dataTargetSources.push('Prisma');
   }
   if (hasAnyFile(workspaceDir, ['drizzle.config.ts', 'drizzle.config.js']) || allDeps['drizzle-orm']) {
     backends.push('Drizzle');
+    dataTargetSources.push('Drizzle');
+  }
+  const appletCfgPath = path.join(workspaceDir, 'firebase-applet-config.json');
+  if (fs.existsSync(appletCfgPath)) {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(appletCfgPath, 'utf8'));
+      const pid = String(cfg?.projectId || '').trim();
+      const dbId = String(cfg?.firestoreDatabaseId || '').trim();
+      if (pid) dataTargetProjectId = pid;
+      if (dbId) dataTargetDatabaseId = dbId;
+      dataTargetSources.push('firebase-applet-config.json');
+    } catch {
+      // ignore malformed config
+    }
+  }
+  if (!dataTargetProjectId && firebaseProjectId) {
+    dataTargetProjectId = firebaseProjectId;
+    dataTargetSources.push('.firebaserc');
   }
 
   return {
@@ -1088,6 +1120,11 @@ export function inspectCloudAndQuality(workspaceDir, pkgJson = null) {
         hasAppHosting: hasFirebaseAppHosting,
       },
       backends,
+      dataTargets: {
+        projectId: dataTargetProjectId,
+        databaseId: dataTargetDatabaseId,
+        sources: dataTargetSources,
+      },
     },
   };
 }
@@ -1406,6 +1443,79 @@ function classifyGcloudResourceError(label, res) {
  *   timeoutMs?: number,
  * }} opts
  */
+const SYSTEM_SQL_DATABASES = new Set([
+  'postgres',
+  'template0',
+  'template1',
+  'mysql',
+  'information_schema',
+  'performance_schema',
+  'sys',
+  'cloudsqladmin',
+]);
+
+/**
+ * Parses `gcloud firestore databases list --format=json --quiet` output.
+ * @param {string} rawStdout
+ */
+export function parseGcloudFirestoreDatabasesJson(rawStdout) {
+  const text = String(rawStdout || '').trim();
+  if (!text) return [];
+  try {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) return [];
+    const out = [];
+    for (const item of parsed) {
+      const fullName = String(item?.name || '').trim();
+      const dbId = fullName.includes('/databases/')
+        ? fullName.split('/databases/').pop() || ''
+        : fullName;
+      if (!dbId) continue;
+      out.push({
+        id: `firestore:${dbId}`,
+        name: dbId,
+        location: String(item?.locationId || '').trim(),
+        type: String(item?.type || 'FIRESTORE_NATIVE').trim(),
+      });
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Parses `gcloud sql databases list --instance=<inst> --format=json --quiet` output,
+ * filtering out internal system databases (`postgres`, `template*`, `mysql`, etc.).
+ * @param {string} rawStdout
+ * @param {string} instanceName
+ */
+export function parseGcloudSqlDatabasesJson(rawStdout, instanceName = '') {
+  const text = String(rawStdout || '').trim();
+  if (!text) return [];
+  try {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) return [];
+    const out = [];
+    for (const item of parsed) {
+      const name = String(item?.name || '').trim();
+      const inst = String(item?.instance || instanceName || '').trim();
+      if (!name || !inst) continue;
+      const lower = name.toLowerCase();
+      if (SYSTEM_SQL_DATABASES.has(lower) || lower.startsWith('template')) continue;
+      out.push({
+        id: `sql:${inst}/${name}`,
+        instance: inst,
+        name,
+        charset: String(item?.charset || '').trim(),
+      });
+    }
+    return out.sort((a, b) => a.id.localeCompare(b.id));
+  } catch {
+    return [];
+  }
+}
+
 export async function listGcloudProjectResources({
   account = '',
   projectId = '',
@@ -1515,6 +1625,11 @@ export async function listGcloudProjectResources({
       timeoutMs: probeTimeout,
       gcloudBin,
     }),
+    runGcloudAsync(['firestore', 'databases', 'list', ...baseFlags], {
+      extraEnv,
+      timeoutMs: probeTimeout,
+      gcloudBin,
+    }),
   ];
 
   if (hasFirebaseMarker) {
@@ -1541,7 +1656,8 @@ export async function listGcloudProjectResources({
   const servicesRes = unwrap(0);
   const jobsRes = unwrap(1);
   const sqlRes = unwrap(2);
-  const firebaseRes = hasFirebaseMarker ? unwrap(3) : null;
+  const firestoreRes = unwrap(3);
+  const firebaseRes = hasFirebaseMarker ? unwrap(4) : null;
 
   if (servicesRes?.notInstalled && jobsRes?.notInstalled && sqlRes?.notInstalled) {
     return {
@@ -1628,12 +1744,41 @@ export async function listGcloudProjectResources({
   }
 
   let sqlInstances = [];
+  const sqlDatabases = [];
   if (sqlRes?.ok) {
     sqlInstances = parseGcloudSqlInstancesJson(sqlRes.stdout);
+    const runnableSql = sqlInstances
+      .filter((inst) => inst.name && (!inst.state || inst.state.toUpperCase() === 'RUNNABLE'))
+      .slice(0, 6);
+    if (runnableSql.length > 0) {
+      const dbSettled = await Promise.allSettled(
+        runnableSql.map((inst) =>
+          runGcloudAsync(['sql', 'databases', 'list', `--instance=${inst.name}`, ...baseFlags], {
+            extraEnv,
+            timeoutMs: Math.min(probeTimeout, 10000),
+            gcloudBin,
+          }).then((res) => ({ instName: inst.name, res })),
+        ),
+      );
+      for (const entry of dbSettled) {
+        if (entry.status !== 'fulfilled') continue;
+        const { instName, res } = entry.value;
+        if (res?.ok) {
+          sqlDatabases.push(...parseGcloudSqlDatabasesJson(res.stdout, instName));
+        }
+      }
+    }
   } else if (sqlRes) {
     const info = classifyGcloudResourceError('Cloud SQL', sqlRes);
     if (info.reauthRequired) reauthRequired = true;
     else if (info.warning) warnings.push(info.warning);
+  }
+
+  let firestoreDatabases = [];
+  if (firestoreRes?.ok) {
+    firestoreDatabases = parseGcloudFirestoreDatabasesJson(firestoreRes.stdout);
+  } else if (firestoreRes && detectGcloudReauthRequired(firestoreRes.stderr, firestoreRes.stdout)) {
+    reauthRequired = true;
   }
 
   let hostingSites = [];
@@ -1652,6 +1797,8 @@ export async function listGcloudProjectResources({
       services: [],
       jobs: [],
       sqlInstances: [],
+      sqlDatabases: [],
+      firestoreDatabases: [],
       hostingSites,
       warnings,
       reauthRequired: true,
@@ -1668,6 +1815,8 @@ export async function listGcloudProjectResources({
     services,
     jobs,
     sqlInstances,
+    sqlDatabases,
+    firestoreDatabases,
     hostingSites,
     warnings,
     reauthRequired: false,

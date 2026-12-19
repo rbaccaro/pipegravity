@@ -1100,6 +1100,9 @@ describe('MCP Stdio Server End-to-End Integration', () => {
       gcpRegion: 'us-west1',
       stageService: '',
       prodService: '',
+      linkedJobs: [],
+      linkedDatabases: [],
+      linkedHostingSites: [],
     });
 
     // Verify .pipegravity.json exported the cloud block
