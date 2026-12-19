@@ -4,6 +4,29 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.23] - 2026-12-18
+
+### Added & Hardened
+
+- **GitHub `GH007` Private Email Auto-Recovery & Per-Workspace Author Sync (`src/server/git-ops.mjs`, `src/server/server.mjs`):**
+  - Resolves the active or workspace-pinned GitHub account's noreply identity (`<id>+<login>@users.noreply.github.com`) via `gh api user` without touching global `gh auth` or `~/.gitconfig`.
+  - Automatically syncs repo-local `user.email` when pinning a workspace `githubAccount` or initializing Git without a configured email.
+  - Detects `GH007` private-email rejections during `executeGitSync`, `createPullRequest`, and `publish_repo`, safely rewrites unpushed local commit author(s) (amending single commits or rebasing unpushed commits above `@{u}`), and retries the push automatically.
+- **Unified GitHub Repository Card, 2-Way Sync & `main` Protection (`src/ui/app.ts`):**
+  - Merged **Branches** directly inside the **GitHub Repository** card in `Settings → GitHub` with directional `↑ N` / `↓ M` status pills, manual `↻` Fetch, and always-accessible **Pull / Rebase**.
+  - Added inline 2-step **`main` branch protection** confirmations before direct pushes to `main`/`master` (offering **Create Branch & PR Instead** as the primary action).
+  - Added an explicit amber **PR branch alert** and editable **New Feature Branch Name** field whenever opening a PR from `main`/`master`.
+
+## [0.3.22] - 2026-12-18
+
+### Added & Hardened
+
+- **Multi-User Git Freshness, Safe Staging & Per-App Cloud Scoping (`src/server/git-ops.mjs`, `src/server/detector.mjs`, `src/server/cloud-integrations.mjs`, `src/server/server.mjs`, `src/ui/app.ts`):**
+  - Session-start & 90s-throttled background `git fetch --prune`, auto-fast-forward on clean default branches, `baseBehindCount` tracking, and 1-click autostash rebase with clean conflict abort.
+  - Shared safe staging helpers (`buildSafeStagePlan`, `stageWorkspaceChangesSync`, `stageWorkspaceChangesAsync`) that check `git check-ignore` before passing `:(exclude)` and unstage protected `.env*` / untracked secondary lockfiles.
+  - `PATH`-verified package manager fallback (`bun`/`pnpm`/`yarn` → `npm`), unignored `.env` warning + 1-click `.gitignore` fix.
+  - Firestore + logical Cloud SQL DB discovery, non-secret `firebase-applet-config.json` cross-project detection, per-workspace `linkedJobs`/`linkedDatabases`/`linkedHostingSites`, cross-workspace cloud collision guardrails, and scoped `PIPEGRAVITY_*` deploy env vars.
+
 ## [0.3.11] - 2026-12-17
 
 ### Added & Hardened
