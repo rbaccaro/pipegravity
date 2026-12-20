@@ -12,10 +12,14 @@ import {
   executeGitSync,
   fetchGitRemotesAsync,
   formatGithubNoreplyIdentity,
+  formatSanitizedGitError,
   githubCollabAction,
+  hasStagedChanges,
+  parseOpenPrFromGhViewJson,
   readGitSnapshot,
   rewriteUnpushedCommitAuthors,
   saveCheckpoint,
+  stageWorkspaceChangesSync,
 } from '../src/server/git-ops.mjs';
 import {
   detectCrossWorkspaceCloudConflicts,
@@ -521,5 +525,90 @@ describe('Part 2: Cloud DB Discovery, Per-App Resource Scoping & Cross-Workspace
     expect(after.baseBehindCount).toBe(0);
     expect(after.behindCount).toBe(0);
     expect(after.aheadCount).toBe(0);
+  });
+
+  it('excludes untracked secondary lockfiles from dirtyCount, skips empty staged commits cleanly, and surfaces sanitized git errors', async () => {
+    const root = makeTempDir('pg-secondary-dirty-');
+    const bareDir = path.join(root, 'origin.git');
+    const ws = path.join(root, 'ws');
+    fs.mkdirSync(bareDir, { recursive: true });
+    fs.mkdirSync(ws, { recursive: true });
+    git(bareDir, ['init', '--bare', '-b', 'main']);
+
+    git(ws, ['init', '-b', 'main']);
+    git(ws, ['config', 'user.name', 'Test Dev']);
+    git(ws, ['config', 'user.email', 'test@example.com']);
+    git(ws, ['remote', 'add', 'origin', bareDir]);
+    writeFile(ws, 'bun.lock', 'bun-v1\n');
+    writeFile(ws, 'app.ts', 'export const x = 1;\n');
+    git(ws, ['add', 'bun.lock', 'app.ts']);
+    git(ws, ['commit', '-m', 'init']);
+    git(ws, ['push', '-u', 'origin', 'main']);
+
+    // (a) Drop ONLY an untracked secondary lockfile (`package-lock.json`) -> dirtyCount MUST be 0
+    writeFile(ws, 'package-lock.json', '{"lockfileVersion":3}\n');
+    const snapOnlySecondary = readGitSnapshot(ws, 'main');
+    expect(snapOnlySecondary.dirtyCount).toBe(0);
+    expect(snapOnlySecondary.changedFiles).toEqual([]);
+
+    // (b) Create a real commit on a feature branch while untracked secondary `package-lock.json` stays on disk:
+    //     staging leaves nothing staged (hasStagedChanges === false) and executeGitSync pushes cleanly with exit 0!
+    git(ws, ['checkout', '-b', 'feat-clean-pr']);
+    writeFile(ws, 'app.ts', 'export const x = 2;\n');
+    git(ws, ['add', 'app.ts']);
+    git(ws, ['commit', '-m', 'feat: update app']);
+
+    const stageRes = stageWorkspaceChangesSync(ws);
+    expect(stageRes.ok).toBe(true);
+    expect(hasStagedChanges(ws)).toBe(false);
+
+    const syncLogs: string[] = [];
+    const syncRes = await executeGitSync(ws, 'chore: sync', (c) => syncLogs.push(c));
+    expect(syncRes.ok).toBe(true);
+    expect(syncRes.exitCode).toBe(0);
+    expect(syncLogs.join('')).toContain('Working tree clean');
+
+    // (c) Real git errors surface sanitized stderr/stdout (redacting tokens & URL credentials)
+    expect(
+      formatSanitizedGitError(
+        {
+          stderr:
+            'remote: error: GH007: Your push to https://user:ghp_SuperSecretToken12345@github.com/org/repo.git failed with Bearer eyJhbGciOiJIUzI1NiJ9',
+          stdout: '',
+        },
+        'Failed to commit changes.',
+      ),
+    ).toBe(
+      'remote: error: GH007: Your push to https://github.com/org/repo.git failed with Bearer [REDACTED]',
+    );
+    expect(
+      formatSanitizedGitError(
+        { stderr: '', stdout: 'nothing to commit, working tree clean\n' },
+        'Failed to commit changes.',
+      ),
+    ).toBe('nothing to commit, working tree clean');
+    expect(formatSanitizedGitError({ stderr: '', stdout: '' }, 'Fallback msg')).toBe('Fallback msg');
+
+    // Verify saveCheckpoint reports clean tree when only untracked secondary lockfile exists
+    const cpEmpty = saveCheckpoint(ws, 'empty');
+    expect(cpEmpty.ok).toBe(false);
+    expect(cpEmpty.error).toContain('already clean');
+
+    // Verify parseOpenPrFromGhViewJson only treats OPEN PRs as existing (never redirecting to MERGED/CLOSED PR #1)
+    expect(
+      parseOpenPrFromGhViewJson(
+        JSON.stringify({ url: 'https://github.com/org/repo/pull/2', state: 'OPEN' }),
+      ),
+    ).toBe('https://github.com/org/repo/pull/2');
+    expect(
+      parseOpenPrFromGhViewJson(
+        JSON.stringify({ url: 'https://github.com/org/repo/pull/1', state: 'MERGED' }),
+      ),
+    ).toBe('');
+    expect(
+      parseOpenPrFromGhViewJson(
+        JSON.stringify({ url: 'https://github.com/org/repo/pull/1', state: 'CLOSED' }),
+      ),
+    ).toBe('');
   });
 });

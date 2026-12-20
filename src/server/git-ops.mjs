@@ -512,11 +512,20 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
       defaultBranch = 'master';
     }
 
+    const skippedSecondaryLockfiles = new Set(detectUntrackedSecondaryLockfiles(workspaceDir));
     const s = runGit(workspaceDir, ['status', '--porcelain', '-uall'], 5000);
     if (s.status === 0 && s.stdout) {
-      const lines = s.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
-      dirtyCount = lines.length;
-      for (const line of lines.slice(0, 50)) {
+      const rawLines = s.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      const meaningfulLines = rawLines.filter((line) => {
+        const st = line.slice(0, 2).trim();
+        const filePath = line.slice(3).trim().replace(/^"(.*)"$/, '$1');
+        if (st === '??' && skippedSecondaryLockfiles.has(filePath)) {
+          return false;
+        }
+        return true;
+      });
+      dirtyCount = meaningfulLines.length;
+      for (const line of meaningfulLines.slice(0, 50)) {
         changedFiles.push({
           status: line.slice(0, 2).trim() || 'M',
           file: line.slice(3).trim(),
@@ -865,6 +874,41 @@ function unstageProtectedFiles(workspaceDir, existingProtectedFiles) {
       5000,
     );
   }
+}
+
+/**
+ * Returns `true` when the Git index has at least one staged change ready to commit
+ * (`git diff --cached --quiet` exits `1` when staged changes exist and `0` when empty).
+ * @param {string} workspaceDir
+ * @returns {boolean}
+ */
+export function hasStagedChanges(workspaceDir) {
+  const res = runGit(workspaceDir, ['diff', '--cached', '--quiet'], 3000);
+  return res.status !== 0;
+}
+
+/**
+ * Formats a concise, secret-redacted Git error message from both `stderr` and `stdout`
+ * (e.g. `git commit` writes "nothing to commit" to `stdout`, not `stderr`).
+ *
+ * @param {{ stderr?: string, stdout?: string } | null | undefined} res
+ * @param {string} fallback
+ * @returns {string}
+ */
+export function formatSanitizedGitError(res, fallback = 'Git command failed.') {
+  const raw = String(res?.stderr || '').trim() || String(res?.stdout || '').trim();
+  if (!raw) return fallback;
+  const redacted = stripUrlCredentials(raw)
+    .replace(/\b(https?:\/\/)([^@\s/]+)@/gi, '$1')
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}\b/g, '[REDACTED_TOKEN]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{10,}\b/g, '[REDACTED_TOKEN]')
+    .replace(/\bsk-(?:ant-|proj-|live-)?[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bAIzaSy[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gi, 'Bearer [REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!redacted) return fallback;
+  return redacted.length > 280 ? `${redacted.slice(0, 277)}...` : redacted;
 }
 
 /**
@@ -1346,7 +1390,13 @@ export function saveCheckpoint(workspaceDir, message = '') {
 
   const add = stageWorkspaceChangesSync(workspaceDir);
   if (!add.ok) {
-    return { ok: false, error: add.stderr || 'git add failed.' };
+    return { ok: false, error: formatSanitizedGitError(add, 'git add failed.') };
+  }
+  if (!hasStagedChanges(workspaceDir)) {
+    return {
+      ok: false,
+      error: 'Working tree has no stageable changes after excluding protected files.',
+    };
   }
 
   const cleanMsg =
@@ -1358,7 +1408,7 @@ export function saveCheckpoint(workspaceDir, message = '') {
 
   const commit = runGit(workspaceDir, ['commit', '-m', commitMsg]);
   if (commit.status !== 0) {
-    return { ok: false, error: commit.stderr || commit.stdout || 'git commit failed.' };
+    return { ok: false, error: formatSanitizedGitError(commit, 'git commit failed.') };
   }
 
   const head = runGit(workspaceDir, ['rev-parse', '--short', 'HEAD']);
@@ -1492,19 +1542,33 @@ export async function executeGitSync(
       onChild,
     });
     if (!addRes.ok) {
-      return { ok: false, exitCode: addRes.status || 1, cancelled: addRes.cancelled };
+      return {
+        ok: false,
+        exitCode: addRes.status || 1,
+        cancelled: addRes.cancelled,
+        error: formatSanitizedGitError(addRes, 'Failed to stage changes.'),
+      };
     }
 
-    log(`$ git commit -m "${commitMsg}"\n`);
-    const commitRes = await runProcessAsync('git', ['commit', '-m', commitMsg], {
-      cwd: workspaceDir,
-      timeoutMs: 15000,
-      log,
-      signal,
-      onChild,
-    });
-    if (commitRes.status !== 0) {
-      return { ok: false, exitCode: commitRes.status || 1, cancelled: commitRes.cancelled };
+    if (hasStagedChanges(workspaceDir)) {
+      log(`$ git commit -m "${commitMsg}"\n`);
+      const commitRes = await runProcessAsync('git', ['commit', '-m', commitMsg], {
+        cwd: workspaceDir,
+        timeoutMs: 15000,
+        log,
+        signal,
+        onChild,
+      });
+      if (commitRes.status !== 0) {
+        return {
+          ok: false,
+          exitCode: commitRes.status || 1,
+          cancelled: commitRes.cancelled,
+          error: formatSanitizedGitError(commitRes, 'Failed to commit changes.'),
+        };
+      }
+    } else {
+      log('No staged changes left after exclusions — skipping local commit.\n');
     }
   } else {
     log('Working tree clean — no new local commit needed.\n');
@@ -1676,14 +1740,19 @@ export async function githubCollabAction(
     if (snap.dirtyCount > 0 || !snap.headCommit) {
       const stageRes = stageWorkspaceChangesSync(workspaceDir);
       if (!stageRes.ok) {
-        return { ok: false, error: stageRes.stderr || 'Failed to stage changes.' };
+        return { ok: false, error: formatSanitizedGitError(stageRes, 'Failed to stage changes.') };
       }
-      const commit = runGit(workspaceDir, ['commit', '-m', 'feat: initial commit']);
-      if (commit.status !== 0 && !snap.headCommit) {
-        return {
-          ok: false,
-          error: commit.stderr || 'Add at least one file before publishing to GitHub.',
-        };
+      if (hasStagedChanges(workspaceDir)) {
+        const commit = runGit(workspaceDir, ['commit', '-m', 'feat: initial commit']);
+        if (commit.status !== 0 && !snap.headCommit) {
+          return {
+            ok: false,
+            error: formatSanitizedGitError(
+              commit,
+              'Add at least one file before publishing to GitHub.',
+            ),
+          };
+        }
       }
     }
 
@@ -2026,6 +2095,29 @@ export async function githubCollabAction(
 }
 
 /**
+ * Parses `gh pr view --json url,state` output and returns the PR URL ONLY if the PR is currently `OPEN`
+ * (never redirecting users back to an already `MERGED` or `CLOSED` PR when reusing a branch).
+ * @param {string | Record<string, any>} raw
+ * @returns {string}
+ */
+export function parseOpenPrFromGhViewJson(raw) {
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw.trim()) : raw;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.url &&
+      String(parsed.state || '').toUpperCase() === 'OPEN'
+    ) {
+      return String(parsed.url);
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+/**
  * Creates or uses a safe feature branch, commits changes (after secret scan), pushes to `origin`,
  * and opens (or updates an existing) Draft or Ready-for-Review Pull Request asynchronously.
  */
@@ -2081,10 +2173,9 @@ export async function createPullRequest(
   const onDefaultBranch =
     snap.branch === resolvedBase || snap.branch === 'main' || snap.branch === 'master';
 
-  // Guard against creating/pushing an empty orphan branch when there are no uncommitted edits
-  // and no commits ahead of baseBranch.
-  const statusBefore = runGit(workspaceDir, ['status', '--porcelain']);
-  const hasDirtyChanges = Boolean(statusBefore.status === 0 && statusBefore.stdout.trim());
+  // Guard against creating/pushing an empty orphan branch when there are no meaningful uncommitted edits
+  // (excluding skipped secondary lockfiles) and no commits ahead of baseBranch.
+  const hasDirtyChanges = snap.dirtyCount > 0;
   let commitsAheadOfBase = 0;
   for (const baseRef of [`origin/${resolvedBase}`, resolvedBase]) {
     const revRes = runGit(workspaceDir, ['rev-list', '--count', `${baseRef}..HEAD`]);
@@ -2116,8 +2207,8 @@ export async function createPullRequest(
     }
   }
 
-  const status = runGit(workspaceDir, ['status', '--porcelain']);
-  if (status.status === 0 && status.stdout.trim()) {
+  const latestSnap = readGitSnapshot(workspaceDir, resolvedBase);
+  if (latestSnap.dirtyCount > 0) {
     if (!snap.hasGitIdentity) {
       return {
         ok: false,
@@ -2126,12 +2217,14 @@ export async function createPullRequest(
     }
     const stageRes = stageWorkspaceChangesSync(workspaceDir);
     if (!stageRes.ok) {
-      return { ok: false, error: stageRes.stderr || 'Failed to stage changes.' };
+      return { ok: false, error: formatSanitizedGitError(stageRes, 'Failed to stage changes.') };
     }
-    const msg = String(commitMessage || prTitle || `feat: ${activeBranch}`).trim();
-    const commit = runGit(workspaceDir, ['commit', '-m', msg]);
-    if (commit.status !== 0) {
-      return { ok: false, error: commit.stderr || 'Failed to commit changes.' };
+    if (hasStagedChanges(workspaceDir)) {
+      const msg = String(commitMessage || prTitle || `feat: ${activeBranch}`).trim();
+      const commit = runGit(workspaceDir, ['commit', '-m', msg]);
+      if (commit.status !== 0) {
+        return { ok: false, error: formatSanitizedGitError(commit, 'Failed to commit changes.') };
+      }
     }
   }
 
@@ -2154,7 +2247,10 @@ export async function createPullRequest(
         onChild,
       });
       if (!recovered.ok) {
-        return { ok: false, error: recovered.error || stderr };
+        return {
+          ok: false,
+          error: recovered.error || formatSanitizedGitError(push, 'Failed to push branch to origin.'),
+        };
       }
     } else if (/403|denied|permission/i.test(stderr)) {
       return {
@@ -2163,7 +2259,10 @@ export async function createPullRequest(
           'You do not have push access to `origin`. Click "Fork to My GitHub" first so you can push to your fork and open a Pull Request!',
       };
     } else {
-      return { ok: false, error: stderr || 'Failed to push branch to origin.' };
+      return {
+        ok: false,
+        error: formatSanitizedGitError(push, 'Failed to push branch to origin.'),
+      };
     }
   }
 
@@ -2175,8 +2274,9 @@ export async function createPullRequest(
   const forkOwner = originSlug.split('/')[0] || gh.login;
   const headSpec = targetingUpstream && forkOwner ? `${forkOwner}:${activeBranch}` : activeBranch;
 
-  // Check if an open PR already exists for this branch after pushing new commits
-  const viewArgs = ['pr', 'view', headSpec, '--json', 'url'];
+  // Check if an OPEN PR already exists for this branch after pushing new commits
+  // (ignore MERGED or CLOSED historical PRs on reused branches!)
+  const viewArgs = ['pr', 'view', headSpec, '--json', 'url,state'];
   if (targetSlug) viewArgs.push('--repo', targetSlug);
   const existingView = await runProcessAsync('gh', viewArgs, {
     cwd: workspaceDir,
@@ -2186,20 +2286,16 @@ export async function createPullRequest(
     onChild,
   });
   if (existingView.status === 0 && existingView.stdout.trim()) {
-    try {
-      const parsed = JSON.parse(existingView.stdout.trim());
-      if (parsed?.url) {
-        return {
-          ok: true,
-          existing: true,
-          draft: draft !== false,
-          branch: activeBranch,
-          baseBranch: resolvedBase,
-          prUrl: String(parsed.url),
-        };
-      }
-    } catch {
-      // fall through to pr create
+    const openPrUrl = parseOpenPrFromGhViewJson(existingView.stdout);
+    if (openPrUrl) {
+      return {
+        ok: true,
+        existing: true,
+        draft: draft !== false,
+        branch: activeBranch,
+        baseBranch: resolvedBase,
+        prUrl: openPrUrl,
+      };
     }
   }
 
@@ -2245,7 +2341,7 @@ export async function createPullRequest(
     }
     return {
       ok: false,
-      error: prRes.stderr || prRes.stdout || 'gh pr create failed.',
+      error: formatSanitizedGitError(prRes, 'gh pr create failed.'),
     };
   }
 
