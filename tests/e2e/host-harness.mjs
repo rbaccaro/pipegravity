@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';

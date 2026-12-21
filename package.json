@@ -1,8 +1,8 @@
 {
   "name": "pipegravity",
-  "version": "0.3.23",
-  "description": "Open-source (AGPLv3) streamlined HMR live preview, visual element selector, OpenSpec planner, Lint & Playwright checks, GitHub collaboration, and Google Cloud / Firebase publishing plugin for Google Antigravity.",
-  "license": "AGPL-3.0-only",
+  "version": "0.4.0",
+  "description": "Open-source (Apache-2.0) streamlined HMR live preview, visual element selector, OpenSpec planner, Lint & Playwright checks, GitHub collaboration, and Google Cloud / Firebase publishing plugin for Google Antigravity.",
+  "license": "Apache-2.0",
   "type": "module",
   "author": {
     "name": "Renato Baccaro",

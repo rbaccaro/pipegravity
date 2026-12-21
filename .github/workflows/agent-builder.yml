@@ -73,7 +73,7 @@ jobs:
         run: |
           BRANCH="agent/issue-${ISSUE_NUMBER}"
           git checkout -b "${BRANCH}"
-          PROMPT="Implement GitHub Issue #${ISSUE_NUMBER} (${ISSUE_TITLE}) in PipeGravity strictly obeying AGENTS.md: 100% project/stack-agnostic, purely additive, zero external npm runtime dependencies in mcp/ src/server/ src/proxy/, SPDX-License-Identifier: AGPL-3.0-only headers, add/update Vitest tests, and run 'npm run verify' so ui/app.html is rebuilt and all checks pass.\n\nIssue details:\n${ISSUE_BODY}"
+          PROMPT="Implement GitHub Issue #${ISSUE_NUMBER} (${ISSUE_TITLE}) in PipeGravity strictly obeying AGENTS.md: 100% project/stack-agnostic, purely additive, zero external npm runtime dependencies in mcp/ src/server/ src/proxy/, SPDX-License-Identifier: Apache-2.0 headers, add/update Vitest tests, and run 'npm run verify' so ui/app.html is rebuilt and all checks pass.\n\nIssue details:\n${ISSUE_BODY}"
           if [[ "${MODE}" == "gemini" ]]; then
             npx -y @google/gemini-cli --yolo -p "${PROMPT}"
           else

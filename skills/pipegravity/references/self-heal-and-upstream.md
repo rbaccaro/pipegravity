@@ -12,9 +12,9 @@ Whenever fixing a PipeGravity bug or adding a feature—whether locally or as an
    - Put strictly project-specific commands or URLs in `<workspace>/.pipegravity.json` (or `configure_pipegravity`), **never** in PipeGravity's core source.
 2. **Additive, Never Restrictive:**
    - New features and fixes must **amplify** what PipeGravity can connect to and automate—never remove, lock down, or break existing frameworks, clouds, or manual overrides in **Settings (`⚙`)**.
-3. **Zero Runtime Dependencies & GNU AGPLv3 Compliance:**
+3. **Zero Runtime Dependencies & Apache-2.0 Compliance:**
    - `src/server/`, `src/proxy/`, and `mcp/` must import **only** Node.js built-in `node:*` modules (`0` npm runtime dependencies).
-   - Every new or edited source/script file must keep `SPDX-License-Identifier: AGPL-3.0-only` at the top.
+   - Every new or edited source/script file must keep `SPDX-License-Identifier: Apache-2.0` at the top.
 
 ## 2. Workflow A: Fixing an App Issue Quietly in Background
 

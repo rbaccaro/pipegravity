@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -82,8 +82,8 @@ async function build() {
   fs.chmodSync(path.join(DIST_PLUGIN, 'mcp', 'server.mjs'), 0o755);
   fs.chmodSync(path.join(ROOT, 'mcp', 'server.mjs'), 0o755);
 
-  // 3. Copy root plugin manifest, MCP config, SVG logo, bundled skills, README, and AGPLv3 LICENSE
-  for (const rootFile of ['plugin.json', 'mcp_config.json', 'LICENSE', 'README.md']) {
+  // 3. Copy root plugin manifest, MCP config, SVG logo, bundled skills, README, NOTICE, and Apache-2.0 LICENSE
+  for (const rootFile of ['plugin.json', 'mcp_config.json', 'LICENSE', 'NOTICE', 'README.md']) {
     const srcFile = path.join(ROOT, rootFile);
     if (fs.existsSync(srcFile)) {
       fs.copyFileSync(srcFile, path.join(DIST_PLUGIN, rootFile));

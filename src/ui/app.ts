@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 import {
   App,
   applyDocumentTheme,
@@ -35,7 +35,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.3.23' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.4.0' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -369,7 +369,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.3.23 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.4.0 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -381,8 +381,8 @@ function buildUpstreamFixPrPrompt(opts: {
   lines.push(
     '',
     canOpenPr
-      ? 'Steps: 1) Keep the fix 100% project-agnostic, zero-runtime-dependency (`node:*` only), `AGPL-3.0-only`, and add a Vitest regression test. 2) Run `npm run verify && npm run check:smoke`. 3) Install locally (`bash scripts/install.sh --archive dist/pipegravity.zip` on macOS/Linux, or `scripts/install.ps1` on Windows) so the user can preview the fix immediately. 4) Push to their fork and open a **Draft PR** on `rbaccaro/pipegravity` with the sanitized root cause & test results in the PR body.'
-      : 'Steps: 1) Keep the fix 100% project-agnostic, zero-runtime-dependency (`node:*` only), `AGPL-3.0-only`, and add a Vitest regression test. 2) Run `npm run verify && npm run check:smoke`. 3) Install locally (`bash scripts/install.sh --archive dist/pipegravity.zip` on macOS/Linux, or `scripts/install.ps1` on Windows) so the user is unblocked immediately. 4) Print a short, secret-free summary the user can paste into a GitHub Issue.',
+      ? 'Steps: 1) Keep the fix 100% project-agnostic, zero-runtime-dependency (`node:*` only), `Apache-2.0`, and add a Vitest regression test. 2) Run `npm run verify && npm run check:smoke`. 3) Install locally (`bash scripts/install.sh --archive dist/pipegravity.zip` on macOS/Linux, or `scripts/install.ps1` on Windows) so the user can preview the fix immediately. 4) Push to their fork and open a **Draft PR** on `rbaccaro/pipegravity` with the sanitized root cause & test results in the PR body.'
+      : 'Steps: 1) Keep the fix 100% project-agnostic, zero-runtime-dependency (`node:*` only), `Apache-2.0`, and add a Vitest regression test. 2) Run `npm run verify && npm run check:smoke`. 3) Install locally (`bash scripts/install.sh --archive dist/pipegravity.zip` on macOS/Linux, or `scripts/install.ps1` on Windows) so the user is unblocked immediately. 4) Print a short, secret-free summary the user can paste into a GitHub Issue.',
   );
   return lines.join('\n');
 }
@@ -6144,7 +6144,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:12px;height:12px;"></span>
           <strong style="font-size:13px;">PipeGravity</strong>
-          <span class="pg-badge">v0.3.23</span>
+          <span class="pg-badge">v0.4.0</span>
         </div>
         <div class="pg-actions-row">
           <span class="pg-badge ${hasUpdate ? 'warning' : upd?.checked && upd.ok ? 'success' : ''}">
@@ -6155,7 +6155,7 @@ function renderSettingsDrawer() {
                   ? `v${escapeHtml(upd?.latestVersion || '')} ready`
                   : upd?.checked && upd.ok
                     ? '✓ Up to date'
-                    : 'AGPL-3.0-only'
+                    : 'Apache-2.0'
             }
           </span>
           <button id="btn-check-update" class="pg-header-icon-btn" style="width:24px;height:24px;" ${updateCheckInFlight || pluginUpdateInFlight ? 'disabled' : ''} type="button" title="Check for PipeGravity updates">${ICONS.reload}</button>
@@ -6181,7 +6181,7 @@ function renderSettingsDrawer() {
         <div class="pg-guide-row"><strong>● Publish</strong><span>Preview first, then back up to GitHub or publish live.</span></div>
       </div>
       <div class="pg-subtitle" style="font-size:11px;border-top:1px solid var(--pg-border);padding-top:6px;">
-        100% local (<code>127.0.0.1</code>) · Zero secret reads · Open-source <strong>AGPL-3.0-only</strong>
+        100% local (<code>127.0.0.1</code>) · Zero secret reads · Open-source <strong>Apache-2.0</strong>
       </div>
     </div>
 

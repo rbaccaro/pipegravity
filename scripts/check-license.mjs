@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,28 +25,28 @@ function collectCodeFiles(dir, out = []) {
 function main() {
   // 1. Check package.json & plugin.json license
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  if (pkg.license !== 'AGPL-3.0-only') {
-    throw new Error(`Expected package.json license "AGPL-3.0-only", got "${pkg.license}".`);
+  if (pkg.license !== 'Apache-2.0') {
+    throw new Error(`Expected package.json license "Apache-2.0", got "${pkg.license}".`);
   }
   const pluginManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin.json'), 'utf8'));
-  if (pluginManifest.license !== 'AGPL-3.0-only') {
-    throw new Error(`Expected plugin.json license "AGPL-3.0-only", got "${pluginManifest.license}".`);
+  if (pluginManifest.license !== 'Apache-2.0') {
+    throw new Error(`Expected plugin.json license "Apache-2.0", got "${pluginManifest.license}".`);
   }
 
-  // 2. Check full verbatim GNU AGPLv3 LICENSE text
+  // 2. Check full verbatim Apache-2.0 LICENSE text
   const licensePath = path.join(ROOT, 'LICENSE');
   if (!fs.existsSync(licensePath)) {
     throw new Error('Missing root LICENSE file.');
   }
   const licenseText = fs.readFileSync(licensePath, 'utf8');
   if (
-    !licenseText.includes('GNU AFFERO GENERAL PUBLIC LICENSE') ||
-    !licenseText.includes('Version 3, 19 November 2007') ||
-    !licenseText.includes('13. Remote Network Interaction') ||
-    licenseText.length < 33000
+    !licenseText.includes('Apache License') ||
+    !licenseText.includes('Version 2.0, January 2004') ||
+    !licenseText.includes('3. Grant of Patent License.') ||
+    licenseText.length < 10000
   ) {
     throw new Error(
-      'LICENSE does not contain the complete verbatim GNU Affero General Public License v3.0 text.',
+      'LICENSE does not contain the complete verbatim Apache License, Version 2.0 text.',
     );
   }
 
@@ -58,9 +58,9 @@ function main() {
   ];
   for (const file of files) {
     const head = fs.readFileSync(file, 'utf8').slice(0, 300);
-    if (!head.includes('SPDX-License-Identifier: AGPL-3.0-only')) {
+    if (!head.includes('SPDX-License-Identifier: Apache-2.0')) {
       throw new Error(
-        `Missing SPDX-License-Identifier: AGPL-3.0-only header in ${path.relative(ROOT, file)}`,
+        `Missing SPDX-License-Identifier: Apache-2.0 header in ${path.relative(ROOT, file)}`,
       );
     }
   }
@@ -88,7 +88,7 @@ function main() {
   }
 
   console.log(
-    `[PipeGravity] AGPL-3.0-only LICENSE + SPDX header check passed (${files.length} files).`,
+    `[PipeGravity] Apache-2.0 LICENSE + SPDX header check passed (${files.length} files).`,
   );
 }
 

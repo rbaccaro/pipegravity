@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -588,7 +588,7 @@ test.describe('PipeGravity Full Real-Browser E2E Suite', () => {
       await expect(app.locator('#publish-popover')).toContainText('Preview live & clean');
       await app.locator('#btn-open-settings').click();
       await app.locator('#scope-tab-help').click();
-      await expect(app.locator('#drawer-settings-body')).toContainText('AGPL-3.0-only');
+      await expect(app.locator('#drawer-settings-body')).toContainText('Apache-2.0');
     } finally {
       await harness.close();
       fs.rmSync(extractDir, { recursive: true, force: true });

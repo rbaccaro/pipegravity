@@ -3,7 +3,7 @@
 ## Identity & License
 - **Package / Plugin Name:** `pipegravity` (**PipeGravity**)
 - **Repository:** `https://github.com/rbaccaro/pipegravity` (`@rbaccaro`)
-- **License:** `AGPL-3.0-only` (GNU Affero General Public License v3.0 only)
+- **License:** `Apache-2.0` (Apache License, Version 2.0)
 
 ## Architectural Invariants
 1. **Zero Runtime Dependencies:** `mcp/`, `src/server/`, and `src/proxy/` execute directly on Node.js `>= 20` using built-in `node:*` modules only (`0` runtime `node_modules`).

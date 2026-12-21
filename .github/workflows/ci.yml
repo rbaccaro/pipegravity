@@ -55,7 +55,7 @@ jobs:
       - name: Strict Antigravity plugin & Marketplace manifest validation
         run: npm run validate:plugin
 
-      - name: Verify AGPL-3.0-only LICENSE, SPDX headers & bundle budget (< 2 MiB)
+      - name: Verify Apache-2.0 LICENSE, SPDX headers & bundle budget (< 2 MiB)
         run: npm run check:license
 
       - name: Run Vitest unit & MCP stdio integration tests

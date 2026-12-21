@@ -4,6 +4,15 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-21
+
+### Changed & Hardened
+
+- **Relicensed to Apache-2.0 (`LICENSE`, `NOTICE`, `package.json`, `plugin.json`, SPDX headers):**
+  - Transitioned PipeGravity from `AGPL-3.0-only` to **Apache License, Version 2.0** (`Apache-2.0`) with an official `NOTICE` file for frictionless enterprise, university (UCR IT), and Google Antigravity Partner Marketplace compatibility.
+- **Git Reliability & UX Hardening (`src/server/git-ops.mjs`):**
+  - Excludes untracked secondary lockfiles from `dirtyCount` and PR dirty checks, skips empty staged commits cleanly (`hasStagedChanges()`), redacts credentials/tokens in Git error messages (`formatSanitizedGitError()`), ignores `MERGED`/`CLOSED` PRs when checking for open PRs, and atomically syncs `origin/<branch>` on both fast-forward and lease rebases.
+
 ## [0.3.23] - 2026-12-18
 
 ### Added & Hardened

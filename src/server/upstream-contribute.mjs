@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -69,7 +69,7 @@ export function buildAgnosticProposalPreview({
     '## Agnostic & Additive Design Guardrails',
     '- **Agnostic & Reusable:** Generalizes across projects and stacks (zero hardcoded user paths, ports, org IDs, or repo-specific assumptions).',
     '- **Additive & Non-Restrictive:** Amplifies PipeGravity capabilities while keeping all existing workflows and manual `Settings (⚙)` / `.pipegravity.json` overrides intact.',
-    '- **Lightweight Core:** Preserves zero external npm runtime dependencies (`node:*` built-ins only) and `AGPL-3.0-only` licensing.',
+    '- **Lightweight Core:** Preserves zero external npm runtime dependencies (`node:*` built-ins only) and `Apache-2.0` licensing.',
   ].join('\n');
 
   return {

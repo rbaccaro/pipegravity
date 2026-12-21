@@ -45,13 +45,13 @@ curl -fsSL https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/i
 - **Made for Everyone (Zero Technical Setup):** Guided, friendly onboarding with no terminal commands, config files, or environment headaches to get started.
 - **Friendly & Ready to Ship:** When the preview looks right, your real project is already sitting in your workspace—no messy exports or lock-in.
 
-> **100% free forever — no account, no subscription, no fees from us:** PipeGravity is community open-source software (AGPLv3) that runs locally on your machine using your existing Antigravity plan, GitHub, and cloud accounts — saving an estimated **~$300–$1,000/year** compared to paying for a separate hosted visual-builder subscription, while burning zero AI quota on previewing, checks, PRs, or deploys.
+> **100% free forever — no account, no subscription, no fees from us:** PipeGravity is community open-source software (Apache-2.0) that runs locally on your machine using your existing Antigravity plan, GitHub, and cloud accounts — saving an estimated **~$300–$1,000/year** compared to paying for a separate hosted visual-builder subscription, while burning zero AI quota on previewing, checks, PRs, or deploys.
 
 ---
 
 ## Technical Documentation
 
-**License:** [GNU AGPLv3](./LICENSE) · **Node.js:** `>= 20` · **Format:** [Antigravity MCP App](https://github.com/modelcontextprotocol/ext-apps) · **Runtime Deps:** [`0`](#architecture--security) · **Activation:** Zero Settings required
+**License:** [Apache-2.0](./LICENSE) · **Node.js:** `>= 20` · **Format:** [Antigravity MCP App](https://github.com/modelcontextprotocol/ext-apps) · **Runtime Deps:** [`0`](#architecture--security) · **Activation:** Zero Settings required
 
 ### Workflows & Auto-Detected Integrations
 
@@ -77,7 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/i
   - **`GitHub`** — Git initialization, per-workspace GitHub account (`GH_TOKEN`), remote sync, forks, branches, and GitLab/Bitbucket support.
   - **`Hosting`** — Provider subtabs (**`Firebase` · `Cloud Run` · `Other Host`**), per-workspace multi-account Google Cloud sign-in (`CLOUDSDK_*`), live GCP resource & custom-domain discovery, and Staging/Production slot binding.
   - **`Quality`** — OpenSpec `project.md`, Active Changes & Domain Specs, Lint/Playwright checks, and background Auto-Heal toggle.
-  - **`Help`** — 1-click plugin updater, Quick Guide, **PipeGravity Plugin Feedback** (`Ask` / `Idea` / `Bug` with zero-secret Issue preview & **Copy Sanitized Report**), opt-in crash reporting, and `GNU AGPLv3` license details.
+  - **`Help`** — 1-click plugin updater, Quick Guide, **PipeGravity Plugin Feedback** (`Ask` / `Idea` / `Bug` with zero-secret Issue preview & **Copy Sanitized Report**), opt-in crash reporting, and `Apache-2.0` license details.
 
 ---
 
@@ -88,7 +88,7 @@ PipeGravity uses a safe, 5-stage **Agentic + Human-Verified** open-source workfl
 1. **Intake (`triage`):** Users submit questions in [Discussions](https://github.com/rbaccaro/pipegravity/discussions) or sanitized bug/feature reports as [GitHub Issues](https://github.com/rbaccaro/pipegravity/issues) directly from **`⚙ Settings → Help`**.
 2. **Human Triage Gate (`agent-ready`):** The maintainer (`@rbaccaro`) reviews new issues for alignment with PipeGravity's **Agnostic & Additive** design rules before applying `agent-ready` (blocking prompt injection from unreviewed public issues).
 3. **Agentic Draft PR:** Approved `agent-ready` issues (or contributor fixes) are implemented on isolated branches, verified via `npm run verify`, and opened as **Draft Pull Requests**.
-4. **Deterministic CI + Reproducible Bundle + Observability Gate:** Every PR runs across Ubuntu, macOS, and Windows (Node 20 & 22), verifying `0` runtime npm dependencies, `AGPL-3.0-only` SPDX headers, strict Marketplace manifest rules, mandatory error-tracking/redaction coverage (`Observability Guard`), and byte-identical `ui/app.html` build reproducibility.
+4. **Deterministic CI + Reproducible Bundle + Observability Gate:** Every PR runs across Ubuntu, macOS, and Windows (Node 20 & 22), verifying `0` runtime npm dependencies, `Apache-2.0` SPDX headers, strict Marketplace manifest rules, mandatory error-tracking/redaction coverage (`Observability Guard`), and byte-identical `ui/app.html` build reproducibility.
 5. **Human Test & Release:** `@rbaccaro` test-drives the PR locally (`npm run maint:test-pr -- <PR#>`), approves/merges (`CODEOWNERS`), and cuts the signed/checksummed GitHub Release (`npm run maint:release -- <X.Y.Z>`).
 
 ---
@@ -136,9 +136,9 @@ agy plugin validate --strict dist/pipegravity
 
 ---
 
-## License — GNU AGPLv3 (`AGPL-3.0-only`)
+## License — Apache License 2.0 (`Apache-2.0`)
 
-PipeGravity is free and open-source software licensed under the **GNU Affero General Public License v3.0 only** (`SPDX-License-Identifier: AGPL-3.0-only`). See [LICENSE](./LICENSE) for the full verbatim license text.
+PipeGravity is free and open-source software licensed under the **Apache License, Version 2.0** (`SPDX-License-Identifier: Apache-2.0`). See [LICENSE](./LICENSE) and [NOTICE](./NOTICE) for full terms and attribution details.
 
-- **Your apps keep their own license:** Using PipeGravity to preview, test, checkpoint, or deploy your own proprietary or commercial applications **never** places AGPLv3 obligations on your applications.
-- **Open improvements stay open:** Modifications or hosted network deployments of PipeGravity itself remain free and open-source under GNU AGPLv3.
+- **Permissive & enterprise-ready:** Free to use, modify, mirror, and distribute for personal, academic, enterprise, and marketplace use, with explicit patent protection under Apache-2.0.
+- **Your apps keep their own license:** Using PipeGravity to preview, test, checkpoint, or deploy your own applications never imposes license obligations on your code.

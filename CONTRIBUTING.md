@@ -15,7 +15,7 @@ All support, ideas, bug reports, and contributions live on GitHub (also accessib
 
 1. **Triage (`triage` → `agent-ready`):** New Issues start in `triage`. Maintainer `@rbaccaro` reviews and labels approved agnostic proposals `agent-ready`.
 2. **Draft PR (`agent/issue-N` or Contributor Fork):** An agent or contributor implements the agnostic improvement + Vitest tests, runs `npm run verify` (rebuilding `ui/app.html`), and opens a **Draft Pull Request** (`Closes #N`).
-3. **Deterministic CI + Reproducible UI Check:** GitHub Actions verifies Ubuntu/macOS/Windows × Node 20/22, `0` runtime npm deps, `AGPL-3.0-only` SPDX headers, Marketplace manifest validity, and `git diff --quiet -- ui/app.html`.
+3. **Deterministic CI + Reproducible UI Check:** GitHub Actions verifies Ubuntu/macOS/Windows × Node 20/22, `0` runtime npm deps, `Apache-2.0` SPDX headers, Marketplace manifest validity, and `git diff --quiet -- ui/app.html`.
 4. **Human Test & Release (`CODEOWNERS`):** `@rbaccaro` test-drives the PR locally (`npm run maint:test-pr -- <PR#>`), merges to `main`, and cuts the official release (`npm run maint:release -- <X.Y.Z>`).
 
 ## Agnostic & Additive Contribution Principle
@@ -45,7 +45,7 @@ Every bug fix or feature added to PipeGravity must be **100% project/stack-agnos
    - `npm run typecheck` — strict TypeScript checking for `src/ui/` and `tests/`.
    - `npm run build` — bundles the single-file `ui/app.html` (`< 2 MiB`) and assembles `dist/pipegravity/`.
    - `npm run validate:plugin` — validates both the repo-root plugin layout and `dist/pipegravity/` against Antigravity Marketplace rules.
-   - `npm run check:license` — verifies `LICENSE` and `SPDX-License-Identifier: AGPL-3.0-only` headers across `src/`, `mcp/`, and `scripts/`.
+   - `npm run check:license` — verifies `LICENSE` and `SPDX-License-Identifier: Apache-2.0` headers across `src/`, `mcp/`, and `scripts/`.
    - `npm test` — runs Vitest unit and stdio MCP integration tests.
    - `npm run package` — creates `dist/pipegravity.zip` and `dist/SHA256SUMS.txt`.
 
@@ -54,4 +54,4 @@ Every bug fix or feature added to PipeGravity must be **100% project/stack-agnos
 - **Zero runtime dependencies in `mcp/`, `src/server/`, and `src/proxy/`:** Never import npm packages into the MCP server or bridge/static servers; end users must be able to install directly from GitHub or `pipegravity.zip` and run immediately with `node`.
 - **Cross-platform parity:** Avoid hardcoded POSIX paths or `/bin/bash`-only assumptions inside Node server helpers; use `src/server/platform.mjs`.
 - **Zero secret value exposure:** Env Doctor, Secret Scanner, and Diagnostics must never log, return, or serialize raw secret values.
-- **License:** By submitting a contribution, you agree to license your contribution under `AGPL-3.0-only` and include `// SPDX-License-Identifier: AGPL-3.0-only` (or `# SPDX-License-Identifier: AGPL-3.0-only`) at the top of new source/script files.
+- **License:** By submitting a contribution, you agree to license your contribution under `Apache-2.0` and include `// SPDX-License-Identifier: Apache-2.0` (or `# SPDX-License-Identifier: Apache-2.0`) at the top of new source/script files.
