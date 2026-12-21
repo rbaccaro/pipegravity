@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -88,8 +88,8 @@ export function validatePluginDirectory(pluginDir, label = pluginDir) {
   if (manifest.disabled === true) {
     errors.push(`[${label}] plugin.json must not set "disabled": true.`);
   }
-  if (manifest.license !== 'AGPL-3.0-only') {
-    errors.push(`[${label}] plugin.json "license" must be "AGPL-3.0-only".`);
+  if (manifest.license !== 'Apache-2.0') {
+    errors.push(`[${label}] plugin.json "license" must be "Apache-2.0".`);
   }
 
   // Logo must be a relative path (never a URL or absolute path) and exist on disk

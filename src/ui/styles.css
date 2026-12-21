@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: AGPL-3.0-only */
+/* SPDX-License-Identifier: Apache-2.0 */
 :root {
   --pg-bg: var(--color-background-primary, #0c1017);
   --pg-bg-elevated: var(--color-background-secondary, #141923);

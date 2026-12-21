@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 export const UI_MESSAGE_TIMEOUT_MS = 180_000;
 export const UPDATE_CONTEXT_TIMEOUT_MS = 30_000;
