@@ -201,7 +201,7 @@ export function buildEmptyWorkspaceStarterHtml(projectName = 'My New App') {
         <strong>🧩 Interactive App</strong>
         <span>Cards, filters &amp; interactive controls</span>
       </button>
-      <button class="idea-btn" type="button" data-prompt="Help me plan my app idea step-by-step in plain language using a lightweight OpenSpec checklist before we build the first screen.">
+      <button class="idea-btn" type="button" data-prompt="Help me plan my app idea step-by-step in plain language and update AGENTS.md before we build the first screen.">
         <strong>📋 Plan My Idea First</strong>
         <span>Guided step-by-step feature checklist</span>
       </button>

@@ -35,7 +35,7 @@ import type {
   StepRecord,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.4.0' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.5.0' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -224,7 +224,6 @@ let activePluginError: { message: string; stack: string; category: string } | nu
 const dismissedPluginErrorKeys = new Set<string>();
 const seenServerDiagFingerprints = new Set<string>();
 let initializedServerDiagFingerprints = false;
-const buildSpecSentUntil: Record<string, number> = {};
 let widthTipDismissed = false;
 let globalModeTipDismissed = false;
 
@@ -369,7 +368,7 @@ function buildUpstreamFixPrPrompt(opts: {
       : `Please diagnose and fix this PipeGravity plugin issue **locally** in \`${contribDir}\` following \`references/self-heal-and-upstream.md\` (GitHub CLI is not signed in, so skip pushing a PR and summarize the sanitized diff so the user can optionally file a GitHub Issue or sign in later):`,
     `- **Type**: ${opts.kind === 'bug' ? 'Plugin Bug Fix' : 'Plugin Improvement'}`,
     `- **Summary**: ${opts.proposal}`,
-    `- **PipeGravity Version**: v0.4.0 (detected framework context: \`${fw}\`)`,
+    `- **PipeGravity Version**: v0.5.0 (detected framework context: \`${fw}\`)`,
     `- **Upstream Checkout**: \`${contribDir}\``,
   ];
   if (opts.diagnosticMessage) {
@@ -2023,14 +2022,6 @@ function renderPublishPopover() {
                <span>✓ ${escapeHtml(guidedCompletedMsg)}</span>
              </div>`
           : ''
-      }
-      ${
-        !snapshot.openspec.initialized && allowMsg
-          ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-radius:8px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:11px;">
-               <span class="pg-subtitle" style="font-size:11px;">No <code>openspec/</code> context yet</span>
-               <button id="pub-init-openspec" class="pg-pub-link-btn" style="font-size:11px;white-space:nowrap;" type="button">${ICONS.sparkles} Initialize OpenSpec Context</button>
-             </div>`
-          : ''
       }`
     }
 
@@ -2047,27 +2038,13 @@ function renderPublishPopover() {
               ''
             }
             ${renderStepPill('E2E', snapshot.steps.e2e_test) || ''}
-            ${
-              snapshot.openspec.initialized && snapshot.openspec.validateCommand
-                ? renderStepPill('Specs', snapshot.steps.openspec_validate) || ''
-                : ''
-            }
           </div>
         </div>
         <div class="pg-subtitle" style="font-size:11px;">${escapeHtml(stage1.subtitle)}</div>
         ${
-          stage1.badges.envMissingCount > 0 || stage1.badges.openTasksCount > 0
+          stage1.badges.envMissingCount > 0
             ? `<div class="pg-actions-row" style="gap:5px;">
-                 ${
-                   stage1.badges.envMissingCount > 0
-                     ? `<span class="pg-badge warning">${stage1.badges.envMissingCount} missing .env key${stage1.badges.envMissingCount === 1 ? '' : 's'}</span>`
-                     : ''
-                 }
-                 ${
-                   stage1.badges.openTasksCount > 0
-                     ? `<span class="pg-badge">${stage1.badges.openTasksCount} open OpenSpec task${stage1.badges.openTasksCount === 1 ? '' : 's'}</span>`
-                     : ''
-                 }
+                 <span class="pg-badge warning">${stage1.badges.envMissingCount} missing .env key${stage1.badges.envMissingCount === 1 ? '' : 's'}</span>
                </div>`
             : ''
         }
@@ -2082,11 +2059,6 @@ function renderPublishPopover() {
                  ${
                    gates.e2eTest
                      ? `<button class="pg-btn" data-run-step="e2e_test" ${isRunning ? 'disabled' : ''} type="button">${ICONS.play} Playwright E2E</button>`
-                     : ''
-                 }
-                 ${
-                   snapshot.openspec.initialized && snapshot.openspec.validateCommand
-                     ? `<button class="pg-btn" data-run-step="openspec_validate" ${isRunning ? 'disabled' : ''} type="button">Validate Specs</button>`
                      : ''
                  }
                </div>`
@@ -2462,13 +2434,6 @@ function renderPublishPopover() {
 
   pop.querySelector('#pub-start-preview')?.addEventListener('click', () => {
     void startOrTogglePreview('start');
-  });
-  pop.querySelector('#pub-init-openspec')?.addEventListener('click', () => {
-    setPublishPopoverOpen(false);
-    void sendPromptToAgent(
-      `Please initialize OpenSpec context for \`${snapshot?.workspace || ''}\` by creating \`openspec/project.md\` (Purpose, Tech Stack, Architecture Rules, Conventions) plus \`openspec/specs/\` and \`openspec/changes/\` based on the current repository.`,
-      'Asked agent to initialize OpenSpec context.',
-    );
   });
 
   pop.querySelector('#pub-view-errors')?.addEventListener('click', () => {
@@ -3878,7 +3843,7 @@ function renderSettingsDrawer() {
   const s = snapshot.stack;
   const g = snapshot.git;
   const ed = snapshot.envDoctor;
-  const ospec = snapshot.openspec;
+  const agentCtx = snapshot.agentContext;
   const run = snapshot.currentRun;
   const isRunning = run?.status === 'running';
   const allowMsg = canSendMessage();
@@ -4758,80 +4723,67 @@ function renderSettingsDrawer() {
       (run?.step === 'fast_check' ||
         run?.step === 'full_verify' ||
         run?.step === 'e2e_test' ||
-        run?.step === 'stage_e2e' ||
-        run?.step === 'openspec_validate') &&
+        run?.step === 'stage_e2e') &&
       (run.status === 'running' || run.status === 'failed' || forceExpandConsole);
 
     body.innerHTML = `
       <div class="pg-subcard">
         <div class="pg-card-head">
-          <strong style="font-size:12.5px;">Feature Roadmap (OpenSpec)</strong>
-          <span class="pg-badge ${ospec.initialized ? 'success' : ''}">
+          <strong style="font-size:12.5px;">Project Instructions (Antigravity)</strong>
+          <span class="pg-badge ${agentCtx.initialized ? 'success' : ''}">
             ${
-              ospec.initialized
-                ? `${ospec.specsCount} spec${ospec.specsCount === 1 ? '' : 's'}${
-                    ospec.activeChanges.length > 0
-                      ? ` · ${ospec.activeChanges.length} active`
-                      : ''
-                  }`
-                : 'Context'
+              agentCtx.initialized
+                ? `${agentCtx.totalFiles} file${agentCtx.totalFiles === 1 ? '' : 's'}`
+                : 'Not set'
             }
           </span>
         </div>
         ${
-          ospec.initialized
-            ? `<div class="pg-actions-row" style="gap:6px;flex-wrap:wrap;">
+          agentCtx.initialized
+            ? `<div class="pg-subtitle">Antigravity automatically reads these workspace rules and skills on every turn.</div>
+               <div class="pg-actions-row" style="gap:6px;flex-wrap:wrap;">
                  ${
-                   ospec.hasProjectContext && ospec.projectContextUri
-                     ? `<button class="pg-file-chip" data-file-uri="${escapeHtml(ospec.projectContextUri)}" type="button" title="Open ${escapeHtml(ospec.dirName || 'openspec')}/project.md in editor">project.md ↗</button>`
-                     : allowMsg
-                       ? `<button id="btn-create-openspec-project-md" class="pg-btn" type="button">${ICONS.sparkles} Create project.md</button>`
-                       : ''
+                   agentCtx.hasAgentsMd && agentCtx.agentsMdUri
+                     ? `<button class="pg-file-chip" data-file-uri="${escapeHtml(agentCtx.agentsMdUri)}" type="button" title="Open AGENTS.md in editor">AGENTS.md ↗</button>`
+                     : ''
+                 }
+                 ${
+                   agentCtx.hasGeminiMd && agentCtx.geminiMdUri
+                     ? `<button class="pg-file-chip" data-file-uri="${escapeHtml(agentCtx.geminiMdUri)}" type="button" title="Open GEMINI.md in editor">GEMINI.md ↗</button>`
+                     : ''
+                 }
+                 ${
+                   agentCtx.hasHooks && agentCtx.hooksUri
+                     ? `<button class="pg-file-chip" data-file-uri="${escapeHtml(agentCtx.hooksUri)}" type="button" title="Open ${escapeHtml(agentCtx.hooksRelPath)} in editor">hooks.json ↗</button>`
+                     : ''
                  }
                </div>`
+            : `<div class="pg-subtitle">Add an <code>AGENTS.md</code> file so Antigravity remembers your app's purpose, stack, and conventions automatically.</div>`
+        }
+        ${
+          agentCtx.rules.length > 0
+            ? `<details class="pg-details" open style="margin-top:2px;">
+                 <summary>Workspace Rules (${agentCtx.rules.length})</summary>
+                 <div class="pg-actions-row" style="margin-top:6px;gap:6px;flex-wrap:wrap;">
+                   ${agentCtx.rules
+                     .map(
+                       (r) =>
+                         `<button class="pg-file-chip" data-file-uri="${escapeHtml(r.fileUri)}" type="button" title="${escapeHtml(r.relPath)}">${escapeHtml(r.title)} ↗</button>`,
+                     )
+                     .join('')}
+                 </div>
+               </details>`
             : ''
         }
         ${
-          ospec.initialized && ospec.activeChanges.length > 0
-            ? ospec.activeChanges
-                .map((ch) => {
-                  const pct = ch.tasksTotal > 0 ? Math.round((ch.tasksDone / ch.tasksTotal) * 100) : 0;
-                  return `
-                  <div class="pg-subcard" style="background:var(--pg-bg-elevated);">
-                    <div class="pg-card-head">
-                      <strong style="font-size:12px;">${escapeHtml(ch.title)}</strong>
-                      <span class="pg-badge">${ch.tasksDone}/${ch.tasksTotal}</span>
-                    </div>
-                    ${ch.tasksTotal > 0 ? `<div class="pg-progress-track"><div class="pg-progress-fill" style="width:${pct}%"></div></div>` : ''}
-                    <div class="pg-actions-row">
-                      ${ch.tasksUri ? `<button class="pg-file-chip" data-file-uri="${escapeHtml(ch.tasksUri)}" type="button">Checklist ↗</button>` : ''}
-                      ${
-                        allowMsg && ch.tasksDone < ch.tasksTotal
-                          ? (() => {
-                              const sentRecently = (buildSpecSentUntil[ch.id] || 0) > Date.now();
-                              return `<button class="pg-pill-btn primary" data-build-spec="${escapeHtml(ch.id)}" ${sentRecently ? 'disabled' : ''} type="button">${
-                                sentRecently ? 'Sent ✓' : `${ICONS.sparkles} Build Tasks`
-                              }</button>`;
-                            })()
-                          : ''
-                      }
-                    </div>
-                  </div>`;
-                })
-                .join('')
-            : ospec.initialized
-              ? `<div class="pg-subtitle">No active changes right now. Keep <code>project.md</code> and domain specs in sync as you build.</div>`
-              : `<div class="pg-subtitle">Give Antigravity living project context (<code>openspec/project.md</code>) and step-by-step feature checklists.</div>`
-        }
-        ${
-          ospec.initialized && Array.isArray(ospec.specs) && ospec.specs.length > 0
-            ? `<details class="pg-details" ${ospec.activeChanges.length === 0 ? 'open' : ''} style="margin-top:2px;">
-                 <summary>Domain Specs (${ospec.specs.length})</summary>
+          agentCtx.skills.length > 0
+            ? `<details class="pg-details" style="margin-top:2px;">
+                 <summary>Workspace Skills (${agentCtx.skills.length})</summary>
                  <div class="pg-actions-row" style="margin-top:6px;gap:6px;flex-wrap:wrap;">
-                   ${ospec.specs
+                   ${agentCtx.skills
                      .map(
-                       (sp) =>
-                         `<button class="pg-file-chip" data-file-uri="${escapeHtml(sp.fileUri)}" type="button" title="${escapeHtml(sp.relPath)}">${escapeHtml(sp.title)} ↗</button>`,
+                       (sk) =>
+                         `<button class="pg-file-chip" data-file-uri="${escapeHtml(sk.fileUri)}" type="button" title="${escapeHtml(sk.relPath)}">${escapeHtml(sk.title)} ↗</button>`,
                      )
                      .join('')}
                  </div>
@@ -4840,12 +4792,11 @@ function renderSettingsDrawer() {
         }
         <div class="pg-actions-row">
           ${
-            !ospec.initialized && allowMsg
-              ? `<button id="btn-init-openspec" class="pg-btn primary" type="button">${ICONS.sparkles} Initialize OpenSpec Context</button>`
+            !agentCtx.hasAgentsMd && allowMsg
+              ? `<button id="btn-create-agents-md" class="pg-btn primary" type="button">${ICONS.sparkles} Create AGENTS.md</button>`
               : ''
           }
-          ${allowMsg ? `<button id="btn-new-openspec" class="pg-btn" type="button">${ICONS.sparkles} ${ospec.initialized ? 'Plan New Feature' : 'Plan a Feature'}</button>` : ''}
-          ${ospec.initialized && ospec.validateCommand ? `<button class="pg-btn" data-run-step="openspec_validate" ${isRunning ? 'disabled' : ''} type="button">Validate</button>` : ''}
+          ${allowMsg ? `<button id="btn-plan-feature" class="pg-btn" type="button">${ICONS.sparkles} Plan Next Feature</button>` : ''}
         </div>
       </div>
 
@@ -4914,39 +4865,16 @@ function renderSettingsDrawer() {
         if (st) void triggerStep(st, false);
       });
     });
-    body.querySelectorAll('[data-build-spec]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = (btn as HTMLElement).dataset.buildSpec || '';
-        if (!id || (buildSpecSentUntil[id] || 0) > Date.now()) return;
-        buildSpecSentUntil[id] = Date.now() + 4500;
-        renderSettingsDrawer();
-        window.setTimeout(() => {
-          if (activeDrawer === 'settings' && settingsScope === 'quality') {
-            renderSettingsDrawer();
-          }
-        }, 4600);
-        void sendPromptToAgent(
-          `Please implement the remaining tasks in \`${ospec.dirName || 'openspec'}/changes/${id}/\` inside \`${snapshot?.workspace || ''}\`.`,
-          `Asked agent to build "${id}".`,
-        );
-      });
-    });
-    document.getElementById('btn-init-openspec')?.addEventListener('click', () => {
+    document.getElementById('btn-create-agents-md')?.addEventListener('click', () => {
       void sendPromptToAgent(
-        `Please initialize OpenSpec context for \`${snapshot?.workspace || ''}\` by creating \`openspec/project.md\` (Purpose, Tech Stack, Architecture Rules, Conventions) plus \`openspec/specs/\` and \`openspec/changes/\` based on the current repository.`,
-        'Asked agent to initialize OpenSpec context.',
+        `Please create a clean \`AGENTS.md\` in \`${snapshot?.workspace || ''}\` documenting Purpose, Tech Stack, Live Preview rules, and Engineering Conventions based on the current repository.`,
+        'Asked agent to create AGENTS.md.',
       );
     });
-    document.getElementById('btn-create-openspec-project-md')?.addEventListener('click', () => {
+    document.getElementById('btn-plan-feature')?.addEventListener('click', () => {
       void sendPromptToAgent(
-        `Please create \`${ospec.dirName || 'openspec'}/project.md\` in \`${snapshot?.workspace || ''}\` documenting Purpose, Tech Stack, Architecture Rules, and Conventions based on the current repository.`,
-        'Asked agent to create openspec/project.md.',
-      );
-    });
-    document.getElementById('btn-new-openspec')?.addEventListener('click', () => {
-      void sendPromptToAgent(
-        `Please help me plan a new feature using OpenSpec (\`openspec/\`) in \`${snapshot?.workspace || ''}\`. First read \`openspec/project.md\` (or create it if missing) and create a proposal + task checklist under \`openspec/changes/<change-id>/\`.`,
-        'Started OpenSpec planning in chat.',
+        `Please help me plan the next feature for \`${snapshot?.workspace || ''}\`. First read \`AGENTS.md\` (if present), ask any clarifying questions, and propose a step-by-step implementation plan before editing code.`,
+        'Started feature planning in chat.',
       );
     });
     document.getElementById('btn-add-playwright')?.addEventListener('click', () => {
@@ -4954,13 +4882,6 @@ function renderSettingsDrawer() {
         `Please set up Playwright (\`@playwright/test\`) in \`${snapshot?.workspace || ''}\` with a fast smoke test.`,
         'Asked agent to add Playwright E2E test.',
       );
-    });
-    document.getElementById('btn-fix-env-gitignore')?.addEventListener('click', async () => {
-      const res = await callAppTool('app_github_collab', { action: 'fix_env_gitignore' });
-      const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
-      if (nextSnap) applySnapshot(nextSnap);
-      const cr = nextSnap?.collabResult;
-      showToast(cr?.ok ? cr.message || 'Updated .gitignore!' : cr?.error || 'Could not update .gitignore.');
     });
 
     document.getElementById('btn-save-app-name')?.addEventListener('click', () => void saveSettings(false));
@@ -6093,13 +6014,6 @@ function renderSettingsDrawer() {
         'Asked agent to set up Google Cloud Run.',
       );
     });
-    document.getElementById('btn-fix-env-gitignore')?.addEventListener('click', async () => {
-      const res = await callAppTool('app_github_collab', { action: 'fix_env_gitignore' });
-      const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
-      if (nextSnap) applySnapshot(nextSnap);
-      const cr = nextSnap?.collabResult;
-      showToast(cr?.ok ? cr.message || 'Updated .gitignore!' : cr?.error || 'Could not update .gitignore.');
-    });
 
     document.getElementById('btn-save-app-name')?.addEventListener('click', () => void saveSettings(false));
     document.getElementById('btn-save-settings')?.addEventListener('click', () => void saveSettings(false));
@@ -6144,7 +6058,7 @@ function renderSettingsDrawer() {
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="pg-logo-dot" style="width:12px;height:12px;"></span>
           <strong style="font-size:13px;">PipeGravity</strong>
-          <span class="pg-badge">v0.4.0</span>
+          <span class="pg-badge">v0.5.0</span>
         </div>
         <div class="pg-actions-row">
           <span class="pg-badge ${hasUpdate ? 'warning' : upd?.checked && upd.ok ? 'success' : ''}">

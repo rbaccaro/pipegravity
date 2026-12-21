@@ -21,7 +21,7 @@ import {
 } from '../src/server/cloud-integrations.mjs';
 import { detectWorkspaceStack, writeProjectConfigFile } from '../src/server/detector.mjs';
 import { parseGhAuthStatusAccounts } from '../src/server/git-ops.mjs';
-import { inspectOpenSpec } from '../src/server/openspec.mjs';
+import { inspectAgentContext, scaffoldAgentContextWorkspace } from '../src/server/agent-context.mjs';
 
 const tempDirs: string[] = [];
 
@@ -38,89 +38,61 @@ afterEach(() => {
   }
 });
 
-describe('OpenSpec, Lint, Playwright & Google Cloud / Firebase Connectors', () => {
-  it('parses OpenSpec specs and active change task checklists while ignoring archived changes', () => {
-    const ws = makeTempDir('openspec');
-    fs.mkdirSync(path.join(ws, 'openspec', 'specs', 'auth'), { recursive: true });
-    fs.writeFileSync(
-      path.join(ws, 'openspec', 'specs', 'auth', 'spec.md'),
-      '# Auth Spec\n',
-    );
+describe('Antigravity Context, Lint, Playwright & Google Cloud / Firebase Connectors', () => {
+  it('inspects native Antigravity AGENTS.md, GEMINI.md, .agents/rules, .agents/skills, and hooks.json and scaffolds AGENTS.md safely', () => {
+    const ws = makeTempDir('agent-ctx');
+    const empty = inspectAgentContext(ws);
+    expect(empty.initialized).toBe(false);
+    expect(empty.totalFiles).toBe(0);
 
-    const activeChangeDir = path.join(ws, 'openspec', 'changes', 'add-checkout');
-    fs.mkdirSync(activeChangeDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(activeChangeDir, 'proposal.md'),
-      '# Proposal: Streamlined Stripe Checkout\n\nSummary here.\n',
-    );
-    fs.writeFileSync(
-      path.join(activeChangeDir, 'tasks.md'),
-      [
-        '# Tasks',
-        '- [x] Create checkout route',
-        '- [X] Add mobile summary drawer',
-        '- [ ] Add Playwright checkout smoke test',
-      ].join('\n'),
-    );
+    // Scaffold AGENTS.md on empty project
+    const scaffolded = scaffoldAgentContextWorkspace(ws, 'Campus App');
+    expect(scaffolded.ok).toBe(true);
+    expect(scaffolded.created).toBe(true);
+    expect(fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8')).toContain('Campus App');
 
-    // Archived changes should be ignored in activeChanges
-    const archivedDir = path.join(ws, 'openspec', 'changes', 'archive', '2026-12-01-init');
-    fs.mkdirSync(archivedDir, { recursive: true });
-    fs.writeFileSync(path.join(archivedDir, 'proposal.md'), '# Old Archived Proposal\n');
+    // Add GEMINI.md, .agents/rules/style.md, .agents/skills/deploy/SKILL.md, and .agents/hooks.json
+    fs.writeFileSync(path.join(ws, 'GEMINI.md'), '# Gemini Rules\n');
+    fs.mkdirSync(path.join(ws, '.agents', 'rules'), { recursive: true });
+    fs.writeFileSync(path.join(ws, '.agents', 'rules', 'style.md'), '# Code Style Guide\n');
+    fs.mkdirSync(path.join(ws, '.agents', 'skills', 'deploy'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, '.agents', 'skills', 'deploy', 'SKILL.md'),
+      '---\nname: deploy\n---\n# Deploy Runbook\n',
+    );
+    fs.writeFileSync(path.join(ws, '.agents', 'hooks.json'), '{}');
 
-    const res = inspectOpenSpec(ws);
+    const res = inspectAgentContext(ws);
     expect(res.initialized).toBe(true);
-    expect(res.dirName).toBe('openspec');
-    expect(res.hasProjectContext).toBe(false);
-    expect(res.projectContextUri).toBeNull();
-    expect(res.specsCount).toBe(1);
-    expect(res.specs).toEqual([
+    expect(res.hasAgentsMd).toBe(true);
+    expect(res.agentsMdUri).toContain('AGENTS.md');
+    expect(res.hasGeminiMd).toBe(true);
+    expect(res.geminiMdUri).toContain('GEMINI.md');
+    expect(res.hasHooks).toBe(true);
+    expect(res.hooksRelPath).toBe('.agents/hooks.json');
+    expect(res.rules).toEqual([
       {
-        id: 'auth',
-        title: 'Auth Spec',
-        fileUri: expect.stringContaining('openspec/specs/auth/spec.md'),
-        relPath: 'openspec/specs/auth/spec.md',
+        id: 'style',
+        title: 'Code Style Guide',
+        relPath: '.agents/rules/style.md',
+        fileUri: expect.stringContaining('.agents/rules/style.md'),
       },
     ]);
-    expect(res.activeChanges).toHaveLength(1);
-    expect(res.activeChanges[0].id).toBe('add-checkout');
-    expect(res.activeChanges[0].title).toBe('Streamlined Stripe Checkout');
-    expect(res.activeChanges[0].tasksDone).toBe(2);
-    expect(res.activeChanges[0].tasksTotal).toBe(3);
-    expect(res.activeChanges[0].proposalUri).toContain('file://');
-    expect(res.activeChanges[0].tasksUri).toContain('file://');
+    expect(res.skills).toEqual([
+      {
+        id: 'deploy',
+        title: 'Deploy Runbook',
+        relPath: '.agents/skills/deploy/SKILL.md',
+        fileUri: expect.stringContaining('.agents/skills/deploy/SKILL.md'),
+      },
+    ]);
+    expect(res.totalFiles).toBe(5);
 
-    // Add openspec/project.md, a second domain spec, and package.json validate:specs script
-    fs.writeFileSync(path.join(ws, 'openspec', 'project.md'), '# Project Context\n');
-    fs.mkdirSync(path.join(ws, 'openspec', 'specs', 'billing'), { recursive: true });
-    fs.writeFileSync(
-      path.join(ws, 'openspec', 'specs', 'billing', 'spec.md'),
-      '# Billing Domain\n',
-    );
-    fs.writeFileSync(
-      path.join(ws, 'package.json'),
-      JSON.stringify({ name: 'spec-app', scripts: { 'validate:specs': 'openspec validate --all --strict' } }),
-    );
-    fs.writeFileSync(path.join(ws, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n');
-
-    const res2 = inspectOpenSpec(ws);
-    expect(res2.hasProjectContext).toBe(true);
-    expect(res2.projectContextUri).toContain('openspec/project.md');
-    expect(res2.specsCount).toBe(2);
-    expect(res2.specs.map((s) => s.id)).toEqual(['auth', 'billing']);
-    expect(res2.validateCommand).toBe('pnpm run validate:specs');
-
-    // Local node_modules/.bin/openspec fallback uses --all --strict when no package script exists
-    const wsLocal = makeTempDir('openspec-local-bin');
-    fs.mkdirSync(path.join(wsLocal, 'openspec', 'specs'), { recursive: true });
-    fs.mkdirSync(path.join(wsLocal, 'node_modules', '.bin'), { recursive: true });
-    fs.writeFileSync(
-      path.join(wsLocal, 'node_modules', '.bin', process.platform === 'win32' ? 'openspec.cmd' : 'openspec'),
-      '#!/bin/sh\nexit 0\n',
-      { mode: 0o755 },
-    );
-    const resLocal = inspectOpenSpec(wsLocal);
-    expect(resLocal.validateCommand).toMatch(/openspec validate --all --strict$/);
+    // Never overwrites existing AGENTS.md
+    const secondScaffold = scaffoldAgentContextWorkspace(ws, 'Other Name');
+    expect(secondScaffold.ok).toBe(true);
+    expect(secondScaffold.created).toBe(false);
+    expect(fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8')).toContain('Campus App');
   });
 
   it('auto-detects Biome, TypeScript, Playwright E2E, and Firebase Hosting preview/prod commands', () => {

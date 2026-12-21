@@ -287,7 +287,6 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
     const empty = resolvePublishPipeline({
       stack: { gates: {} },
       git: { isRepo: false },
-      openspec: { initialized: false },
       envDoctor: { healthy: true, missingKeys: [] },
       steps: {},
     });
@@ -302,7 +301,6 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
     const ghOnly = resolvePublishPipeline({
       stack: { gates: {}, githubAccount: 'alice' },
       git: { isRepo: true, remoteUrl: 'https://github.com/acme/app.git', branch: 'main', dirtyCount: 2 },
-      openspec: { initialized: false },
       envDoctor: { healthy: true, missingKeys: [] },
       steps: {},
     });
@@ -319,7 +317,6 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
         stageUrl: 'https://stage.example.com',
       },
       git: { isRepo: true, remoteUrl: 'https://github.com/acme/app.git', branch: 'feat/x', aheadCount: 1 },
-      openspec: { initialized: false },
       envDoctor: { healthy: true, missingKeys: [] },
       steps: {},
     });
@@ -335,7 +332,6 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
         prodUrl: 'https://prod.example.com',
       },
       git: { isRepo: true, remoteUrl: 'https://github.com/acme/app.git', branch: 'main', dirtyCount: 0 },
-      openspec: { initialized: false },
       envDoctor: { healthy: true, missingKeys: [] },
       steps: {},
     });
@@ -344,7 +340,7 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
     expect(ghProd.stage4.autoRunnable).toBe(false);
     expect(ghProd.preReleaseSteps).not.toContain('deploy_prod');
 
-    // 5. Full Preflight + GitHub + Staging (with fast toggle) + Prod + OpenSpec open tasks
+    // 5. Full Preflight + GitHub + Staging (with fast toggle) + Prod
     const full = resolvePublishPipeline(
       {
         stack: {
@@ -362,17 +358,12 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
           cloud: { gcpAccount: 'dev@acme.io', gcpProjectId: 'acme-prod', gcpRegion: 'us-central1' },
         },
         git: { isRepo: true, remoteUrl: 'https://github.com/acme/app.git', branch: 'main', dirtyCount: 1 },
-        openspec: {
-          initialized: true,
-          validateCommand: 'openspec validate --all --strict',
-          activeChanges: [{ id: 'c1', title: 'C1', tasksDone: 2, tasksTotal: 5 }],
-        },
         envDoctor: { healthy: true, missingKeys: [] },
         steps: { stage_e2e: { status: 'passed' } },
       },
       { useFastStageDeploy: true },
     );
-    expect(full.stage1.badges.openTasksCount).toBe(3);
+    expect(full.stage1.configured).toBe(true);
     expect(full.stage3.hasFastToggle).toBe(true);
     expect(full.stage3.activeDeployStep).toBe('deploy_stage_fast');
     expect(full.stage4.autoRunnable).toBe(false);

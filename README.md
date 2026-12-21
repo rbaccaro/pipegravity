@@ -59,7 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/i
 | :--- | :--- | :--- |
 | **1. Onboarding & Starter Canvas** | **Built-in Starter Canvas** + Static HTML + 18+ Stacks (Vite, Next.js, Astro, SvelteKit, Nuxt, Remix, Angular, Expo, Rails, Deno, Python, Go, Rust, Hugo, PHP, Monorepos) | Progressive pills-first Welcome screen (**✨ Sync from Chat**, **Recent Apps**, **Open Local · Clone GitHub · Start New**), mandatory destination picker with recent-folder suggestions, and 1-click starter ideas (*Landing Page*, *Interactive App*, *Portfolio*). |
 | **2. Visual Preview & `Select`** | Loopback HMR Proxy (`127.0.0.1`) + DOM Inspector | Responsive Desktop / Tablet / Mobile scaling, point-and-click **Select** element-to-chat picker, multi-project port collision protection, and hidden-until-needed runtime **Issues** fixer. |
-| **3. Plan & Spec** | **[OpenSpec](https://github.com/Fission-AI/OpenSpec)** (`openspec/`) | Scaffolds `openspec/project.md` on new apps, surfaces domain specs & active `openspec/changes/*` progress bars (`4/6 tasks`), and supports 1-click **Validate Specs** & **Build Tasks** in chat. |
+| **3. Project Context** | **Antigravity Native (`AGENTS.md` & `.agents/`)** | Scaffolds `AGENTS.md` on new apps, surfaces `AGENTS.md`, `GEMINI.md`, `.agents/rules/*`, `.agents/skills/*`, and `.agents/hooks.json` as 1-click editor chips, and links directly to `/plan` feature planning. |
 | **4. Quality & Browser E2E** | **ESLint**, **Biome**, **Oxlint**, **TypeScript (`tsc`)**, **Ruff**, **Vitest/Jest/Pytest**, **Playwright** | 1-click **Run Checks** & **Playwright E2E** (`PLAYWRIGHT_BASE_URL` wired automatically); transparent per-step log accordions auto-collapse when green and auto-expand with actionable plain-English diagnoses on failure. |
 | **5. Multi-Host Git & Collaboration** | **Git** + **GitHub CLI (`gh`)** + **GitLab / Bitbucket** + **Pre-Stage Secret Scanner** | 1-click **Start Version History**, **↺ History** exact-tree checkpoints, safe **Branches**, per-workspace `githubAccount` (`GH_TOKEN`), **Fork / Sync Upstream**, and **Draft / Ready Pull Requests**. |
 | **6. 4-Stage Publish Pipeline & Cloud Hosting** | **Google Cloud Run (`gcloud`)**, **Firebase Hosting / App Hosting**, Vercel, Cloudflare, Netlify, Fly.io, Railway, Render, Custom | Dynamic 4-stage pipeline (**Preflight → Git Sync → Staging & E2E → Manual Production**), Guided **Ship to Staging**, strict per-workspace multi-account Cloud isolation (`CLOUDSDK_*`), live GCP resource & custom-domain discovery, automatic Production confirmation-flag detection (`--confirm-production` + `PIPEGRAVITY_CONFIRMED_PROD=1`), and 2-step Production / Rollback confirmation. |
@@ -76,7 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/i
   - **`General`** — App Identity (`Switch App…`, `+ New App`, `Reveal Folder`, `Rename App`), Live Preview controls & `Advanced Server Config`, and zero-secret **API Keys (`.env`)**.
   - **`GitHub`** — Git initialization, per-workspace GitHub account (`GH_TOKEN`), remote sync, forks, branches, and GitLab/Bitbucket support.
   - **`Hosting`** — Provider subtabs (**`Firebase` · `Cloud Run` · `Other Host`**), per-workspace multi-account Google Cloud sign-in (`CLOUDSDK_*`), live GCP resource & custom-domain discovery, and Staging/Production slot binding.
-  - **`Quality`** — OpenSpec `project.md`, Active Changes & Domain Specs, Lint/Playwright checks, and background Auto-Heal toggle.
+  - **`Quality`** — Native Antigravity Project Instructions (`AGENTS.md`, `GEMINI.md`, `.agents/rules/`, `.agents/skills/`, `hooks.json`), Lint/Playwright checks, and background Auto-Heal toggle.
   - **`Help`** — 1-click plugin updater, Quick Guide, **PipeGravity Plugin Feedback** (`Ask` / `Idea` / `Bug` with zero-secret Issue preview & **Copy Sanitized Report**), opt-in crash reporting, and `Apache-2.0` license details.
 
 ---
@@ -105,7 +105,7 @@ flowchart LR
   subgraph Plugin["PipeGravity (Zero Runtime node_modules)"]
     MCP["MCP Stdio Server\nmcp/server.mjs"]
     Proxy["127.0.0.1 HMR Proxy\n+ Friendly Starter Canvas"]
-    Connectors["OpenSpec · Lint · Playwright\nGitHub · Cloud Run · Firebase"]
+    Connectors["AGENTS.md · Lint · Playwright\nGitHub · Cloud Run · Firebase"]
     Guard["Secret Scanner, Redactor\n& Key-Only Env Doctor"]
   end
 

@@ -46,33 +46,25 @@ export interface EcosystemSnapshot {
   };
 }
 
-export interface OpenSpecChangeItem {
+export interface AgentContextFileItem {
   id: string;
   title: string;
-  tasksDone: number;
-  tasksTotal: number;
-  proposalUri: string | null;
-  designUri: string | null;
-  tasksUri: string | null;
-}
-
-export interface OpenSpecDomainSpecItem {
-  id: string;
-  title: string;
-  fileUri: string;
   relPath: string;
+  fileUri: string;
 }
 
-export interface OpenSpecSnapshot {
+export interface AgentContextSnapshot {
   initialized: boolean;
-  dirName: string | null;
-  cliAvailable: boolean;
-  validateCommand: string;
-  hasProjectContext: boolean;
-  projectContextUri: string | null;
-  specsCount: number;
-  specs: OpenSpecDomainSpecItem[];
-  activeChanges: OpenSpecChangeItem[];
+  hasAgentsMd: boolean;
+  agentsMdUri: string;
+  hasGeminiMd: boolean;
+  geminiMdUri: string;
+  hasHooks: boolean;
+  hooksUri: string;
+  hooksRelPath: string;
+  rules: AgentContextFileItem[];
+  skills: AgentContextFileItem[];
+  totalFiles: number;
 }
 
 export interface WorkspaceCloudConfig {
@@ -341,7 +333,7 @@ export interface PipeGravitySnapshot {
   diagnostics?: DiagnosticsReport;
   initialTab?: string;
   stack: DetectedStack;
-  openspec: OpenSpecSnapshot;
+  agentContext: AgentContextSnapshot;
   git: GitSnapshot;
   preview: PreviewInfo;
   envDoctor: EnvDoctorReport;

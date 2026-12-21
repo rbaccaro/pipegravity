@@ -351,7 +351,7 @@ test.describe('PipeGravity Full Real-Browser E2E Suite', () => {
 
       // --- SETTINGS: QUALITY & PROVIDER-FIRST HOSTING ---
       await app.locator('#scope-tab-quality').click();
-      await expect(app.locator('#drawer-settings-body')).toContainText('Feature Roadmap (OpenSpec)');
+      await expect(app.locator('#drawer-settings-body')).toContainText('Project Instructions (Antigravity)');
       await app.locator('#scope-tab-hosting').click();
       await expect(app.locator('#drawer-settings-body')).toContainText('Firebase Hosting');
       await app.locator('[data-hosting-provider="cloudrun"]').click();
