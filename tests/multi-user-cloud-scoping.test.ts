@@ -525,6 +525,25 @@ describe('Part 2: Cloud DB Discovery, Per-App Resource Scoping & Cross-Workspace
     expect(after.baseBehindCount).toBe(0);
     expect(after.behindCount).toBe(0);
     expect(after.aheadCount).toBe(0);
+
+    // Also verify fast-forward rebase (when feature branch has 0 local commits ahead of origin/main
+    // and origin/main advances by 3 commits) syncs origin/feat-ui atomically in 1 click (0 ahead, 0 behind)
+    for (let i = 1; i <= 3; i += 1) {
+      writeFile(devA, `ff-${i}.ts`, `export const ff${i} = ${i};\n`);
+      git(devA, ['add', `ff-${i}.ts`]);
+      git(devA, ['commit', '-m', `chore: main commit ${i}`]);
+    }
+    git(devA, ['push', 'origin', 'main']);
+
+    const ffReb = (await githubCollabAction(devB, {
+      action: 'rebase_latest',
+      baseBranch: 'main',
+    } as any)) as { ok: boolean; message?: string };
+    expect(ffReb.ok).toBe(true);
+    const afterFf = readGitSnapshot(devB, 'main');
+    expect(afterFf.baseBehindCount).toBe(0);
+    expect(afterFf.behindCount).toBe(0);
+    expect(afterFf.aheadCount).toBe(0);
   });
 
   it('excludes untracked secondary lockfiles from dirtyCount, skips empty staged commits cleanly, and surfaces sanitized git errors', async () => {
