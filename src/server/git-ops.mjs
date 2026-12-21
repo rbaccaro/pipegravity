@@ -1176,6 +1176,7 @@ async function recoverFromGh007AndRetryPush(
   {
     branch,
     githubAccount = '',
+    forceWithLease = false,
     log = () => {},
     signal = null,
     onChild = null,
@@ -1196,8 +1197,11 @@ async function recoverFromGh007AndRetryPush(
     return { ok: false, error: rewrite.error || 'Failed to update unpushed commit author.' };
   }
   const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
-  log(`$ git push -u origin ${branch}\n`);
-  const retryPush = await runProcessAsync('git', ['push', '-u', 'origin', branch], {
+  const retryArgs = forceWithLease
+    ? ['push', '--force-with-lease', '-u', 'origin', branch]
+    : ['push', '-u', 'origin', branch];
+  log(`$ git ${retryArgs.join(' ')}\n`);
+  const retryPush = await runProcessAsync('git', retryArgs, {
     cwd: workspaceDir,
     env: ghEnv,
     timeoutMs: 45000,
@@ -1210,7 +1214,7 @@ async function recoverFromGh007AndRetryPush(
       ok: false,
       exitCode: retryPush.status || 1,
       cancelled: retryPush.cancelled,
-      error: retryPush.stderr || retryPush.stdout || 'Retry push failed after GH007 recovery.',
+      error: formatSanitizedGitError(retryPush, 'Retry push failed after GH007 recovery.'),
     };
   }
   return { ok: true, exitCode: 0, email: identity.email, rewrittenCount: rewrite.rewrittenCount };
@@ -1584,6 +1588,15 @@ export async function executeGitSync(
     snap.branch !== snap.defaultBranch && snap.branch !== 'main' && snap.branch !== 'master';
   let useForceWithLease = false;
 
+  if (isFeatureBranch) {
+    await runProcessAsync('git', ['fetch', '--prune', 'origin', snap.defaultBranch], {
+      cwd: workspaceDir,
+      env: ghEnv,
+      timeoutMs: 20000,
+      signal,
+      onChild,
+    });
+  }
   log(`$ git fetch origin ${snap.branch}\n`);
   const fetchRes = await runProcessAsync('git', ['fetch', 'origin', snap.branch], {
     cwd: workspaceDir,
@@ -1654,6 +1667,7 @@ export async function executeGitSync(
       const recovered = await recoverFromGh007AndRetryPush(workspaceDir, {
         branch: snap.branch,
         githubAccount,
+        forceWithLease: useForceWithLease,
         log,
         signal,
         onChild,
@@ -1906,12 +1920,31 @@ export async function githubCollabAction(
           message: `Synced rebased branch "${fresh.branch}" to origin/${fresh.branch} (--force-with-lease).`,
         };
       }
+      if (detectGh007PrivateEmailError(`${fwl.stderr || ''}\n${fwl.stdout || ''}`)) {
+        const recovered = await recoverFromGh007AndRetryPush(workspaceDir, {
+          branch: fresh.branch,
+          githubAccount,
+          forceWithLease: true,
+          log: log || (() => {}),
+          signal,
+          onChild,
+        });
+        if (recovered.ok) {
+          return {
+            ok: true,
+            action: 'rebase_latest',
+            message: `Synced rebased branch "${fresh.branch}" to origin/${fresh.branch} (auto-switched author to ${recovered.email}).`,
+          };
+        }
+        return { ok: false, action: 'rebase_latest', error: recovered.error || formatSanitizedGitError(fwl, 'Push failed.') };
+      }
       return {
         ok: false,
         action: 'rebase_latest',
-        error:
-          fwl.stderr ||
+        error: formatSanitizedGitError(
+          fwl,
           `Branch "${fresh.branch}" is already rebased onto ${baseRemote}/${targetBase}, but pushing --force-with-lease failed.`,
+        ),
       };
     }
 
@@ -1996,14 +2029,46 @@ export async function githubCollabAction(
     let pushedAfterRebase = false;
     if (!onDefault && targetRef === `${baseRemote}/${targetBase}` && hasBranchRemote) {
       const afterRebSnap = readGitSnapshot(workspaceDir, baseBranch);
-      if (afterRebSnap.behindCount > 0) {
-        const fwl = await runProcessAsync(
-          'git',
-          ['push', '--force-with-lease', 'origin', fresh.branch],
-          { cwd: workspaceDir, env: ghEnv, timeoutMs: 30000, log, signal, onChild },
-        );
+      const needsLeasePush = afterRebSnap.behindCount > 0;
+      const needsFastForwardPush = afterRebSnap.behindCount === 0 && afterRebSnap.aheadCount > 0;
+      if (needsLeasePush || needsFastForwardPush) {
+        const pushCmd = needsLeasePush
+          ? ['push', '--force-with-lease', 'origin', fresh.branch]
+          : ['push', '-u', 'origin', fresh.branch];
+        const fwl = await runProcessAsync('git', pushCmd, {
+          cwd: workspaceDir,
+          env: ghEnv,
+          timeoutMs: 30000,
+          log,
+          signal,
+          onChild,
+        });
         if (fwl.status === 0) {
           pushedAfterRebase = true;
+        } else if (detectGh007PrivateEmailError(`${fwl.stderr || ''}\n${fwl.stdout || ''}`)) {
+          const recovered = await recoverFromGh007AndRetryPush(workspaceDir, {
+            branch: fresh.branch,
+            githubAccount,
+            forceWithLease: needsLeasePush,
+            log: log || (() => {}),
+            signal,
+            onChild,
+          });
+          if (recovered.ok) {
+            pushedAfterRebase = true;
+          } else {
+            return {
+              ok: false,
+              action: 'rebase_latest',
+              error: `Rebased onto ${targetRef}, but syncing origin/${fresh.branch} failed: ${recovered.error || formatSanitizedGitError(fwl, 'Push failed.')}`,
+            };
+          }
+        } else {
+          return {
+            ok: false,
+            action: 'rebase_latest',
+            error: `Rebased onto ${targetRef}, but syncing origin/${fresh.branch} failed: ${formatSanitizedGitError(fwl, 'git push failed.')}`,
+          };
         }
       }
     }
