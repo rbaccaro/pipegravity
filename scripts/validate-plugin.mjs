@@ -168,8 +168,8 @@ export function validatePluginDirectory(pluginDir, label = pluginDir) {
     }
   }
 
-  // Validate README.md & LICENSE presence inside plugin bundle
-  for (const docFile of ['README.md', 'LICENSE']) {
+  // Validate README.md, LICENSE & NOTICE presence inside plugin bundle
+  for (const docFile of ['README.md', 'LICENSE', 'NOTICE']) {
     if (!fs.existsSync(path.join(pluginDir, docFile))) {
       errors.push(`[${label}] Missing ${docFile} in plugin bundle.`);
     }

@@ -2,11 +2,11 @@
 name: pipegravity
 description: >-
   Open, configure, and drive PipeGravity — streamlined HMR live preview,
-  visual element selector, OpenSpec planner, Lint & Playwright browser testing,
+  visual element selector, native Antigravity project context (AGENTS.md & .agents/), Lint & Playwright browser testing,
   beginner-safe GitHub branches/forks/PRs, checkpoints, zero-knowledge Env
   Doctor, and Google Cloud / Firebase / Web publishing. Activate whenever the
   user asks to open or configure PipeGravity, preview their app, inspect UI
-  elements, plan with OpenSpec, run Playwright/Lint checks, manage GitHub
+  elements, inspect project instructions, run Playwright/Lint checks, manage GitHub
   branches/forks/PRs, or publish to Google Cloud / Firebase.
 ---
 
@@ -37,15 +37,13 @@ PipeGravity (`pipegravity_pipegravity`) embeds a streamlined visual **`Preview`*
      2. Add a `dev:preview` script with a lightweight dev-only Vite middleware stub for bootstrap/read endpoints so the UI renders with `0` HTTP 5xx errors and zero local infrastructure.
    - Keep backend/DB dependencies strictly for production or explicit full-stack testing—never as a prerequisite for opening PipeGravity's Live Preview.
 
-## 2. Acting on Visual Select Pills, Errors, OpenSpec, Playwright & Cloud Prompts
+## 2. Acting on Visual Select Pills, Errors, Project Context, Playwright & Cloud Prompts
 
 - **Visual Element Context Pills (`Selected UI Element in PipeGravity Live Preview`):**
   When the user clicks an element with **Select** in PipeGravity, their next prompt includes its route, CSS selector, HTML tag, classes, text snippet, and `data-*` attributes. Edit only the targeted component cleanly and let HMR update the live preview.
-- **OpenSpec-First Context & Pipeline Policy (`openspec/`):**
-  - Treat `openspec/` as the living spec and project-context backbone for every app built with PipeGravity.
-  - Before implementing any non-trivial feature or architectural change, read `openspec/project.md` (creating or updating it with Purpose, Tech Stack, Architecture Rules, and Conventions if missing or stale).
-  - Track multi-step work in `openspec/changes/<change-id>/` (`proposal.md`, optional `design.md`, and `- [ ]` / `- [x]` checklists in `tasks.md` following `Fission-AI/OpenSpec` conventions) so PipeGravity's live progress bar tracks completion automatically.
-  - Check off `- [x]` tasks as work completes, and keep `openspec/specs/` and `openspec/project.md` in sync before opening a PR or publishing.
+- **Native Antigravity Context Policy (`AGENTS.md` & `.agents/`):**
+  - Treat `AGENTS.md` (plus `.agents/rules/` and `.agents/skills/` when present) as the living project-context backbone for every app built with PipeGravity.
+  - Before implementing any non-trivial feature or architectural change, read `AGENTS.md` (creating or updating it with Purpose, Tech Stack, Live Preview rules, and Conventions if missing or stale), and use Antigravity's native `/plan` workflow for multi-step features.
 - **Lint & Playwright Smoke Tests:**
   When asked to set up or fix **Playwright**, configure `@playwright/test` + `playwright.config.ts` honoring `process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:<devPort>'` so the same suite works both locally (`e2e_test`) and against deployed Preview URLs (`stage_e2e`).
 - **Google Cloud Run & Firebase Hosting Setup (Strict Multi-Account & Per-Workspace Isolation):**

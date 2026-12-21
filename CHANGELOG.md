@@ -4,6 +4,15 @@ All notable changes to **PipeGravity** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-21
+
+### Normalized to Native Google Antigravity Architecture
+
+- **Replaced OpenSpec with Native Antigravity Project Context (`src/server/agent-context.mjs`, `src/server/server.mjs`, `src/ui/app.ts`):**
+  - Auto-detects `AGENTS.md`, `GEMINI.md`, `.agents/rules/*.md`, `.agents/skills/*/SKILL.md`, and `.agents/hooks.json` with pure filesystem reads (`0` subprocesses).
+  - Scaffolds a native `AGENTS.md` on `+ Start New` (`app_create_project`) so Antigravity loads project rules automatically on turn 1.
+  - Replaced the OpenSpec card in **Settings → Quality** with **Project Instructions (Antigravity)** (1-click file chips + `Create AGENTS.md` + `Plan Next Feature`) and removed third-party `openspec validate` nags from **Publish Stage 1**.
+
 ## [0.4.0] - 2026-12-21
 
 ### Changed & Hardened

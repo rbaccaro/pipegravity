@@ -65,7 +65,7 @@ import {
   saveCheckpoint,
   syncWorkspaceGithubNoreplyEmail,
 } from './git-ops.mjs';
-import { inspectOpenSpec, scaffoldOpenSpecWorkspace } from './openspec.mjs';
+import { inspectAgentContext, scaffoldAgentContextWorkspace } from './agent-context.mjs';
 import {
   buildPreviewCommandForPort,
   fileUriToPath,
@@ -102,7 +102,7 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.4.0';
+const SERVER_VERSION = '0.5.0';
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -591,12 +591,6 @@ const STEP_DEFINITIONS = {
     label: 'Playwright Browser E2E',
     prodProtected: false,
   },
-  openspec_validate: {
-    recordKey: 'openspec_validate',
-    gateKey: '__openspec__',
-    label: 'OpenSpec Validation',
-    prodProtected: false,
-  },
   deploy_stage: {
     recordKey: 'deploy_stage',
     gateKey: 'deployStage',
@@ -700,7 +694,7 @@ const TOOLS = [
     name: 'open_pipegravity',
     title: 'PipeGravity',
     description:
-      'Open PipeGravity in the Antigravity Side Pane or full-page view: streamlined HMR Live Preview, responsive device switching, visual element selector into chat, runtime error fixer, OpenSpec tracker, Lint & Playwright verification, GitHub sync/branches/forks/PRs, and Google Cloud / Firebase publishing.',
+      'Open PipeGravity in the Antigravity Side Pane or full-page view: streamlined HMR Live Preview, responsive device switching, visual element selector into chat, runtime error fixer, Antigravity project context (AGENTS.md & .agents/), Lint & Playwright verification, GitHub sync/branches/forks/PRs, and Google Cloud / Firebase publishing.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -810,7 +804,7 @@ const TOOLS = [
   {
     name: 'app_get_status',
     title: 'Get PipeGravity Status',
-    description: 'Read current workspace, stack detection, OpenSpec, git snapshot, preview bridge, and ship state.',
+    description: 'Read current workspace, stack detection, Antigravity project context, git snapshot, preview bridge, and ship state.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -966,9 +960,9 @@ const TOOLS = [
   },
   {
     name: 'app_github_collab',
-    title: 'Connect, Disconnect, Publish, Fork, or Sync GitHub Repository',
+    title: 'Connect, Disconnect, Publish, Fork, Fetch, Rebase, or Sync GitHub Repository',
     description:
-      'Connect or disconnect the Git origin remote, publish a new repo to GitHub, fork a cloned repo, or sync a fork with upstream.',
+      'Connect or disconnect the Git origin remote, publish a new repo to GitHub, fork a cloned repo, fetch remotes, rebase onto latest, fix .env .gitignore, or sync a fork with upstream.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -981,6 +975,9 @@ const TOOLS = [
             'sync_upstream',
             'connect_remote',
             'disconnect_remote',
+            'fetch_remotes',
+            'rebase_latest',
+            'fix_env_gitignore',
           ],
         },
         repoName: { type: 'string' },
@@ -988,6 +985,8 @@ const TOOLS = [
         remoteName: { type: 'string' },
         visibility: { type: 'string', enum: ['private', 'public'] },
         baseBranch: { type: 'string' },
+        githubAccount: { type: 'string' },
+        autoFastForward: { type: 'boolean' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -1377,16 +1376,18 @@ async function buildSnapshot(ws, extra = {}) {
           rollbackProd: '',
         },
       },
-      openspec: {
+      agentContext: {
         initialized: false,
-        dirName: null,
-        cliAvailable: false,
-        validateCommand: '',
-        hasProjectContext: false,
-        projectContextUri: null,
-        specsCount: 0,
-        specs: [],
-        activeChanges: [],
+        hasAgentsMd: false,
+        agentsMdUri: '',
+        hasGeminiMd: false,
+        geminiMdUri: '',
+        hasHooks: false,
+        hooksUri: '',
+        hooksRelPath: '',
+        rules: [],
+        skills: [],
+        totalFiles: 0,
       },
       git: {
         isRepo: false,
@@ -1452,7 +1453,7 @@ async function buildSnapshot(ws, extra = {}) {
   const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
   const effectivePort = getEffectiveDevPort(session, stack);
   const git = readGitSnapshot(ws, stack.baseBranch);
-  const openspec = inspectOpenSpec(ws);
+  const agentContext = inspectAgentContext(ws);
   const managed = Boolean(session.previewChild || session.staticPreviewServer);
   const devListening = managed
     ? await isPortListening(effectivePort, 300)
@@ -1486,7 +1487,7 @@ async function buildSnapshot(ws, extra = {}) {
       ...stack,
       configFileUri: stack.configFilePath ? pathToFileUri(stack.configFilePath) : undefined,
     },
-    openspec,
+    agentContext,
     git: {
       ...git,
       changedFiles: git.changedFiles.map((f) => ({
@@ -1983,7 +1984,6 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
   }
 
   const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-  const openspec = inspectOpenSpec(ws);
   const startedAt = Date.now();
   const runId = `${stepName}-${startedAt}`;
 
@@ -2144,10 +2144,7 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
     }
   }
 
-  const commandStr =
-    def.gateKey === '__openspec__'
-      ? String(openspec.validateCommand || '').trim()
-      : String(stack.gates[def.gateKey] || '').trim();
+  const commandStr = String(stack.gates[def.gateKey] || '').trim();
 
   if (!commandStr) {
     const snap = await buildSnapshot(ws);
@@ -2593,7 +2590,7 @@ async function handleToolCall(name, args = {}) {
       );
     }
 
-    scaffoldOpenSpecWorkspace(targetDir, rawName);
+    scaffoldAgentContextWorkspace(targetDir, rawName);
 
     initGitRepository(targetDir, {
       createGitignore: true,
@@ -3337,7 +3334,7 @@ async function onJsonRpcLine(rawLine) {
               uri: APP_URI,
               name: 'PipeGravity',
               description:
-                'Streamlined live preview, visual selector, OpenSpec tracker, Lint & Playwright checks, GitHub collaboration, and Google Cloud / Firebase publishing for Google Antigravity.',
+                'Streamlined live preview, visual selector, Antigravity project context, Lint & Playwright checks, GitHub collaboration, and Google Cloud / Firebase publishing for Google Antigravity.',
               mimeType: 'text/html;profile=mcp-app',
               _meta: buildResourceMeta(stack.devPort),
             },

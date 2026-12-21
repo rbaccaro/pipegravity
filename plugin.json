@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "pipegravity",
   "displayName": "PipeGravity",
-  "version": "0.4.0",
-  "description": "Live HMR preview, point-and-click UI selector, OpenSpec planner, Lint & Playwright checks, safe GitHub sync, and Cloud publishing for Antigravity.",
+  "version": "0.5.0",
+  "description": "Live HMR preview, point-and-click UI selector, AGENTS.md project context, Lint & Playwright checks, safe GitHub sync, and Cloud publishing.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Renato Baccaro",
@@ -15,7 +15,7 @@
   "keywords": [
     "live-preview",
     "visual-inspector",
-    "openspec",
+    "agents-md",
     "playwright",
     "github",
     "google-cloud",
@@ -24,7 +24,7 @@
   ],
   "suggestedPrompts": [
     "Open PipeGravity to launch Live Preview and start building visually",
-    "Open PipeGravity to check Lint, Playwright tests, and OpenSpec tasks",
+    "Open PipeGravity to check Lint, Playwright tests, and project instructions",
     "Open PipeGravity to save a checkpoint, sync GitHub, or publish live"
   ]
 }

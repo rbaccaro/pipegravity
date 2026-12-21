@@ -390,7 +390,7 @@ export function buildStandbyHtml(targetPort, context = {}) {
   <div class="card">
     <span class="pill">✓ MCP Plugin / CLI Repository</span>
     <h2>${projName}</h2>
-    <p>This repository builds a plugin/CLI rather than a browser web server. Open <strong>Settings (⚙)</strong> in the top left to view OpenSpec tasks, run Lint &amp; Vitest checks, or sync with GitHub.</p>
+    <p>This repository builds a plugin/CLI rather than a browser web server. Open <strong>Settings (⚙)</strong> in the top left to view project instructions (<code>AGENTS.md</code>), run Lint &amp; Vitest checks, or sync with GitHub.</p>
   </div>
   ${buildBridgeClientScript()}
 </body>
@@ -598,7 +598,7 @@ export function buildStandbyHtml(targetPort, context = {}) {
         <strong>🧩 Interactive App</strong>
         <span>Cards, filters &amp; live controls</span>
       </button>
-      <button class="starter-card" type="button" data-starter-prompt="Help me plan my app idea step-by-step in plain English with a simple OpenSpec checklist before we start building.">
+      <button class="starter-card" type="button" data-starter-prompt="Help me plan my app idea step-by-step in plain English and create a clear AGENTS.md before we start building.">
         <strong>📋 Plan My Idea</strong>
         <span>Simple step-by-step feature plan</span>
       </button>

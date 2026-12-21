@@ -58,7 +58,6 @@ const STEP_EXPLANATIONS = {
   fast_check: 'Runs fast static analysis (lint / typecheck) before pushing or deploying.',
   full_verify: 'Runs full test suite and production build to catch regressions locally.',
   e2e_test: 'Verifies critical user flows in a real browser against your local preview.',
-  openspec_validate: 'Validates OpenSpec proposals and domain specs against project rules.',
   git_sync: 'Scans for secrets, commits changes, and syncs your branch to the remote.',
   deploy_stage: 'Deploys your app to an isolated Staging / Preview environment.',
   deploy_stage_fast: 'Fast-deploys incremental changes to your Staging / Preview environment.',
@@ -87,20 +86,12 @@ export function resolvePublishPipeline(snapshot, options = {}) {
   const stack = snapshot?.stack || {};
   const gates = stack.gates || {};
   const git = snapshot?.git || {};
-  const openspec = snapshot?.openspec || {};
   const envDoctor = snapshot?.envDoctor || {};
   const steps = snapshot?.steps || {};
   const cloud = stack.cloud || {};
 
   const primaryCheckStep = gates.fullVerify ? 'full_verify' : gates.fastCheck ? 'fast_check' : '';
   const hasChecks = Boolean(gates.fullVerify || gates.fastCheck || gates.e2eTest);
-  const hasOpenSpecValidate = Boolean(openspec.initialized && openspec.validateCommand);
-  const openTasksCount = Array.isArray(openspec.activeChanges)
-    ? openspec.activeChanges.reduce(
-        (acc, ch) => acc + Math.max(0, (Number(ch.tasksTotal) || 0) - (Number(ch.tasksDone) || 0)),
-        0,
-      )
-    : 0;
 
   const dirtyCount = Number(git.dirtyCount) || 0;
   const aheadCount = Number(git.aheadCount) || 0;
@@ -140,32 +131,19 @@ export function resolvePublishPipeline(snapshot, options = {}) {
       why: getStepWhyText('e2e_test'),
     });
   }
-  if (hasOpenSpecValidate) {
-    preflightSteps.push({
-      id: 'openspec_validate',
-      label: 'Validate Specs',
-      command: sanitizeCommandOrLog(openspec.validateCommand),
-      type: 'optional',
-      status: steps.openspec_validate?.status || 'idle',
-      durationMs: steps.openspec_validate?.durationMs,
-      why: getStepWhyText('openspec_validate'),
-    });
-  }
-
   const stage1 = {
     id: 'preflight',
     number: 1,
     title: 'Preflight & Quality Gate',
     subtitle: 'Verifies code health, tests, and secrets before pushing or deploying.',
-    visible: Boolean(hasChecks || hasOpenSpecValidate || envDoctor.hasExample || openTasksCount > 0),
-    configured: Boolean(hasChecks || hasOpenSpecValidate),
+    visible: Boolean(hasChecks || envDoctor.hasExample),
+    configured: Boolean(hasChecks),
     autoRunnable: Boolean(primaryCheckStep || gates.e2eTest),
     steps: preflightSteps,
     badges: {
       secretSafe: true,
       envHealthy: envDoctor.healthy !== false,
       envMissingCount: Array.isArray(envDoctor.missingKeys) ? envDoctor.missingKeys.length : 0,
-      openTasksCount,
     },
   };
 
