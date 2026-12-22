@@ -442,7 +442,28 @@ function getWorkspaceAutoHeal(ws) {
 }
 
 function getWorkspaceStepsReadOnly(ws) {
-  return { ...(getProjectState(ws).stepHistory || {}) };
+  const raw = getProjectState(ws).stepHistory || {};
+  const session = workspaceSessions.get(ws);
+  const activeRun = session?.currentRun?.status === 'running' ? session.currentRun : null;
+  const activeStep = activeRun?.step || '';
+  const sanitized = {};
+  for (const [key, rec] of Object.entries(raw)) {
+    if (rec && rec.status === 'running') {
+      const isActuallyRunning =
+        Boolean(activeStep) &&
+        (activeStep === key ||
+          (key === 'deploy_stage' && activeStep === 'deploy_stage_fast') ||
+          (key === 'deploy_prod' && activeStep === 'rollback_prod'));
+      if (isActuallyRunning) {
+        sanitized[key] = rec;
+      } else {
+        sanitized[key] = { ...rec, status: 'idle' };
+      }
+    } else {
+      sanitized[key] = rec;
+    }
+  }
+  return sanitized;
 }
 
 function setWorkspaceStepRecord(ws, key, record) {
@@ -2168,17 +2189,6 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
       initialLog;
   }
 
-  session.currentRun = {
-    runId,
-    step: stepName,
-    label: def.label,
-    command: commandStr,
-    status: 'running',
-    startedAt,
-    logTail: initialLog,
-  };
-  setWorkspaceStepRecord(ws, def.recordKey, { status: 'running' });
-
   const extraEnv = {};
   if (def.prodProtected && confirmProd === true) {
     extraEnv.PIPEGRAVITY_CONFIRMED_PROD = '1';
@@ -2198,13 +2208,35 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
   if (stepName === 'git_sync' && commitMessage) {
     extraEnv.GIT_SYNC_MESSAGE = String(commitMessage).trim().slice(0, 200);
   }
+  let targetUrl = '';
+  let targetPort;
   if (stepName === 'stage_e2e' && stack.stageUrl) {
+    targetUrl = stack.stageUrl;
     extraEnv.PLAYWRIGHT_BASE_URL = stack.stageUrl;
     extraEnv.BASE_URL = stack.stageUrl;
   } else if (stepName === 'e2e_test') {
     const port = getEffectiveDevPort(session, stack);
-    extraEnv.PLAYWRIGHT_BASE_URL = `http://localhost:${port}`;
+    targetPort = port;
+    targetUrl = `http://localhost:${port}`;
+    extraEnv.PLAYWRIGHT_BASE_URL = targetUrl;
   }
+
+  if (targetUrl) {
+    initialLog = `${initialLog}[target] PLAYWRIGHT_BASE_URL=${targetUrl}\n`;
+  }
+
+  session.currentRun = {
+    runId,
+    step: stepName,
+    label: def.label,
+    command: commandStr,
+    ...(targetUrl ? { targetUrl } : {}),
+    ...(targetPort ? { targetPort } : {}),
+    status: 'running',
+    startedAt,
+    logTail: initialLog,
+  };
+  setWorkspaceStepRecord(ws, def.recordKey, { status: 'running' });
 
   const child = spawnShellCommand(commandStr, {
     cwd: ws,
