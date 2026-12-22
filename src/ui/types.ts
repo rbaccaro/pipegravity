@@ -241,7 +241,7 @@ export interface EnvDoctorReport {
 }
 
 export interface StepRecord {
-  status: 'running' | 'passed' | 'failed' | 'cancelled';
+  status: 'idle' | 'running' | 'passed' | 'failed' | 'cancelled';
   durationMs?: number;
   finishedAt?: string;
 }
@@ -251,6 +251,8 @@ export interface ActiveRun {
   step: string;
   label: string;
   command: string;
+  targetUrl?: string;
+  targetPort?: number;
   status: 'running' | 'passed' | 'failed' | 'cancelled';
   startedAt: number;
   finishedAt?: number;

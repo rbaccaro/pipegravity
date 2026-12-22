@@ -10,7 +10,9 @@ import {
 } from '../src/server/detector.mjs';
 import {
   diagnoseStepFailure,
+  extractFailureHighlight,
   formatBoundedFailureLog,
+  resolveDefaultStageExpanded,
   resolvePublishPipeline,
   sanitizeCommandOrLog,
 } from '../src/server/publish-pipeline.mjs';
@@ -282,7 +284,7 @@ describe('Part 1.2: PIPEGRAVITY_CONFIRMED_PROD=1 Env Injection (server.mjs)', ()
 });
 
 describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostics', () => {
-  it('resolves stages cleanly across all settings permutations and NEVER includes Production in preReleaseSteps', () => {
+  it('resolves stages in 1:Preflight -> 2:Staging -> 3:Production -> 4:GitHub order, omits git_sync from default preReleaseSteps, and NEVER includes Production', () => {
     // 1. Nothing configured
     const empty = resolvePublishPipeline({
       stack: { gates: {} },
@@ -290,27 +292,53 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
       envDoctor: { healthy: true, missingKeys: [] },
       steps: {},
     });
-    expect(empty.stage1.visible).toBe(false);
-    expect(empty.stage2.configured).toBe(false);
-    expect(empty.stage3.visible).toBe(false);
-    expect(empty.stage4.visible).toBe(false);
-    expect(empty.stage4.autoRunnable).toBe(false);
+    expect(empty.stages.map((s) => `${s.number}:${s.id}`)).toEqual([
+      '1:preflight',
+      '2:staging',
+      '3:production',
+      '4:github',
+    ]);
+    expect(empty.preflight.visible).toBe(false);
+    expect(empty.preflight.required).toBe(true);
+    expect(empty.staging.visible).toBe(false);
+    expect(empty.staging.required).toBe(false);
+    expect(empty.staging.requirementLabel).toBe('Optional');
+    expect(empty.production.visible).toBe(false);
+    expect(empty.production.required).toBe(false);
+    expect(empty.production.autoRunnable).toBe(false);
+    expect(empty.github.visible).toBe(false);
+    expect(empty.github.configured).toBe(false);
+    expect(empty.github.required).toBe(false);
     expect(empty.preReleaseSteps).toEqual([]);
 
-    // 2. GitHub-only (with dirty files)
+    // Local git repo without a configured remote must keep Stage 4 hidden
+    const localOnlyGit = resolvePublishPipeline({
+      stack: { gates: {} },
+      git: { isRepo: true, remoteUrl: '', branch: 'main', dirtyCount: 1 },
+      envDoctor: { healthy: true, missingKeys: [] },
+      steps: {},
+    });
+    expect(localOnlyGit.github.visible).toBe(false);
+    expect(localOnlyGit.github.configured).toBe(false);
+
+    // 2. GitHub-only (with dirty files) — git_sync is NOT auto-queued by default
     const ghOnly = resolvePublishPipeline({
       stack: { gates: {}, githubAccount: 'alice' },
       git: { isRepo: true, remoteUrl: 'https://github.com/acme/app.git', branch: 'main', dirtyCount: 2 },
       envDoctor: { healthy: true, missingKeys: [] },
       steps: {},
     });
-    expect(ghOnly.stage2.configured).toBe(true);
-    expect(ghOnly.stage2.githubAccount).toBe('alice');
-    expect(ghOnly.stage3.visible).toBe(false);
-    expect(ghOnly.stage4.visible).toBe(false);
-    expect(ghOnly.preReleaseSteps).toEqual(['git_sync']);
+    expect(ghOnly.github.number).toBe(4);
+    expect(ghOnly.github.visible).toBe(true);
+    expect(ghOnly.github.configured).toBe(true);
+    expect(ghOnly.github.githubAccount).toBe('alice');
+    expect(ghOnly.github.required).toBe(false);
+    expect(ghOnly.staging.visible).toBe(false);
+    expect(ghOnly.production.visible).toBe(false);
+    expect(ghOnly.preReleaseSteps).toEqual([]);
+    expect(ghOnly.preReleaseSteps).not.toContain('git_sync');
 
-    // 3. GitHub + Staging
+    // 3. GitHub + Staging — Staging is Required before Prod, git_sync NOT auto-queued before Staging
     const ghStage = resolvePublishPipeline({
       stack: {
         gates: { deployStage: 'npm run deploy:stage', stageE2e: 'npm run test:stage' },
@@ -320,64 +348,153 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
       envDoctor: { healthy: true, missingKeys: [] },
       steps: {},
     });
-    expect(ghStage.stage3.visible).toBe(true);
-    expect(ghStage.stage4.visible).toBe(false);
+    expect(ghStage.staging.number).toBe(2);
+    expect(ghStage.staging.visible).toBe(true);
+    expect(ghStage.staging.required).toBe(true);
+    expect(ghStage.staging.requirementLabel).toBe('Required before Prod');
+    expect(ghStage.production.visible).toBe(false);
     expect(ghStage.preReleaseLabel).toBe('Ship to Staging');
-    expect(ghStage.preReleaseSteps).toEqual(['git_sync', 'deploy_stage', 'stage_e2e']);
+    expect(ghStage.preReleaseSteps).toEqual(['deploy_stage', 'stage_e2e']);
+    expect(ghStage.preReleaseSteps).not.toContain('git_sync');
 
-    // 4. GitHub + Prod (no staging)
+    // 4. GitHub + Prod (no staging) — Production flags dirtyOrUnpushed safety warning
     const ghProd = resolvePublishPipeline({
       stack: {
         gates: { deployProd: 'npm run promote:prod -- --confirm-production' },
         prodUrl: 'https://prod.example.com',
       },
-      git: { isRepo: true, remoteUrl: 'https://github.com/acme/app.git', branch: 'main', dirtyCount: 0 },
+      git: { isRepo: true, remoteUrl: 'https://github.com/acme/app.git', branch: 'main', dirtyCount: 1 },
       envDoctor: { healthy: true, missingKeys: [] },
       steps: {},
     });
-    expect(ghProd.stage3.visible).toBe(false);
-    expect(ghProd.stage4.visible).toBe(true);
-    expect(ghProd.stage4.autoRunnable).toBe(false);
+    expect(ghProd.staging.visible).toBe(false);
+    expect(ghProd.staging.required).toBe(false);
+    expect(ghProd.production.number).toBe(3);
+    expect(ghProd.production.visible).toBe(true);
+    expect(ghProd.production.required).toBe(false);
+    expect(ghProd.production.dirtyOrUnpushed).toBe(true);
+    expect(ghProd.production.autoRunnable).toBe(false);
     expect(ghProd.preReleaseSteps).not.toContain('deploy_prod');
 
-    // 5. Full Preflight + GitHub + Staging (with fast toggle) + Prod
-    const full = resolvePublishPipeline(
-      {
-        stack: {
-          gates: {
-            fullVerify: 'npm run verify',
-            e2eTest: 'npm run test:e2e',
-            deployStage: 'npm run deploy:stage',
-            deployStageFast: 'npm run deploy:stage:fast',
-            stageE2e: 'npm run test:stage',
-            deployProd: 'npm run promote:prod -- --confirm-production',
-            rollbackProd: 'npm run rollback:prod -- --confirm-production',
-          },
-          stageUrl: 'https://stage.example.com',
-          prodUrl: 'https://prod.example.com',
-          cloud: { gcpAccount: 'dev@acme.io', gcpProjectId: 'acme-prod', gcpRegion: 'us-central1' },
+    // 5. Full Preflight + Staging (with fast toggle) + Prod + GitHub
+    const fullSnapshot = {
+      stack: {
+        gates: {
+          fullVerify: 'npm run verify',
+          e2eTest: 'npm run test:e2e',
+          deployStage: 'npm run deploy:stage',
+          deployStageFast: 'npm run deploy:stage:fast',
+          stageE2e: 'npm run test:stage',
+          deployProd: 'npm run promote:prod -- --confirm-production',
+          rollbackProd: 'npm run rollback:prod -- --confirm-production',
         },
-        git: { isRepo: true, remoteUrl: 'https://github.com/acme/app.git', branch: 'main', dirtyCount: 1 },
-        envDoctor: { healthy: true, missingKeys: [] },
-        steps: { stage_e2e: { status: 'passed' } },
+        stageUrl: 'https://stage.example.com',
+        prodUrl: 'https://prod.example.com',
+        cloud: { gcpAccount: 'dev@acme.io', gcpProjectId: 'acme-prod', gcpRegion: 'us-central1' },
       },
-      { useFastStageDeploy: true },
-    );
-    expect(full.stage1.configured).toBe(true);
-    expect(full.stage3.hasFastToggle).toBe(true);
-    expect(full.stage3.activeDeployStep).toBe('deploy_stage_fast');
-    expect(full.stage4.autoRunnable).toBe(false);
-    expect(full.stage4.stageE2ePassed).toBe(true);
-    expect(full.stage4.cloudIdentityLabel).toBe('dev@acme.io · acme-prod · us-central1');
+      git: { isRepo: true, remoteUrl: 'https://github.com/acme/app.git', branch: 'main', dirtyCount: 1 },
+      envDoctor: { healthy: true, missingKeys: [] },
+      steps: { stage_e2e: { status: 'passed' } },
+    };
+    const full = resolvePublishPipeline(fullSnapshot, { useFastStageDeploy: true });
+    expect(full.preflight.configured).toBe(true);
+    expect(full.staging.hasFastToggle).toBe(true);
+    expect(full.staging.activeDeployStep).toBe('deploy_stage_fast');
+    expect(full.production.autoRunnable).toBe(false);
+    expect(full.production.stageE2ePassed).toBe(true);
+    expect(full.production.cloudIdentityLabel).toBe('dev@acme.io · acme-prod · us-central1');
     expect(full.preReleaseSteps).toEqual([
       'full_verify',
       'e2e_test',
-      'git_sync',
       'deploy_stage_fast',
       'stage_e2e',
     ]);
+    expect(full.preReleaseSteps).not.toContain('git_sync');
     expect(full.preReleaseSteps).not.toContain('deploy_prod');
     expect(full.preReleaseSteps).not.toContain('rollback_prod');
+
+    // Explicit opt-in includeGitSync appends git_sync AFTER Staging verification
+    const fullOptIn = resolvePublishPipeline(fullSnapshot, {
+      useFastStageDeploy: true,
+      includeGitSync: true,
+    });
+    expect(fullOptIn.preReleaseSteps).toEqual([
+      'full_verify',
+      'e2e_test',
+      'deploy_stage_fast',
+      'stage_e2e',
+      'git_sync',
+    ]);
+
+    // 6. Default collapsed/expanded behavior: all stages start closed by default
+    const expInitial = resolveDefaultStageExpanded(full);
+    expect(expInitial).toEqual({
+      preflight: false,
+      staging: false,
+      production: false,
+      github: false,
+    });
+
+    // Even when a stage has failed or is running, stages stay closed by default
+    // (live/failed output is surfaced in the single bottom log console)
+    const afterPreflight = resolvePublishPipeline({
+      ...fullSnapshot,
+      steps: {
+        full_verify: { status: 'passed' },
+        e2e_test: { status: 'passed' },
+        git_sync: { status: 'failed' },
+      },
+    });
+    expect(resolveDefaultStageExpanded(afterPreflight)).toEqual({
+      preflight: false,
+      staging: false,
+      production: false,
+      github: false,
+    });
+
+    // 7. Status-label edge cases:
+    // - GitHub must NOT report 'passed' when stale git_sync passed earlier but repo is now dirty or behind base
+    const staleGithub = resolvePublishPipeline({
+      ...fullSnapshot,
+      git: {
+        isRepo: true,
+        remoteUrl: 'https://github.com/acme/app.git',
+        branch: 'feat/x',
+        dirtyCount: 0,
+        aheadCount: 0,
+        behindCount: 0,
+        baseBehindCount: 2,
+      },
+      steps: { git_sync: { status: 'passed' } },
+    });
+    expect(staleGithub.github.status).toBe('optional');
+
+    const dirtyGithub = resolvePublishPipeline({
+      ...fullSnapshot,
+      git: {
+        isRepo: true,
+        remoteUrl: 'https://github.com/acme/app.git',
+        branch: 'feat/x',
+        dirtyCount: 2,
+      },
+      steps: { git_sync: { status: 'passed' } },
+    });
+    expect(dirtyGithub.github.status).toBe('optional');
+
+    // - Cancelled steps report 'cancelled' (rendered as Stopped), idle never reports 'failed' or 'running'
+    const cancelledSnap = resolvePublishPipeline({
+      ...fullSnapshot,
+      steps: {
+        full_verify: { status: 'cancelled' },
+        deploy_stage: { status: 'idle' },
+        deploy_prod: { status: 'cancelled' },
+        git_sync: { status: 'cancelled' },
+      },
+    });
+    expect(cancelledSnap.preflight.status).toBe('cancelled');
+    expect(cancelledSnap.staging.status).toBe('pending');
+    expect(cancelledSnap.production.status).toBe('cancelled');
+    expect(cancelledSnap.github.status).toBe('cancelled');
   });
 
   it('diagnoses high-frequency failures agnostically without ever leaking secrets', () => {
@@ -433,5 +550,166 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
     expect(bounded).toContain('... [middle output omitted] ...');
     expect(bounded).toContain(tailMarker);
     expect(bounded.length).toBeLessThan(6100);
+  });
+
+  it('extracts concise failure highlights for Playwright assertions, HTTP mismatches, webServer timeouts, and redacts secrets', () => {
+    // 1. Playwright two-line Expected / Received HTTP status mismatch
+    const pwHttpLog = [
+      '$ npx playwright test',
+      '[target] PLAYWRIGHT_BASE_URL=http://localhost:4173',
+      'Running 4 tests using 2 workers',
+      '  1) [chromium] › tests/e2e/api.spec.ts:14:5 › returns 200 on health endpoint',
+      '    Error: expect(received).toBe(expected)',
+      '    Expected: 200',
+      '    Received: 403',
+      '    1 failed',
+    ].join('\n');
+    const pwDiag = diagnoseStepFailure(pwHttpLog, {
+      step: 'e2e_test',
+      targetUrl: 'http://localhost:4173',
+    });
+    expect(pwDiag.category).toBe('e2e_failed');
+    expect(pwDiag.explanation).toContain('http://localhost:4173');
+    expect(pwDiag.highlight).toContain('1) [chromium] › tests/e2e/api.spec.ts:14:5');
+    expect(pwDiag.highlight).toContain('Expected: 200 · Received: 403');
+
+    // 2. Inline Expected 200, received 403
+    const inlineHighlight = extractFailureHighlight(
+      '✘ 1 [chromium] › home.spec.ts:5:1 › loads dashboard\nError: Expected 200, received 403',
+    );
+    expect(inlineHighlight).toContain('home.spec.ts:5:1');
+    expect(inlineHighlight).toContain('Expected 200, received 403');
+
+    // 3. Timed out waiting for webServer
+    const timeoutDiag = diagnoseStepFailure(
+      'Error: Timed out waiting 60000ms from config.webServer.\nCommand failed with exit code 1',
+      { step: 'e2e_test', targetUrl: 'http://localhost:5173' },
+    );
+    expect(timeoutDiag.category).toBe('server_unreachable');
+    expect(timeoutDiag.explanation).toContain('http://localhost:5173');
+    expect(timeoutDiag.highlight).toContain('Timed out waiting 60000ms from config.webServer.');
+
+    // 4. Secret redaction inside extracted highlight
+    const fakeKey = 'sk-proj-' + '1234567890abcdefghijklmnopqrstuvwxyz';
+    const safeHighlight = extractFailureHighlight(`Error: API call failed with ${fakeKey}`);
+    expect(safeHighlight).not.toContain(fakeKey);
+    expect(safeHighlight).toContain('[REDACTED_SECRET]');
+  });
+
+  it('captures redacted command, targetUrl/targetPort, and non-empty failure log on a simulated failing e2e_test run', async () => {
+    const ws = makeTempDir('pg-e2e-fail-');
+    const stateDir = makeTempDir('pg-e2e-state-');
+    writeFile(ws, 'index.html', '<h1>E2E Fail Test</h1>');
+    writeFile(
+      ws,
+      'scripts/fake-e2e.mjs',
+      [
+        "console.log('Running 2 tests using 1 worker');",
+        "console.error('  1) [chromium] › smoke.spec.ts:8:3 › serves homepage with HTTP 200');",
+        "console.error('    Expected: 200');",
+        "console.error('    Received: 403');",
+        "console.error('    Target seen: ' + (process.env.PLAYWRIGHT_BASE_URL || 'unset'));",
+        'process.exit(1);',
+      ].join('\n'),
+    );
+    writeFile(
+      ws,
+      '.pipegravity.json',
+      JSON.stringify({
+        devPort: 4321,
+        gates: {
+          e2eTest: 'node scripts/fake-e2e.mjs',
+        },
+      }),
+    );
+
+    const proc: ChildProcessWithoutNullStreams = spawn(
+      process.execPath,
+      [path.resolve('mcp/server.mjs')],
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, PLUGIN_DATA: stateDir },
+      },
+    );
+    let nextId = 1;
+    let buf = '';
+    const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+    proc.stdout.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      for (;;) {
+        const idx = buf.indexOf('\n');
+        if (idx === -1) break;
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (typeof msg.id === 'number' && pending.has(msg.id)) {
+            const p = pending.get(msg.id)!;
+            pending.delete(msg.id);
+            if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+            else p.resolve(msg.result);
+          }
+        } catch {
+          // ignore non-json noise
+        }
+      }
+    });
+    const request = (method: string, params?: Record<string, unknown>) =>
+      new Promise<any>((resolve, reject) => {
+        const id = nextId++;
+        pending.set(id, { resolve, reject });
+        proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params: params || {} })}\n`);
+      });
+
+    try {
+      await request('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'vitest', version: '1.0' },
+      });
+
+      await request('tools/call', {
+        name: 'app_run_step',
+        arguments: { workspacePath: ws, step: 'e2e_test' },
+      });
+
+      let failedRun: any = null;
+      for (let i = 0; i < 40; i += 1) {
+        const st = await request('tools/call', {
+          name: 'app_get_status',
+          arguments: { workspacePath: ws, passive: true },
+        });
+        const run = st?.structuredContent?.currentRun;
+        if (run && run.step === 'e2e_test' && run.status !== 'running') {
+          failedRun = run;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+
+      expect(failedRun).toBeTruthy();
+      expect(failedRun.status).toBe('failed');
+      expect(failedRun.exitCode).toBe(1);
+      expect(failedRun.command).toBe('node scripts/fake-e2e.mjs');
+      expect(failedRun.targetUrl).toBe('http://localhost:4321');
+      expect(failedRun.targetPort).toBe(4321);
+      expect(failedRun.logTail).toContain('[target] PLAYWRIGHT_BASE_URL=http://localhost:4321');
+      expect(failedRun.logTail).toContain('Target seen: http://localhost:4321');
+      expect(failedRun.logTail).toContain('Expected: 200');
+      expect(failedRun.logTail).toContain('Received: 403');
+
+      const diag = diagnoseStepFailure(failedRun.logTail, {
+        step: failedRun.step,
+        command: failedRun.command,
+        targetUrl: failedRun.targetUrl,
+      });
+      expect(diag.category).toBe('e2e_failed');
+      expect(diag.highlight).toContain('1) [chromium] › smoke.spec.ts:8:3');
+      expect(diag.highlight).toContain('Expected: 200 · Received: 403');
+    } finally {
+      proc.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 80));
+    }
   });
 });

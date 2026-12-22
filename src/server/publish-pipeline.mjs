@@ -76,11 +76,36 @@ export function getStepWhyText(stepName) {
 }
 
 /**
+ * Computes a normalized stage-level status (`running` | `failed` | `passed` | `pending` | `optional`)
+ * from a stage's step list and required flag.
+ *
+ * @param {Array<{ status?: string }>} stepList
+ * @param {boolean} isRequired
+ * @returns {'running' | 'failed' | 'passed' | 'pending' | 'optional'}
+ */
+function computeStageStatus(stepList, isRequired) {
+  if (stepList.some((s) => s.status === 'running')) return 'running';
+  if (stepList.some((s) => s.status === 'failed')) return 'failed';
+  if (stepList.length > 0 && stepList.every((s) => s.status === 'passed')) return 'passed';
+  if (stepList.some((s) => s.status === 'cancelled')) return 'cancelled';
+  return isRequired ? 'pending' : 'optional';
+}
+
+/**
  * Dynamically resolves the 4-stage Release Pipeline and the guided Pre-Release step queue
- * strictly from the active workspace snapshot. Production is NEVER included in `preReleaseSteps`.
+ * strictly from the active workspace snapshot.
+ *
+ * Stage order:
+ *   1. `preflight`  — Required
+ *   2. `staging`    — Required before Production when Staging is configured; Optional otherwise
+ *   3. `production` — Optional per session (strictly manual 2-step confirmation)
+ *   4. `github`     — Optional (placed last so solo iteration is never blocked by VCS friction)
+ *
+ * `preReleaseSteps` ("Ship to Staging" / "Run Pre-Release") NEVER auto-pushes to GitHub by default
+ * (opt-in via `options.includeGitSync: true`) and NEVER includes Production deploy or rollback.
  *
  * @param {any} snapshot
- * @param {{ useFastStageDeploy?: boolean }} [options]
+ * @param {{ useFastStageDeploy?: boolean, includeGitSync?: boolean }} [options]
  */
 export function resolvePublishPipeline(snapshot, options = {}) {
   const stack = snapshot?.stack || {};
@@ -107,7 +132,7 @@ export function resolvePublishPipeline(snapshot, options = {}) {
   if (cloud.gcpRegion) cloudIdentityParts.push(cloud.gcpRegion);
   const cloudIdentityLabel = cloudIdentityParts.join(' · ');
 
-  // Stage 1 — Preflight & Quality Gate
+  // Stage 1 — Preflight & Quality Gate (Always Required)
   const preflightSteps = [];
   if (primaryCheckStep) {
     preflightSteps.push({
@@ -131,14 +156,17 @@ export function resolvePublishPipeline(snapshot, options = {}) {
       why: getStepWhyText('e2e_test'),
     });
   }
-  const stage1 = {
+  const preflight = {
     id: 'preflight',
     number: 1,
     title: 'Preflight & Quality Gate',
     subtitle: 'Verifies code health, tests, and secrets before pushing or deploying.',
     visible: Boolean(hasChecks || envDoctor.hasExample),
     configured: Boolean(hasChecks),
+    required: true,
+    requirementLabel: 'Required',
     autoRunnable: Boolean(primaryCheckStep || gates.e2eTest),
+    status: computeStageStatus(preflightSteps, true),
     steps: preflightSteps,
     badges: {
       secretSafe: true,
@@ -147,36 +175,7 @@ export function resolvePublishPipeline(snapshot, options = {}) {
     },
   };
 
-  // Stage 2 — GitHub Upload & Sync
-  const hostType = git.remoteHostType || (git.remoteUrl ? 'github' : 'none');
-  const stage2 = {
-    id: 'github',
-    number: 2,
-    title:
-      hostType === 'gitlab'
-        ? 'GitLab Upload & Sync'
-        : hostType === 'bitbucket'
-          ? 'Bitbucket Upload & Sync'
-          : hostType === 'generic'
-            ? 'Git Remote Sync'
-            : 'GitHub Upload & Sync',
-    subtitle: 'Keeps your branch backed up and ready for review or deployment.',
-    visible: true,
-    configured: Boolean(git.isRepo && git.remoteUrl),
-    initialized: Boolean(git.isRepo),
-    autoRunnable: Boolean(git.isRepo && git.remoteUrl && dirtyOrUnpushed),
-    hostType,
-    branch: git.branch || '',
-    defaultBranch: stack.baseBranch || git.defaultBranch || 'main',
-    dirtyCount,
-    aheadCount,
-    behindCount,
-    dirtyOrUnpushed,
-    githubAccount: stack.githubAccount || git.ghLogin || '',
-    status: steps.git_sync?.status || (git.isRepo && git.remoteUrl && !dirtyOrUnpushed ? 'passed' : 'idle'),
-  };
-
-  // Stage 3 — Staging Deployment & Live Verification
+  // Stage 2 — Staging Deployment & Live Verification (Required before Prod when configured; Optional otherwise)
   const activeStageDeployStep =
     options.useFastStageDeploy && gates.deployStageFast
       ? 'deploy_stage_fast'
@@ -211,14 +210,17 @@ export function resolvePublishPipeline(snapshot, options = {}) {
     });
   }
 
-  const stage3 = {
+  const staging = {
     id: 'staging',
-    number: 3,
+    number: 2,
     title: 'Staging Deployment & Live Verification',
     subtitle: 'Deploys to an isolated preview environment and verifies it live before Production.',
     visible: hasStage,
     configured: hasStage,
+    required: hasStage,
+    requirementLabel: hasStage ? 'Required before Prod' : 'Optional',
     autoRunnable: Boolean(activeStageDeployStep || gates.stageE2e),
+    status: computeStageStatus(stagingSteps, hasStage),
     hasFastToggle: Boolean(gates.deployStage && gates.deployStageFast),
     activeDeployStep: activeStageDeployStep,
     stageUrl: stack.stageUrl || '',
@@ -230,21 +232,34 @@ export function resolvePublishPipeline(snapshot, options = {}) {
     e2ePassed: Boolean(steps.stage_e2e?.status === 'passed'),
   };
 
-  // Stage 4 — Production Deployment & Guarded Rollback (STRICTLY MANUAL)
-  const stage4 = {
+  // Stage 3 — Production Deployment & Guarded Rollback (Optional per session; STRICTLY MANUAL)
+  const prodStatus =
+    steps.deploy_prod?.status === 'running' || steps.rollback_prod?.status === 'running'
+      ? 'running'
+      : steps.deploy_prod?.status === 'failed' || steps.rollback_prod?.status === 'failed'
+        ? 'failed'
+        : steps.deploy_prod?.status === 'cancelled' || steps.rollback_prod?.status === 'cancelled'
+          ? 'cancelled'
+          : steps.deploy_prod?.status === 'passed'
+            ? 'passed'
+            : 'optional';
+  const production = {
     id: 'production',
-    number: 4,
+    number: 3,
     title: 'Production Deployment & Guarded Rollback',
     subtitle: 'Manual, 2-step confirmed promotion to your live Production environment.',
     visible: hasProd,
     configured: hasProd,
+    required: false,
+    requirementLabel: 'Optional',
     autoRunnable: false, // NEVER auto-triggered
     requiresManualConfirm: true,
     prodUrl: stack.prodUrl || '',
     deployCommand: sanitizeCommandOrLog(gates.deployProd || ''),
     rollbackCommand: sanitizeCommandOrLog(gates.rollbackProd || ''),
     cloudIdentityLabel,
-    status: steps.deploy_prod?.status || 'idle',
+    dirtyOrUnpushed: Boolean(git.isRepo && dirtyOrUnpushed),
+    status: prodStatus,
     stageE2ePassed: Boolean(steps.stage_e2e?.status === 'passed'),
     checksPassed: Boolean(
       steps.full_verify?.status === 'passed' || steps.fast_check?.status === 'passed',
@@ -254,24 +269,180 @@ export function resolvePublishPipeline(snapshot, options = {}) {
     ),
   };
 
+  // Stage 4 — GitHub Upload & Sync (Optional, placed last so solo iteration isn't blocked)
+  const hostType = git.remoteHostType || (git.remoteUrl ? 'github' : 'none');
+  const totalBehind = Math.max(behindCount, Number(git.baseBehindCount) || 0);
+  const githubStatus =
+    steps.git_sync?.status === 'running'
+      ? 'running'
+      : steps.git_sync?.status === 'failed'
+        ? 'failed'
+        : steps.git_sync?.status === 'cancelled'
+          ? 'cancelled'
+          : git.isRepo && git.remoteUrl && !dirtyOrUnpushed && totalBehind === 0
+            ? 'passed'
+            : 'optional';
+  const github = {
+    id: 'github',
+    number: 4,
+    title:
+      hostType === 'gitlab'
+        ? 'GitLab Upload & Sync'
+        : hostType === 'bitbucket'
+          ? 'Bitbucket Upload & Sync'
+          : hostType === 'generic'
+            ? 'Git Remote Sync'
+            : 'GitHub Upload & Sync',
+    subtitle: 'Keeps your branch backed up and ready for review or deployment.',
+    visible: Boolean(git.isRepo && git.remoteUrl),
+    configured: Boolean(git.isRepo && git.remoteUrl),
+    initialized: Boolean(git.isRepo),
+    required: false,
+    requirementLabel: 'Optional',
+    autoRunnable: Boolean(git.isRepo && git.remoteUrl && dirtyOrUnpushed),
+    hostType,
+    branch: git.branch || '',
+    defaultBranch: stack.baseBranch || git.defaultBranch || 'main',
+    dirtyCount,
+    aheadCount,
+    behindCount,
+    dirtyOrUnpushed,
+    githubAccount: stack.githubAccount || git.ghLogin || '',
+    status: githubStatus,
+  };
+
   // Guided Pre-Release Queue ("Ship to Staging" / "Run Pre-Release")
-  // Chains ONLY configured non-production stages and ALWAYS pauses before Stage 4.
+  // Chains ONLY configured local checks + Staging verification by default.
+  // Never silently pushes unverified code to GitHub (opt-in only) and NEVER triggers Production.
   const preReleaseSteps = [];
   if (primaryCheckStep) preReleaseSteps.push(primaryCheckStep);
   if (gates.e2eTest) preReleaseSteps.push('e2e_test');
-  if (git.isRepo && git.remoteUrl && dirtyOrUnpushed) preReleaseSteps.push('git_sync');
   if (activeStageDeployStep) preReleaseSteps.push(activeStageDeployStep);
   if (gates.stageE2e && (activeStageDeployStep || stack.stageUrl)) preReleaseSteps.push('stage_e2e');
+  if (options.includeGitSync === true && git.isRepo && git.remoteUrl && dirtyOrUnpushed) {
+    preReleaseSteps.push('git_sync');
+  }
 
   return {
-    stages: [stage1, stage2, stage3, stage4],
-    stage1,
-    stage2,
-    stage3,
-    stage4,
+    stages: [preflight, staging, production, github],
+    preflight,
+    staging,
+    production,
+    github,
+    stage1: preflight,
+    stage2: staging,
+    stage3: production,
+    stage4: github,
     preReleaseSteps,
     preReleaseLabel: activeStageDeployStep ? 'Ship to Staging' : 'Run Pre-Release',
   };
+}
+
+/**
+ * Computes default collapsed/expanded state for all 4 Publish stages so the narrow
+ * Side Pane stays compact: all stages start closed by default (users open any stage
+ * explicitly via its header toggle, while live/failed logs appear in the bottom console).
+ *
+ * @param {ReturnType<typeof resolvePublishPipeline>} _pipeline
+ * @returns {{ preflight: boolean, staging: boolean, production: boolean, github: boolean }}
+ */
+export function resolveDefaultStageExpanded(_pipeline) {
+  return {
+    preflight: false,
+    staging: false,
+    production: false,
+    github: false,
+  };
+}
+
+/**
+ * Extracts a concise, secret-safe failure summary (1–3 high-signal lines) from a failing
+ * pipeline step's stdout/stderr: first failing Playwright/Vitest test name, HTTP/assertion
+ * mismatch (`Expected: 200 / Received: 403`), webServer timeout, or first Error line.
+ *
+ * @param {string} rawLog
+ * @returns {string}
+ */
+export function extractFailureHighlight(rawLog) {
+  const safeLog = sanitizeCommandOrLog(rawLog || '');
+  if (!safeLog.trim()) return '';
+
+  const lines = safeLog
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(
+      (l) =>
+        l.length > 0 &&
+        !/^\[(?:FAILED|PASSED|CANCELLED)\s*·/.test(l) &&
+        !/^\[target\]\s+/.test(l) &&
+        !/^\$\s+/.test(l) &&
+        !/^Running\s+\d+\s+test/i.test(l),
+    );
+
+  const picked = [];
+  const pushUnique = (line) => {
+    const clean = line.replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    const bounded = clean.length > 180 ? `${clean.slice(0, 177)}...` : clean;
+    if (!picked.includes(bounded)) picked.push(bounded);
+  };
+
+  // 1. First failing Playwright / Vitest / Jest test header
+  const failingTestLine = lines.find(
+    (l) =>
+      /^\d+\)\s+\[[^\]]+\]\s*[›>]/.test(l) ||
+      /^[✘×✕]\s+/.test(l) ||
+      /^FAIL\s+\S+/.test(l),
+  );
+  if (failingTestLine) pushUnique(failingTestLine);
+
+  // 2. WebServer timeout or connection refusal
+  const serverErrLine = lines.find((l) =>
+    /timed out waiting.*webserver|err_connection_refused|econnrefused|net::err_|timeouterror:/i.test(l),
+  );
+  if (serverErrLine) pushUnique(serverErrLine);
+
+  // 3. Expected / Received mismatch (inline or adjacent two-line Playwright/Vitest format)
+  const inlineExpect = lines.find((l) =>
+    /expected\b.*\breceived\b|expected\s+\d{3}.*\b\d{3}\b/i.test(l),
+  );
+  if (inlineExpect) {
+    pushUnique(inlineExpect);
+  } else {
+    const expIdx = lines.findIndex((l) => /^Expected(?:\s+\w+)?:\s*\S+/i.test(l));
+    if (expIdx >= 0) {
+      const recLine = lines
+        .slice(expIdx + 1, expIdx + 4)
+        .find((l) => /^Received(?:\s+\w+)?:\s*\S+/i.test(l));
+      if (recLine) {
+        pushUnique(`${lines[expIdx]} · ${recLine}`);
+      } else {
+        pushUnique(lines[expIdx]);
+      }
+    }
+  }
+
+  // 4. First Error / AssertionError / TypeScript error line if we still have room
+  if (picked.length < 2) {
+    const errLine = lines.find(
+      (l) =>
+        /^(?:Error|AssertionError|TypeError|SyntaxError|ReferenceError):/i.test(l) ||
+        /\berror TS\d{4}:/i.test(l) ||
+        /^Error:\s*expect\(/i.test(l) ||
+        /Timed out \d+ms waiting for expect/i.test(l),
+    );
+    if (errLine) pushUnique(errLine);
+  }
+
+  // 5. Fallback: last meaningful non-separator line
+  if (picked.length === 0) {
+    const fallback = [...lines]
+      .reverse()
+      .find((l) => !/^[-─━=⎯]+$/.test(l) && l.length >= 6);
+    if (fallback) pushUnique(fallback);
+  }
+
+  return picked.slice(0, 3).join('\n');
 }
 
 /**
@@ -279,12 +450,14 @@ export function resolvePublishPipeline(snapshot, options = {}) {
  * and returns a concise, secret-safe plain-English diagnosis + suggested fix.
  *
  * @param {string} rawLog
- * @param {{ step?: string, command?: string }} [context]
- * @returns {{ category: string, title: string, explanation: string, suggestion: string }}
+ * @param {{ step?: string, command?: string, targetUrl?: string }} [context]
+ * @returns {{ category: string, title: string, explanation: string, suggestion: string, highlight: string }}
  */
 export function diagnoseStepFailure(rawLog, context = {}) {
   const safeLog = sanitizeCommandOrLog(rawLog || '');
   const lower = safeLog.toLowerCase();
+  const highlight = extractFailureHighlight(safeLog);
+  const targetNote = context.targetUrl ? ` against ${sanitizeCommandOrLog(context.targetUrl)}` : '';
 
   // 1. Secret scanner block
   if (/secret scanner blocked/i.test(safeLog)) {
@@ -293,6 +466,7 @@ export function diagnoseStepFailure(rawLog, context = {}) {
       title: 'Secret Scanner Blocked Push',
       explanation: 'A sensitive file or live credential token was detected in your workspace changes.',
       suggestion: 'Move secrets into a gitignored `.env` file, remove them from tracked files, and retry.',
+      highlight,
     };
   }
 
@@ -308,10 +482,26 @@ export function diagnoseStepFailure(rawLog, context = {}) {
       title: 'Playwright Browser Binary Missing',
       explanation: 'Playwright could not find the Chromium browser binary required to run E2E tests.',
       suggestion: 'Run `npx playwright install chromium` in your workspace and re-run the step.',
+      highlight,
     };
   }
 
-  // 3. Missing or expired CLI / cloud / GitHub authentication
+  // 3. Preview / WebServer unreachable or timed out
+  if (
+    /timed out waiting.*webserver/i.test(safeLog) ||
+    /err_connection_refused|econnrefused/i.test(safeLog)
+  ) {
+    return {
+      category: 'server_unreachable',
+      title: 'Preview or Test Server Unreachable',
+      explanation: `The test runner could not connect to the target server${targetNote} (timed out or connection refused).`,
+      suggestion:
+        'Start Live Preview or verify your dev/preview server & `PLAYWRIGHT_BASE_URL` port in Settings (⚙) → General.',
+      highlight,
+    };
+  }
+
+  // 4. Missing or expired CLI / cloud / GitHub authentication
   // Note: match uppercase gRPC/GCP `UNAUTHENTICATED` or explicit CLI/API auth errors only —
   // never match lowercase "unauthenticated" inside Playwright/Vitest test titles!
   if (
@@ -326,10 +516,11 @@ export function diagnoseStepFailure(rawLog, context = {}) {
       explanation: 'The CLI tool rejected credentials or your local sign-in token has expired.',
       suggestion:
         'Re-authenticate your account in Settings (⚙) → Hosting or GitHub (never mutates global accounts) and retry.',
+      highlight,
     };
   }
 
-  // 4. Dirty git tree / merge conflict / non-fast-forward push
+  // 5. Dirty git tree / merge conflict / non-fast-forward push
   if (
     /conflict \(|unmerged files|fix conflicts and then commit|would be overwritten by (?:merge|checkout)|working tree is not clean|dirty working tree|non-fast-forward|failed to push some refs|cannot pull with rebase/i.test(
       safeLog,
@@ -340,20 +531,39 @@ export function diagnoseStepFailure(rawLog, context = {}) {
       title: 'Git Working Tree or Branch Conflict',
       explanation: 'Local uncommitted edits or diverging remote commits prevented Git from completing cleanly.',
       suggestion: 'Save a checkpoint in History (↺), sync/rebase your branch, or resolve conflicts in chat.',
+      highlight,
     };
   }
 
-  // 5. Port already in use
+  // 6. Port already in use
   if (/eaddrinuse|address already in use/i.test(safeLog)) {
     return {
       category: 'port_in_use',
       title: 'Local Port Already in Use',
       explanation: 'Another running process is already listening on the configured local port.',
       suggestion: 'Stop the conflicting server or change the Preview Port in Settings (⚙) → General.',
+      highlight,
     };
   }
 
-  // 6. Lint / TypeScript / Test assertion failures
+  // 7. Playwright / E2E Test Assertion Failure
+  if (
+    /\d+\)\s+\[[^\]]+\]\s*[›>]/.test(safeLog) ||
+    /[✘×]\s+\d+\s+/.test(safeLog) ||
+    /Error:\s*expect\(/i.test(safeLog) ||
+    /Timed out \d+ms waiting for expect/i.test(safeLog) ||
+    (/Expected(?:\s+\w+)?:\s*\S+/i.test(safeLog) && /Received(?:\s+\w+)?:\s*\S+/i.test(safeLog))
+  ) {
+    return {
+      category: 'e2e_failed',
+      title: 'E2E Test Assertion Failed',
+      explanation: `One or more browser test assertions failed${targetNote}.`,
+      suggestion: 'Review the extracted failure summary below or click "Fix in Chat" to fix the root cause.',
+      highlight,
+    };
+  }
+
+  // 8. Lint / TypeScript / Unit Test assertion failures
   if (
     /\berror ts\d{4}:/i.test(safeLog) ||
     /\bassertionerror\b/i.test(safeLog) ||
@@ -366,15 +576,17 @@ export function diagnoseStepFailure(rawLog, context = {}) {
       title: 'Code Check or Test Failed',
       explanation: 'One or more lint, typecheck, or automated test assertions did not pass.',
       suggestion: 'Inspect the highlighted lines below or click "Fix in Chat" to resolve the root cause.',
+      highlight,
     };
   }
 
-  // 7. Generic fallback
+  // 9. Generic fallback
   const stepLabel = context.step ? `Step \`${context.step}\`` : 'This pipeline step';
   return {
     category: 'command_failed',
     title: 'Pipeline Step Exited with Error',
-    explanation: `${stepLabel} exited with a non-zero status code.`,
+    explanation: `${stepLabel} exited with a non-zero status code${targetNote}.`,
     suggestion: 'Review the sanitized log tail below or click "Fix in Chat" for guided troubleshooting.',
+    highlight,
   };
 }
