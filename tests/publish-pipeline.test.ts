@@ -8,6 +8,7 @@ import {
   detectProductionConfirmationFlag,
   detectWorkspaceStack,
 } from '../src/server/detector.mjs';
+import { isTransientGcloudError } from '../src/server/cloud-integrations.mjs';
 import {
   diagnoseStepFailure,
   extractFailureHighlight,
@@ -711,5 +712,36 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
       proc.kill('SIGTERM');
       await new Promise((r) => setTimeout(r, 80));
     }
+  });
+
+  it('classifies transient cutover/network flakes distinctly from assertion failures and detects transient gcloud errors + .gcloudignore', () => {
+    const cutover = diagnoseStepFailure(
+      '[CUTOVER_TIMEOUT] Readiness check timed out for https://stage.example.com after 30.1s (HTTP 503)',
+      { step: 'stage_e2e', targetUrl: 'https://stage.example.com' },
+    );
+    expect(cutover.category).toBe('transient_network');
+    expect(cutover.suggestion).toContain('Re-run');
+
+    const badGateway = diagnoseStepFailure('Error: page.goto failed with HTTP 502 Bad Gateway', {
+      step: 'stage_e2e',
+      targetUrl: 'https://stage.example.com',
+    });
+    expect(badGateway.category).toBe('transient_network');
+
+    const resetErr = diagnoseStepFailure('fetch failed: read ECONNRESET');
+    expect(resetErr.category).toBe('transient_network');
+
+    // gcloud transient retry classifier
+    expect(isTransientGcloudError('ERROR: (gcloud) UNAVAILABLE: DNS lookup failed (EAI_AGAIN)')).toBe(true);
+    expect(isTransientGcloudError('socket hang up')).toBe(true);
+    expect(isTransientGcloudError('PERMISSION_DENIED: caller does not have permission')).toBe(false);
+    expect(isTransientGcloudError('Reauthentication failed. Invalid grant.')).toBe(false);
+
+    // hasGcloudIgnore detection
+    const withoutIgnore = makeTempDir('pg-no-gi-');
+    writeFile(withoutIgnore, 'index.html', '<h1>Hi</h1>');
+    expect(detectWorkspaceStack(withoutIgnore).hasGcloudIgnore).toBe(false);
+    writeFile(withoutIgnore, '.gcloudignore', '.git/\ntest-results/\n');
+    expect(detectWorkspaceStack(withoutIgnore).hasGcloudIgnore).toBe(true);
   });
 });

@@ -180,7 +180,14 @@ function isGcloudMissingOutput(errCode, stderr = '') {
   return false;
 }
 
-function runGcloudAsync(args, { extraEnv = {}, timeoutMs = 15000, gcloudBin = 'gcloud' } = {}) {
+export function isTransientGcloudError(stderr = '', stdout = '') {
+  const combined = `${String(stderr || '')}\n${String(stdout || '')}`;
+  return /\b(?:ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UNAVAILABLE|DEADLINE_EXCEEDED|socket hang up|temporary failure in name resolution|connection reset by peer|SSL: UNEXPECTED_EOF_WHILE_READING)\b/i.test(
+    combined,
+  );
+}
+
+function runGcloudAsyncOnce(args, { extraEnv = {}, timeoutMs = 15000, gcloudBin = 'gcloud' } = {}) {
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
@@ -248,6 +255,68 @@ function runGcloudAsync(args, { extraEnv = {}, timeoutMs = 15000, gcloudBin = 'g
   });
 }
 
+async function runGcloudAsync(
+  args,
+  { extraEnv = {}, timeoutMs = 15000, gcloudBin = 'gcloud', allowRetry = false } = {},
+) {
+  const first = await runGcloudAsyncOnce(args, { extraEnv, timeoutMs, gcloudBin });
+  if (
+    first.ok ||
+    !allowRetry ||
+    first.notInstalled ||
+    first.timedOut ||
+    !isTransientGcloudError(first.stderr, first.stdout)
+  ) {
+    return first;
+  }
+  const jitterMs = 800 + Math.floor(Math.random() * 400);
+  await new Promise((r) => setTimeout(r, jitterMs));
+  return runGcloudAsyncOnce(args, { extraEnv, timeoutMs, gcloudBin });
+}
+
+/**
+ * Reads the currently deployed immutable container image for a Cloud Run service so
+ * Production promotions can reuse Staging's already-built image without rebuilding.
+ * Returns `''` gracefully on missing CLI, permissions error, or timeout.
+ */
+export async function describeCloudRunServiceImage({
+  service = '',
+  projectId = '',
+  region = '',
+  account = '',
+  gcloudBin = 'gcloud',
+  timeoutMs = 8000,
+} = {}) {
+  const cleanService = String(service || '').trim();
+  const cleanProject = String(projectId || '').trim();
+  const cleanRegion = String(region || '').trim();
+  const cleanAccount = String(account || '').trim();
+  if (!cleanService || !/^[a-z0-9][a-z0-9-]{0,62}$/i.test(cleanService)) return '';
+  const args = [
+    'run',
+    'services',
+    'describe',
+    cleanService,
+    '--platform=managed',
+    '--format=value(spec.template.spec.containers[0].image)',
+    '--quiet',
+  ];
+  if (cleanProject) args.push(`--project=${cleanProject}`);
+  if (cleanRegion) args.push(`--region=${cleanRegion}`);
+  if (cleanAccount && VALID_GCP_EMAIL_RE.test(cleanAccount)) {
+    args.push(`--account=${cleanAccount}`);
+  }
+  const extraEnv = buildCloudStepEnv({
+    gcpAccount: cleanAccount,
+    gcpProjectId: cleanProject,
+    gcpRegion: cleanRegion,
+  });
+  const res = await runGcloudAsync(args, { extraEnv, timeoutMs, gcloudBin, allowRetry: true });
+  if (!res.ok) return '';
+  const image = String(res.stdout || '').trim().split(/\r?\n/)[0]?.trim() || '';
+  return /^[A-Za-z0-9./:@_-]+$/.test(image) ? image : '';
+}
+
 /**
  * Lists all locally credentialed `gcloud` accounts without mutating global active account.
  */
@@ -255,6 +324,7 @@ export async function listGcloudAccounts({ gcloudBin = 'gcloud' } = {}) {
   const res = await runGcloudAsync(['auth', 'list', '--format=json', '--quiet'], {
     timeoutMs: 12000,
     gcloudBin,
+    allowRetry: true,
   });
   if (res.notInstalled) {
     return {
@@ -313,6 +383,7 @@ export async function listGcloudProjects(account, { gcloudBin = 'gcloud' } = {})
       extraEnv: { CLOUDSDK_CORE_ACCOUNT: cleanAccount },
       timeoutMs: 20000,
       gcloudBin,
+      allowRetry: true,
     },
   );
 
@@ -1614,21 +1685,25 @@ export async function listGcloudProjectResources({
       extraEnv,
       timeoutMs: probeTimeout,
       gcloudBin,
+      allowRetry: true,
     }),
     runGcloudAsync(['run', 'jobs', 'list', ...baseFlags], {
       extraEnv,
       timeoutMs: probeTimeout,
       gcloudBin,
+      allowRetry: true,
     }),
     runGcloudAsync(['sql', 'instances', 'list', ...baseFlags], {
       extraEnv,
       timeoutMs: probeTimeout,
       gcloudBin,
+      allowRetry: true,
     }),
     runGcloudAsync(['firestore', 'databases', 'list', ...baseFlags], {
       extraEnv,
       timeoutMs: probeTimeout,
       gcloudBin,
+      allowRetry: true,
     }),
   ];
 

@@ -1747,6 +1747,12 @@ function renderRunConsoleBlock(run: NonNullable<PipeGravitySnapshot['currentRun'
           ? 'warning'
           : '';
   const durationText = formatDuration((run.finishedAt || Date.now()) - run.startedAt);
+  const phaseTimingText =
+    run.phases &&
+    typeof run.phases.readinessMs === 'number' &&
+    typeof run.phases.commandMs === 'number'
+      ? `ready ${formatDuration(run.phases.readinessMs)} · run ${formatDuration(run.phases.commandMs)}`
+      : '';
   const whyText = getStepWhyText(run.step);
 
   // Target context badges (never print secret values)
@@ -1801,15 +1807,20 @@ function renderRunConsoleBlock(run: NonNullable<PipeGravitySnapshot['currentRun'
   return `
     <details class="pg-console pg-step-accordion" ${defaultOpen ? 'open' : ''}>
       <summary class="pg-console-head" aria-expanded="${defaultOpen ? 'true' : 'false'}">
-        <span id="console-title" style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
-          <span class="pg-badge ${statusCls}" style="font-size:10.5px;">${statusIcon} ${escapeHtml(run.status === 'passed' ? 'Passed' : run.status === 'failed' ? 'Failed' : run.status === 'running' ? 'Running' : 'Stopped')}</span>
+        <span id="console-title" style="display:inline-flex;align-items:center;gap:6px;flex:1 1 140px;min-width:0;">
+          <span class="pg-badge ${statusCls}" style="font-size:10.5px;flex-shrink:0;">${statusIcon} ${escapeHtml(run.status === 'passed' ? 'Passed' : run.status === 'failed' ? 'Failed' : run.status === 'running' ? 'Running' : 'Stopped')}</span>
           <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(run.label)}</strong>
         </span>
-        <div class="pg-actions-row" style="flex-shrink:0;">
-          <span id="console-timer" class="pg-badge" role="status" aria-live="polite">${durationText}</span>
+        <div class="pg-actions-row" style="flex-shrink:0;flex-wrap:wrap;gap:5px;">
+          <span id="console-timer" class="pg-badge" role="status" aria-live="polite" ${phaseTimingText ? `title="${escapeHtml(phaseTimingText)}"` : ''}>${escapeHtml(phaseTimingText || durationText)}</span>
           ${
             run.status === 'running'
               ? `<button id="btn-stop-run" class="pg-pill-btn danger-soft" type="button">Stop</button>`
+              : ''
+          }
+          ${
+            run.status === 'failed'
+              ? `<button id="btn-rerun-step" class="pg-pill-btn" type="button" title="Re-run ${escapeHtml(run.label)}">${ICONS.reload} Re-run</button>`
               : ''
           }
           ${
@@ -1880,6 +1891,19 @@ function bindRunConsoleListeners(rootEl: HTMLElement) {
     if (res.structuredContent) {
       applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
     }
+  });
+  rootEl.querySelector('#btn-rerun-step')?.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const r = snapshot?.currentRun;
+    if (!r) return;
+    if (r.step === 'deploy_prod' || r.step === 'rollback_prod') {
+      pendingProdAction = r.step;
+      publishStageOverrides.production = true;
+      setPublishPopoverOpen(true);
+      return;
+    }
+    void triggerStep(r.step, false);
   });
   rootEl.querySelector('#btn-hide-log')?.addEventListener('click', (ev) => {
     ev.preventDefault();
@@ -5241,7 +5265,20 @@ function renderSettingsDrawer() {
       newGcpProjectIdDraft = suggestGcpProjectId(s.projectName);
     }
 
+    const usesCloudRunSource =
+      /gcloud\s+run\s+deploy\b[^\n]*--source\b/i.test(`${draft.deployStage || ''}\n${draft.deployProd || ''}`);
+    const showGcloudIgnoreHint = usesCloudRunSource && s.hasGcloudIgnore === false;
+
     body.innerHTML = `
+      ${
+        showGcloudIgnoreHint
+          ? `<div class="pg-pub-preview-gate" role="status" style="padding:8px 10px;gap:5px;">
+               <div style="font-size:11.5px;font-weight:600;color:var(--pg-warning);">Tip: Add a <code>.gcloudignore</code> file</div>
+               <div class="pg-subtitle" style="font-size:11px;">Cloud Run <code>--source .</code> uploads are faster and smaller when <code>.git</code>, <code>test-results</code>, <code>playwright-report</code>, and caches are excluded.</div>
+               <button id="btn-create-gcloudignore" class="pg-btn" style="align-self:flex-start;height:24px;padding:0 8px;font-size:11px;" type="button">Create .gcloudignore</button>
+             </div>`
+          : ''
+      }
       ${
         draft.prodUrl || draft.stageUrl || draft.prodService || draft.stageService
           ? `
@@ -5901,6 +5938,13 @@ function renderSettingsDrawer() {
       });
     });
 
+    document.getElementById('btn-create-gcloudignore')?.addEventListener('click', async () => {
+      const res = await callAppTool('app_create_gcloudignore');
+      if (res.structuredContent) {
+        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+        showToast('Created .gcloudignore!');
+      }
+    });
     document.getElementById('btn-hosting-open-publish')?.addEventListener('click', () => {
       openDrawer(null);
       setPublishPopoverOpen(true);

@@ -1735,11 +1735,19 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
     ecosystem.cloud.gcloud.projectId = resolvedCloud.gcpProjectId;
   }
 
+  let hasGcloudIgnore = false;
+  try {
+    hasGcloudIgnore = fs.existsSync(path.join(workspaceDir, '.gcloudignore'));
+  } catch {
+    hasGcloudIgnore = false;
+  }
+
   return {
     projectName,
     framework,
     packageManager: pm || framework,
     hasConfigFile: Boolean(readProjectConfigFile(workspaceDir)),
+    hasGcloudIgnore,
     configFilePath: path.join(workspaceDir, CONFIG_FILENAME),
     devCommand,
     devPort,

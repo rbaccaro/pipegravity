@@ -161,6 +161,7 @@ export interface DetectedStack {
   framework: string;
   packageManager: string;
   hasConfigFile: boolean;
+  hasGcloudIgnore?: boolean;
   configFilePath?: string;
   configFileUri?: string;
   devCommand: string;
@@ -258,6 +259,10 @@ export interface ActiveRun {
   finishedAt?: number;
   exitCode?: number | null;
   logTail: string;
+  phases?: {
+    readinessMs?: number;
+    commandMs?: number;
+  };
 }
 
 export interface DiagnosticEntry {
