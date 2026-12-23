@@ -501,6 +501,25 @@ export function diagnoseStepFailure(rawLog, context = {}) {
     };
   }
 
+  // 3b. Transient cutover / network / DNS flake (distinct from real app assertions)
+  if (
+    /\[cutover_timeout\]/i.test(safeLog) ||
+    /readiness check timed out/i.test(safeLog) ||
+    /\b(?:econnreset|enotfound|etimedout|eai_again|socket hang up|net::err_network_changed|net::err_connection_reset|net::err_connection_closed)\b/i.test(
+      safeLog,
+    ) ||
+    /\b(?:http|status(?:\s+code)?)\s*(?:502|503|504)\b/i.test(safeLog) ||
+    /\breceived:\s*(?:502|503|504)\b/i.test(safeLog)
+  ) {
+    return {
+      category: 'transient_network',
+      title: 'Transient Cutover or Network Flake',
+      explanation: `The target${targetNote} returned a temporary gateway/network error (502/503/504, reset, or DNS timeout) instead of a clear app assertion failure.`,
+      suggestion: 'Wait a few seconds for cold start or revision cutover to settle, then click "Re-run".',
+      highlight,
+    };
+  }
+
   // 4. Missing or expired CLI / cloud / GitHub authentication
   // Note: match uppercase gRPC/GCP `UNAUTHENTICATED` or explicit CLI/API auth errors only —
   // never match lowercase "unauthenticated" inside Playwright/Vitest test titles!

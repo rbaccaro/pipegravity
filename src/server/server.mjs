@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: Apache-2.0
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   loadProjectState,
@@ -33,6 +37,7 @@ import {
 import {
   buildCloudStepEnv,
   cancelGcloudLogin,
+  describeCloudRunServiceImage,
   createGcloudProject,
   getGcloudLoginStatus,
   listGcloudAccounts,
@@ -937,6 +942,19 @@ const TOOLS = [
     name: 'app_cancel_run',
     title: 'Stop Running Step',
     description: 'Terminate the active subprocess.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_create_gcloudignore',
+    title: 'Create .gcloudignore',
+    description: 'Creates a recommended .gcloudignore file if one does not already exist.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2193,6 +2211,13 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
   if (def.prodProtected && confirmProd === true) {
     extraEnv.PIPEGRAVITY_CONFIRMED_PROD = '1';
   }
+  const currentStamp = computeWorkspaceStamp(ws);
+  if (currentStamp) {
+    extraEnv.PIPEGRAVITY_VERIFIED_STAMP = currentStamp;
+    if (getProjectState(ws).lastVerifiedStamp === currentStamp) {
+      extraEnv.PIPEGRAVITY_VERIFIED_MATCH = '1';
+    }
+  }
   if (
     stepName === 'deploy_stage' ||
     stepName === 'deploy_stage_fast' ||
@@ -2210,10 +2235,50 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
   }
   let targetUrl = '';
   let targetPort;
+  let effectiveCommand = commandStr;
+  let isRemoteStageE2e = false;
+
+  // Build once, promote everywhere: when promoting to Production with a separate linked
+  // Cloud Run Stage service, pass PIPEGRAVITY_STAGE_IMAGE and swap `--source .` to
+  // `--image=<digest>` strictly on PipeGravity's auto-generated Cloud Run fallback command.
+  if (
+    stepName === 'deploy_prod' &&
+    stack.cloud?.stageService &&
+    stack.cloud?.prodService &&
+    stack.cloud.stageService !== stack.cloud.prodService
+  ) {
+    const savedStageImage = String(getProjectState(ws).lastStageImage || '').trim();
+    const stageImage =
+      savedStageImage ||
+      (await describeCloudRunServiceImage({
+        service: stack.cloud.stageService,
+        projectId: stack.cloud.gcpProjectId,
+        region: stack.cloud.gcpRegion,
+        account: stack.cloud.gcpAccount,
+      }));
+    if (stageImage && /^[A-Za-z0-9./:@_-]+$/.test(stageImage)) {
+      extraEnv.PIPEGRAVITY_STAGE_IMAGE = stageImage;
+      const isAutoCloudRunSourceDeploy =
+        /^gcloud\s+run\s+deploy\s+[A-Za-z0-9-]+\s+--source\s+\.\b/i.test(effectiveCommand.trim()) &&
+        !getWorkspaceOverrides(ws).gates?.deployProd;
+      if (isAutoCloudRunSourceDeploy) {
+        effectiveCommand = effectiveCommand.replace('--source .', `--image=${stageImage}`);
+        initialLog = `${initialLog}[promote] Reusing Staging image ${stageImage} (zero rebuild)\n`;
+      }
+    }
+  }
   if (stepName === 'stage_e2e' && stack.stageUrl) {
     targetUrl = stack.stageUrl;
+    isRemoteStageE2e = /^https?:\/\//i.test(targetUrl) && !/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/|$)/i.test(targetUrl);
     extraEnv.PLAYWRIGHT_BASE_URL = stack.stageUrl;
     extraEnv.BASE_URL = stack.stageUrl;
+    if (isRemoteStageE2e) {
+      extraEnv.PIPEGRAVITY_E2E_TARGET = 'remote';
+      if (!process.env.CI) extraEnv.CI = '1';
+      if (effectiveCommand.trim() === 'npx playwright test') {
+        effectiveCommand = 'npx playwright test --workers=2';
+      }
+    }
   } else if (stepName === 'e2e_test') {
     const port = getEffectiveDevPort(session, stack);
     targetPort = port;
@@ -2224,111 +2289,339 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
   if (targetUrl) {
     initialLog = `${initialLog}[target] PLAYWRIGHT_BASE_URL=${targetUrl}\n`;
   }
+  if (effectiveCommand !== commandStr) {
+    initialLog = `${initialLog}[remote-safe] ${effectiveCommand}\n`;
+  }
 
   session.currentRun = {
     runId,
     step: stepName,
     label: def.label,
-    command: commandStr,
+    command: effectiveCommand,
     ...(targetUrl ? { targetUrl } : {}),
     ...(targetPort ? { targetPort } : {}),
     status: 'running',
     startedAt,
     logTail: initialLog,
+    phases: {},
   };
   setWorkspaceStepRecord(ws, def.recordKey, { status: 'running' });
 
-  const child = spawnShellCommand(commandStr, {
-    cwd: ws,
-    extraEnv,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  session.activeChild = child;
-
-  const appendOutput = (chunk) => {
-    if (!session.currentRun || session.currentRun.runId !== runId) return;
-    session.currentRun.logTail = (session.currentRun.logTail + stripAnsi(chunk)).slice(-28000);
-  };
-
-  child.stdout?.on('data', appendOutput);
-  child.stderr?.on('data', appendOutput);
-
-  child.on('error', (err) => {
-    if (!session.currentRun || session.currentRun.runId !== runId) return;
-    const finishedAt = Date.now();
-    session.currentRun.status = 'failed';
-    session.currentRun.finishedAt = finishedAt;
-    session.currentRun.exitCode = 1;
-    session.currentRun.logTail = `${session.currentRun.logTail}\nProcess error: ${err.message}\n`.slice(
-      -28000,
-    );
-    setWorkspaceStepRecord(ws, def.recordKey, {
-      status: 'failed',
-      durationMs: finishedAt - startedAt,
-      finishedAt: new Date(finishedAt).toISOString(),
+  const launchStepChild = (cmdStartedAt) => {
+    if (!session.currentRun || session.currentRun.runId !== runId || session.currentRun.status === 'cancelled') {
+      return;
+    }
+    const child = spawnShellCommand(effectiveCommand, {
+      cwd: ws,
+      extraEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    session.activeChild = null;
-  });
+    session.activeChild = child;
 
-  child.on('close', (code, signal) => {
-    if (!session.currentRun || session.currentRun.runId !== runId) return;
-    const finishedAt = Date.now();
-    const cancelled = session.currentRun.status === 'cancelled' || signal === 'SIGTERM';
-    const nextStatus = cancelled ? 'cancelled' : code === 0 ? 'passed' : 'failed';
-    session.currentRun.status = nextStatus;
-    session.currentRun.finishedAt = finishedAt;
-    session.currentRun.exitCode = code;
-    session.currentRun.logTail = `${session.currentRun.logTail}\n[${nextStatus.toUpperCase()} · exit ${
-      code ?? signal ?? 0
-    } · ${((finishedAt - startedAt) / 1000).toFixed(1)}s]\n`.slice(-28000);
+    const appendOutput = (chunk) => {
+      if (!session.currentRun || session.currentRun.runId !== runId) return;
+      session.currentRun.logTail = (session.currentRun.logTail + stripAnsi(chunk)).slice(-28000);
+    };
 
-    // Auto-capture deployed Stage / Production URLs strictly into THIS project's isolated state.
-    // Updates on republish unless the user explicitly pinned a custom (non-cloud-generated) domain.
-    if (nextStatus === 'passed') {
-      const detectedUrl = extractDeployedUrlFromLog(session.currentRun.logTail);
-      if (detectedUrl) {
-        const pState = getProjectState(ws);
-        const ov = pState.overrides || {};
-        if (stepName === 'deploy_stage' || stepName === 'deploy_stage_fast') {
-          const existingStage = String(ov.stageUrl || stack.stageUrl || '').trim();
-          if (!existingStage || isCloudGeneratedUrl(existingStage)) {
-            pState.overrides = { ...ov, stageUrl: detectedUrl };
-            persistProjectState(ws, pState);
-          }
-        } else if (stepName === 'deploy_prod') {
-          const existingProd = String(ov.prodUrl || stack.prodUrl || '').trim();
-          if (!existingProd || isCloudGeneratedUrl(existingProd)) {
-            pState.overrides = { ...ov, prodUrl: detectedUrl };
-            persistProjectState(ws, pState);
+    child.stdout?.on('data', appendOutput);
+    child.stderr?.on('data', appendOutput);
+
+    child.on('error', (err) => {
+      if (!session.currentRun || session.currentRun.runId !== runId) return;
+      const finishedAt = Date.now();
+      session.currentRun.status = 'failed';
+      session.currentRun.finishedAt = finishedAt;
+      session.currentRun.exitCode = 1;
+      session.currentRun.phases = {
+        ...(session.currentRun.phases || {}),
+        commandMs: Math.max(0, finishedAt - cmdStartedAt),
+      };
+      session.currentRun.logTail = `${session.currentRun.logTail}\nProcess error: ${err.message}\n`.slice(
+        -28000,
+      );
+      setWorkspaceStepRecord(ws, def.recordKey, {
+        status: 'failed',
+        durationMs: finishedAt - startedAt,
+        finishedAt: new Date(finishedAt).toISOString(),
+      });
+      session.activeChild = null;
+    });
+
+    child.on('close', (code, signal) => {
+      if (!session.currentRun || session.currentRun.runId !== runId) return;
+      const finishedAt = Date.now();
+      const cancelled = session.currentRun.status === 'cancelled' || signal === 'SIGTERM';
+      const nextStatus = cancelled ? 'cancelled' : code === 0 ? 'passed' : 'failed';
+      session.currentRun.status = nextStatus;
+      session.currentRun.finishedAt = finishedAt;
+      session.currentRun.exitCode = code;
+      session.currentRun.phases = {
+        ...(session.currentRun.phases || {}),
+        commandMs: Math.max(0, finishedAt - cmdStartedAt),
+      };
+      session.currentRun.logTail = `${session.currentRun.logTail}\n[${nextStatus.toUpperCase()} · exit ${
+        code ?? signal ?? 0
+      } · ${((finishedAt - startedAt) / 1000).toFixed(1)}s]\n`.slice(-28000);
+
+      if (nextStatus === 'passed') {
+        if (stepName === 'full_verify' && currentStamp) {
+          const pState = getProjectState(ws);
+          pState.lastVerifiedStamp = currentStamp;
+          persistProjectState(ws, pState);
+        }
+        if (
+          (stepName === 'deploy_stage' || stepName === 'deploy_stage_fast') &&
+          stack.cloud?.stageService
+        ) {
+          void describeCloudRunServiceImage({
+            service: stack.cloud.stageService,
+            projectId: stack.cloud.gcpProjectId,
+            region: stack.cloud.gcpRegion,
+            account: stack.cloud.gcpAccount,
+          })
+            .then((img) => {
+              if (!img) return;
+              const pState = getProjectState(ws);
+              pState.lastStageImage = img;
+              persistProjectState(ws, pState);
+            })
+            .catch(() => {
+              // best-effort image caching only
+            });
+        }
+        // Auto-capture deployed Stage / Production URLs strictly into THIS project's isolated state.
+        // Updates on republish unless the user explicitly pinned a custom (non-cloud-generated) domain.
+        const detectedUrl = extractDeployedUrlFromLog(session.currentRun.logTail);
+        if (detectedUrl) {
+          const pState = getProjectState(ws);
+          const ov = pState.overrides || {};
+          if (stepName === 'deploy_stage' || stepName === 'deploy_stage_fast') {
+            const existingStage = String(ov.stageUrl || stack.stageUrl || '').trim();
+            if (!existingStage || isCloudGeneratedUrl(existingStage)) {
+              pState.overrides = { ...ov, stageUrl: detectedUrl };
+              persistProjectState(ws, pState);
+            }
+          } else if (stepName === 'deploy_prod') {
+            const existingProd = String(ov.prodUrl || stack.prodUrl || '').trim();
+            if (!existingProd || isCloudGeneratedUrl(existingProd)) {
+              pState.overrides = { ...ov, prodUrl: detectedUrl };
+              persistProjectState(ws, pState);
+            }
           }
         }
+      } else if (nextStatus === 'failed') {
+        recordDiagnostic({
+          category: 'step_failure',
+          source: 'pipeline',
+          step: stepName,
+          framework: stack.framework,
+          message: `${def.label} failed (exit ${code ?? 1})`,
+          stack: session.currentRun.logTail.slice(-1200),
+          version: SERVER_VERSION,
+        });
       }
-    } else if (nextStatus === 'failed') {
-      recordDiagnostic({
-        category: 'step_failure',
-        source: 'pipeline',
-        step: stepName,
-        framework: stack.framework,
-        message: `${def.label} failed (exit ${code ?? 1})`,
-        stack: session.currentRun.logTail.slice(-1200),
-        version: SERVER_VERSION,
-      });
-    }
 
-    setWorkspaceStepRecord(ws, def.recordKey, {
-      status: nextStatus,
-      durationMs: finishedAt - startedAt,
-      finishedAt: new Date(finishedAt).toISOString(),
+      setWorkspaceStepRecord(ws, def.recordKey, {
+        status: nextStatus,
+        durationMs: finishedAt - startedAt,
+        finishedAt: new Date(finishedAt).toISOString(),
+      });
+      session.activeChild = null;
     });
-    session.activeChild = null;
-  });
+  };
+
+  if (isRemoteStageE2e && targetUrl) {
+    const abortController = new AbortController();
+    session.activeAbortController = abortController;
+    const readyStartedAt = Date.now();
+    void waitForUrlReady(targetUrl, {
+      signal: abortController.signal,
+      onLog: (line) => {
+        if (session.currentRun && session.currentRun.runId === runId) {
+          session.currentRun.logTail = (session.currentRun.logTail + `${line}\n`).slice(-28000);
+        }
+      },
+    }).then((readyRes) => {
+      if (session.activeAbortController === abortController) {
+        session.activeAbortController = null;
+      }
+      if (!session.currentRun || session.currentRun.runId !== runId) return;
+      const readinessMs = Math.max(0, Date.now() - readyStartedAt);
+      session.currentRun.phases = { ...(session.currentRun.phases || {}), readinessMs };
+      if (abortController.signal.aborted || session.currentRun.status === 'cancelled') {
+        const finishedAt = Date.now();
+        session.currentRun.status = 'cancelled';
+        session.currentRun.finishedAt = finishedAt;
+        session.currentRun.exitCode = 130;
+        setWorkspaceStepRecord(ws, def.recordKey, {
+          status: 'cancelled',
+          durationMs: finishedAt - startedAt,
+          finishedAt: new Date(finishedAt).toISOString(),
+        });
+        return;
+      }
+      if (!readyRes.ok) {
+        const finishedAt = Date.now();
+        session.currentRun.status = 'failed';
+        session.currentRun.finishedAt = finishedAt;
+        session.currentRun.exitCode = 1;
+        session.currentRun.logTail = `${session.currentRun.logTail}[CUTOVER_TIMEOUT] Readiness check timed out for ${targetUrl} after ${(readinessMs / 1000).toFixed(1)}s (${readyRes.reason || 'unstable gateway'}).\n`.slice(
+          -28000,
+        );
+        setWorkspaceStepRecord(ws, def.recordKey, {
+          status: 'failed',
+          durationMs: finishedAt - startedAt,
+          finishedAt: new Date(finishedAt).toISOString(),
+        });
+        return;
+      }
+      launchStepChild(Date.now());
+    });
+  } else {
+    launchStepChild(startedAt);
+  }
 
   const snap = await buildSnapshot(ws);
   return {
     isError: false,
-    content: [{ type: 'text', text: `Started ${def.label}: ${commandStr}` }],
+    content: [{ type: 'text', text: `Started ${def.label}: ${effectiveCommand}` }],
     structuredContent: snap,
   };
+}
+
+function computeWorkspaceStamp(ws) {
+  try {
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: ws,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 1500,
+    }).trim();
+    if (!head) return '';
+    const statusRaw = execFileSync('git', ['status', '--porcelain', '-uall'], {
+      cwd: ws,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    });
+    const lines = statusRaw.split(/\r?\n/).filter(Boolean).slice(0, 200);
+    const hash = crypto.createHash('sha256').update(head).update('\n');
+    for (const line of lines) {
+      hash.update(line).update('\n');
+      const rel = line.slice(3).replace(/^"|"$/g, '').split(' -> ').pop();
+      if (rel) {
+        try {
+          const st = fs.statSync(path.join(ws, rel));
+          hash.update(`${st.size}:${Math.trunc(st.mtimeMs)}\n`);
+        } catch {
+          hash.update('deleted\n');
+        }
+      }
+    }
+    return hash.digest('hex').slice(0, 16);
+  } catch {
+    return '';
+  }
+}
+
+function probeHttpStatusOnce(targetUrl, { signal, timeoutMs = 5000 } = {}) {
+  return new Promise((resolve) => {
+    let parsed;
+    try {
+      parsed = new URL(targetUrl);
+    } catch {
+      resolve({ status: 0, error: 'invalid URL' });
+      return;
+    }
+    const client = parsed.protocol === 'https:' ? https : http;
+    let settled = false;
+    const done = (res) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+    const req = client.request(
+      parsed,
+      {
+        method: 'GET',
+        timeout: timeoutMs,
+        headers: { 'User-Agent': 'PipeGravity-Readiness/1.0' },
+      },
+      (res) => {
+        res.resume();
+        done({ status: Number(res.statusCode) || 0, error: '' });
+      },
+    );
+    const onAbort = () => {
+      req.destroy(new Error('aborted'));
+      done({ status: 0, error: 'aborted', aborted: true });
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    req.on('timeout', () => {
+      req.destroy(new Error('timeout'));
+      done({ status: 0, error: 'request timeout' });
+    });
+    req.on('error', (err) => {
+      done({ status: 0, error: err?.code || err?.message || 'network error' });
+    });
+    req.end();
+  });
+}
+
+async function waitForUrlReady(
+  targetUrl,
+  { signal, onLog = () => {}, maxWaitMs = 30000, requiredConsecutive = 2, requestTimeoutMs = 5000 } = {},
+) {
+  const start = Date.now();
+  let consecutive = 0;
+  let attempt = 0;
+  let lastReason = '';
+  onLog(`[ready] Waiting for ${targetUrl} to stabilize...`);
+  while (Date.now() - start < maxWaitMs) {
+    if (signal?.aborted) return { ok: false, aborted: true, reason: 'aborted' };
+    attempt += 1;
+    const res = await probeHttpStatusOnce(targetUrl, { signal, timeoutMs: requestTimeoutMs });
+    if (res.aborted || signal?.aborted) return { ok: false, aborted: true, reason: 'aborted' };
+    if (res.status === 401 || res.status === 403) {
+      onLog(
+        `[ready] ${targetUrl} responded HTTP ${res.status} (auth-gated, server is live) in ${((Date.now() - start) / 1000).toFixed(1)}s`,
+      );
+      return { ok: true, status: res.status, authGated: true };
+    }
+    if (res.status >= 200 && res.status < 400) {
+      consecutive += 1;
+      if (consecutive >= requiredConsecutive) {
+        onLog(
+          `[ready] ${targetUrl} returned HTTP ${res.status} (${consecutive}/${requiredConsecutive}) in ${((Date.now() - start) / 1000).toFixed(1)}s`,
+        );
+        return { ok: true, status: res.status };
+      }
+    } else {
+      consecutive = 0;
+      lastReason = res.status ? `HTTP ${res.status}` : res.error || 'network error';
+    }
+    const waitMs = Math.min(2000, 400 + attempt * 250);
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, waitMs);
+      if (signal) {
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(t);
+            resolve();
+          },
+          { once: true },
+        );
+      }
+    });
+  }
+  return { ok: false, reason: lastReason || 'timed out' };
 }
 
 async function handleCancelRun(ws) {
@@ -2869,6 +3162,43 @@ async function handleToolCall(name, args = {}) {
   if (name === 'app_cancel_run') {
     const ws = resolveRequestWorkspace(args);
     return handleCancelRun(ws);
+  }
+
+  if (name === 'app_create_gcloudignore') {
+    const ws = resolveRequestWorkspace(args);
+    const ignorePath = path.join(ws, '.gcloudignore');
+    if (fs.existsSync(ignorePath)) {
+      const snap = await buildSnapshot(ws);
+      return {
+        isError: false,
+        content: [{ type: 'text', text: '.gcloudignore already exists (left unchanged).' }],
+        structuredContent: snap,
+      };
+    }
+    const content = [
+      '# Added by PipeGravity to keep Cloud Run --source . uploads small and fast',
+      '.git/',
+      '.github/',
+      'node_modules/',
+      'test-results/',
+      'playwright-report/',
+      'blob-report/',
+      'coverage/',
+      'screenshots/',
+      '.env',
+      '.env.*',
+      '!.env.example',
+      '*.log',
+      '.DS_Store',
+      '',
+    ].join('\n');
+    fs.writeFileSync(ignorePath, content, 'utf8');
+    const snap = await buildSnapshot(ws);
+    return {
+      isError: false,
+      content: [{ type: 'text', text: 'Created .gcloudignore with recommended exclusions.' }],
+      structuredContent: snap,
+    };
   }
 
   if (name === 'app_init_git') {
