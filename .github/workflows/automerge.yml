@@ -4,7 +4,7 @@ name: Auto-Merge Safe PRs
 # Only @rbaccaro can trigger auto-merge (and main's ruleset enforces @rbaccaro CODEOWNER review + Admin-only bypass).
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
 
 permissions:
   contents: write
@@ -16,6 +16,7 @@ jobs:
     name: Enable Squash Auto-Merge
     runs-on: ubuntu-latest
     if: >
+      github.event.action != 'closed' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login == 'rbaccaro' &&
@@ -31,3 +32,19 @@ jobs:
             --auto \
             --squash \
             --delete-branch
+
+  delete-merged-branch:
+    name: Delete Merged Branch
+    runs-on: ubuntu-latest
+    if: >
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref != 'main'
+    steps:
+      - name: Delete Head Branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/${HEAD_REF}" || true
