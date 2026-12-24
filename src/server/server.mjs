@@ -19,9 +19,11 @@ import {
   createBridgeProxy,
 } from '../proxy/bridge-proxy.mjs';
 import {
+  appendScriptFlag,
   browseDirectoryEntries,
   detectCrossWorkspaceCloudConflicts,
   detectSafeProjectsParentDir,
+  detectSkipVerifySupport,
   detectWorkspaceStack,
   expandUserPath,
   healRenamedWorkspacePath,
@@ -446,24 +448,38 @@ function getWorkspaceAutoHeal(ws) {
   return Boolean(getProjectState(ws).autoHeal);
 }
 
+const STALE_TRACKED_KEYS = new Set([
+  'fast_check',
+  'full_verify',
+  'e2e_test',
+  'deploy_stage',
+  'stage_e2e',
+  'deploy_prod',
+]);
+
 function getWorkspaceStepsReadOnly(ws) {
   const raw = getProjectState(ws).stepHistory || {};
   const session = workspaceSessions.get(ws);
   const activeRun = session?.currentRun?.status === 'running' ? session.currentRun : null;
   const activeStep = activeRun?.step || '';
+  const currentStamp = computeWorkspaceStamp(ws);
   const sanitized = {};
   for (const [key, rec] of Object.entries(raw)) {
-    if (rec && rec.status === 'running') {
+    if (!rec) continue;
+    if (rec.status === 'running') {
       const isActuallyRunning =
         Boolean(activeStep) &&
         (activeStep === key ||
           (key === 'deploy_stage' && activeStep === 'deploy_stage_fast') ||
           (key === 'deploy_prod' && activeStep === 'rollback_prod'));
-      if (isActuallyRunning) {
-        sanitized[key] = rec;
-      } else {
-        sanitized[key] = { ...rec, status: 'idle' };
-      }
+      sanitized[key] = isActuallyRunning ? rec : { ...rec, status: 'idle' };
+    } else if (
+      rec.status === 'passed' &&
+      STALE_TRACKED_KEYS.has(key) &&
+      currentStamp &&
+      (!rec.stamp || rec.stamp !== currentStamp)
+    ) {
+      sanitized[key] = { ...rec, status: 'stale' };
     } else {
       sanitized[key] = rec;
     }
@@ -955,6 +971,32 @@ const TOOLS = [
     name: 'app_create_gcloudignore',
     title: 'Create .gcloudignore',
     description: 'Creates a recommended .gcloudignore file if one does not already exist.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_enable_format_on_save',
+    title: 'Enable VS Code Format on Save',
+    description: 'Adds "editor.formatOnSave": true to .vscode/settings.json without removing existing keys.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_run_format_fix',
+    title: 'Run Prettier Format Fix',
+    description: 'Runs the workspace Prettier format script to fix formatting-only failures.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2238,6 +2280,29 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
   let effectiveCommand = commandStr;
   let isRemoteStageE2e = false;
 
+  // Single verification gate: when tree matches the last green full_verify and an
+  // auto-detected deploy_stage script explicitly supports `--skip-verify`, append it.
+  if (
+    (stepName === 'deploy_stage' || stepName === 'deploy_stage_fast') &&
+    extraEnv.PIPEGRAVITY_VERIFIED_MATCH === '1' &&
+    !getWorkspaceOverrides(ws).gates?.[def.gateKey] &&
+    !/--skip-verify\b/.test(effectiveCommand)
+  ) {
+    const scriptMatch = effectiveCommand.match(/^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?([A-Za-z0-9:_-]+)/);
+    if (scriptMatch) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(path.join(ws, 'package.json'), 'utf8'));
+        const rawScriptCmd = pkg?.scripts?.[scriptMatch[1]];
+        if (typeof rawScriptCmd === 'string' && detectSkipVerifySupport(ws, rawScriptCmd)) {
+          effectiveCommand = appendScriptFlag(stack.packageManager, effectiveCommand, '--skip-verify');
+          initialLog = `${initialLog}[skip-verify] Workspace unchanged since last green verify — appending --skip-verify\n`;
+        }
+      } catch {
+        // ignore missing/invalid package.json
+      }
+    }
+  }
+
   // Build once, promote everywhere: when promoting to Production with a separate linked
   // Cloud Run Stage service, pass PIPEGRAVITY_STAGE_IMAGE and swap `--source .` to
   // `--image=<digest>` strictly on PipeGravity's auto-generated Cloud Run fallback command.
@@ -2363,10 +2428,11 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
         code ?? signal ?? 0
       } · ${((finishedAt - startedAt) / 1000).toFixed(1)}s]\n`.slice(-28000);
 
+      const endStamp = nextStatus === 'passed' ? computeWorkspaceStamp(ws, { force: true }) : currentStamp;
       if (nextStatus === 'passed') {
-        if (stepName === 'full_verify' && currentStamp) {
+        if (stepName === 'full_verify' && endStamp) {
           const pState = getProjectState(ws);
-          pState.lastVerifiedStamp = currentStamp;
+          pState.lastVerifiedStamp = endStamp;
           persistProjectState(ws, pState);
         }
         if (
@@ -2425,6 +2491,7 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
         status: nextStatus,
         durationMs: finishedAt - startedAt,
         finishedAt: new Date(finishedAt).toISOString(),
+        ...(endStamp ? { stamp: endStamp } : {}),
       });
       session.activeChild = null;
     });
@@ -2489,26 +2556,41 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
   };
 }
 
-function computeWorkspaceStamp(ws) {
+const workspaceStampCache = new Map();
+
+const EPHEMERAL_STAMP_PATH_RE =
+  /^(?:test-results|playwright-report|blob-report|coverage|\.pipegravity)(?:\/|$)|\.log$/i;
+
+function computeWorkspaceStamp(ws, { force = false } = {}) {
+  const now = Date.now();
+  const cached = workspaceStampCache.get(ws);
+  if (!force && cached && now - cached.ts < 2000) {
+    return cached.stamp;
+  }
   try {
     const head = execFileSync('git', ['rev-parse', 'HEAD'], {
       cwd: ws,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 1500,
+      timeout: 3000,
     }).trim();
-    if (!head) return '';
-    const statusRaw = execFileSync('git', ['status', '--porcelain', '-uall'], {
+    if (!head) {
+      workspaceStampCache.set(ws, { ts: now, stamp: '' });
+      return '';
+    }
+    const statusRaw = execFileSync('git', ['status', '--porcelain'], {
       cwd: ws,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 2000,
+      timeout: 4000,
+      maxBuffer: 16 * 1024 * 1024,
     });
-    const lines = statusRaw.split(/\r?\n/).filter(Boolean).slice(0, 200);
+    const lines = statusRaw.split(/\r?\n/).filter(Boolean);
     const hash = crypto.createHash('sha256').update(head).update('\n');
     for (const line of lines) {
+      const rel = line.slice(3).replace(/^"|"$/g, '').split(' -> ').pop() || '';
+      if (rel && EPHEMERAL_STAMP_PATH_RE.test(rel)) continue;
       hash.update(line).update('\n');
-      const rel = line.slice(3).replace(/^"|"$/g, '').split(' -> ').pop();
       if (rel) {
         try {
           const st = fs.statSync(path.join(ws, rel));
@@ -2518,8 +2600,11 @@ function computeWorkspaceStamp(ws) {
         }
       }
     }
-    return hash.digest('hex').slice(0, 16);
+    const stamp = hash.digest('hex').slice(0, 16);
+    workspaceStampCache.set(ws, { ts: now, stamp });
+    return stamp;
   } catch {
+    workspaceStampCache.set(ws, { ts: now, stamp: '' });
     return '';
   }
 }
@@ -2545,7 +2630,11 @@ function probeHttpStatusOnce(targetUrl, { signal, timeoutMs = 5000 } = {}) {
       {
         method: 'GET',
         timeout: timeoutMs,
-        headers: { 'User-Agent': 'PipeGravity-Readiness/1.0' },
+        headers: {
+          'User-Agent': 'PipeGravity-Readiness/1.0',
+          'Cache-Control': 'no-store',
+          Pragma: 'no-cache',
+        },
       },
       (res) => {
         res.resume();
@@ -2576,7 +2665,7 @@ function probeHttpStatusOnce(targetUrl, { signal, timeoutMs = 5000 } = {}) {
 
 async function waitForUrlReady(
   targetUrl,
-  { signal, onLog = () => {}, maxWaitMs = 30000, requiredConsecutive = 2, requestTimeoutMs = 5000 } = {},
+  { signal, onLog = () => {}, maxWaitMs = 30000, requiredConsecutive = 3, requestTimeoutMs = 5000 } = {},
 ) {
   const start = Date.now();
   let consecutive = 0;
@@ -2597,6 +2686,19 @@ async function waitForUrlReady(
     if (res.status >= 200 && res.status < 400) {
       consecutive += 1;
       if (consecutive >= requiredConsecutive) {
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 1000);
+          if (signal) {
+            signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true },
+            );
+          }
+        });
         onLog(
           `[ready] ${targetUrl} returned HTTP ${res.status} (${consecutive}/${requiredConsecutive}) in ${((Date.now() - start) / 1000).toFixed(1)}s`,
         );
@@ -3197,6 +3299,93 @@ async function handleToolCall(name, args = {}) {
     return {
       isError: false,
       content: [{ type: 'text', text: 'Created .gcloudignore with recommended exclusions.' }],
+      structuredContent: snap,
+    };
+  }
+
+  if (name === 'app_enable_format_on_save') {
+    const ws = resolveRequestWorkspace(args);
+    const vsDir = path.join(ws, '.vscode');
+    const vsPath = path.join(vsDir, 'settings.json');
+    let existing = {};
+    try {
+      if (fs.existsSync(vsPath)) {
+        const parsed = JSON.parse(fs.readFileSync(vsPath, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          existing = parsed;
+        }
+      }
+    } catch {
+      const snap = await buildSnapshot(ws);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'Could not parse existing .vscode/settings.json (left unchanged).' }],
+        structuredContent: snap,
+      };
+    }
+    fs.mkdirSync(vsDir, { recursive: true });
+    fs.writeFileSync(vsPath, `${JSON.stringify({ ...existing, 'editor.formatOnSave': true }, null, 2)}\n`, 'utf8');
+    const snap = await buildSnapshot(ws);
+    return {
+      isError: false,
+      content: [{ type: 'text', text: 'Enabled "editor.formatOnSave": true in .vscode/settings.json.' }],
+      structuredContent: snap,
+    };
+  }
+
+  if (name === 'app_run_format_fix') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const fmtCmd = String(stack.prettier?.formatScript || '').trim();
+    if (!fmtCmd) {
+      const snap = await buildSnapshot(ws);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'No Prettier format command detected in this workspace.' }],
+        structuredContent: snap,
+      };
+    }
+    const session = getOrCreateWorkspaceSession(ws);
+    if (session.currentRun && session.currentRun.status === 'running') {
+      const snap = await buildSnapshot(ws);
+      return {
+        isError: false,
+        content: [{ type: 'text', text: `A step is already running: ${session.currentRun.label}` }],
+        structuredContent: snap,
+      };
+    }
+    const startedAt = Date.now();
+    const runId = `format_fix-${startedAt}`;
+    session.currentRun = {
+      runId,
+      step: 'fast_check',
+      label: 'Prettier Format Fix',
+      command: fmtCmd,
+      status: 'running',
+      startedAt,
+      logTail: `$ ${fmtCmd}\n`,
+    };
+    const child = spawnShellCommand(fmtCmd, { cwd: ws, stdio: ['ignore', 'pipe', 'pipe'] });
+    session.activeChild = child;
+    const appendOutput = (chunk) => {
+      if (!session.currentRun || session.currentRun.runId !== runId) return;
+      session.currentRun.logTail = (session.currentRun.logTail + stripAnsi(chunk)).slice(-28000);
+    };
+    child.stdout?.on('data', appendOutput);
+    child.stderr?.on('data', appendOutput);
+    child.on('close', (code) => {
+      if (!session.currentRun || session.currentRun.runId !== runId) return;
+      const finishedAt = Date.now();
+      session.currentRun.status = code === 0 ? 'passed' : 'failed';
+      session.currentRun.finishedAt = finishedAt;
+      session.currentRun.exitCode = code;
+      session.currentRun.logTail = `${session.currentRun.logTail}\n[${code === 0 ? 'PASSED' : 'FAILED'} · exit ${code ?? 0} · ${((finishedAt - startedAt) / 1000).toFixed(1)}s]\n`.slice(-28000);
+      session.activeChild = null;
+    });
+    const snap = await buildSnapshot(ws);
+    return {
+      isError: false,
+      content: [{ type: 'text', text: `Started Prettier Format Fix: ${fmtCmd}` }],
       structuredContent: snap,
     };
   }

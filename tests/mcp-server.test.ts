@@ -966,14 +966,14 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     // Verify bundled UI includes app_clone_repo, stage-gated Publish actions, reload/recheck, and focus preservation
     const uiHtml = fs.readFileSync(path.join(REPO_ROOT, 'ui', 'app.html'), 'utf8');
     expect(uiHtml).toContain('app_clone_repo');
-    expect(uiHtml).toContain('PR to GitHub');
+    expect(uiHtml).toContain('btn-open-github');
     expect(uiHtml).toContain('Deploy to Stage');
     expect(uiHtml).toContain('Promote to Production');
     expect(uiHtml).toContain('Fix preview error');
     expect(uiHtml).toContain('Preview your changes first');
     expect(uiHtml).toContain('Clear &amp; Recheck');
-    expect(uiHtml).toMatch(/Opening PR(?:…|\\u2026)/);
-    expect(uiHtml).toContain('Commit &amp; Push');
+    expect(uiHtml).toMatch(/Opening (?:Draft )?PR(?: on GitHub)?(?:…|\\u2026)/);
+    expect(uiHtml).toContain('Pull & Rebase');
     expect(uiHtml).toContain('app_check_update');
     expect(uiHtml).toContain('app_update_plugin');
     expect(uiHtml).toContain('Fix Locally &amp; Open PR');

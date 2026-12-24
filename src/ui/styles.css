@@ -81,6 +81,26 @@ body {
   flex-shrink: 0;
 }
 
+.pg-gh-topbar-btn {
+  position: relative;
+}
+
+.pg-gh-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--pg-warning, #f59e0b);
+  box-shadow: 0 0 0 1.5px var(--pg-bg-elevated, #141923);
+  pointer-events: none;
+}
+
+.pg-gh-dot.behind {
+  background: var(--pg-accent, #3b82f6);
+}
+
 .pg-icon-inline,
 #settings-icon-slot,
 #preview-globe-slot {

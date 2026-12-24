@@ -88,7 +88,7 @@ PipeGravity uses a safe, 5-stage **Agentic + Human-Verified** open-source workfl
 1. **Intake (`triage`):** Users submit questions in [Discussions](https://github.com/rbaccaro/pipegravity/discussions) or sanitized bug/feature reports as [GitHub Issues](https://github.com/rbaccaro/pipegravity/issues) directly from **`⚙ Settings → Help`**.
 2. **Human Triage Gate (`agent-ready`):** The maintainer (`@rbaccaro`) reviews new issues for alignment with PipeGravity's **Agnostic & Additive** design rules before applying `agent-ready` (blocking prompt injection from unreviewed public issues).
 3. **Agentic Draft PR:** Approved `agent-ready` issues (or contributor fixes) are implemented on isolated branches, verified via `npm run verify`, and opened as **Draft Pull Requests**.
-4. **Deterministic CI + Reproducible Bundle + Observability Gate:** Every PR runs across Ubuntu, macOS, and Windows (Node 20 & 22), verifying `0` runtime npm dependencies, `Apache-2.0` SPDX headers, strict Marketplace manifest rules, mandatory error-tracking/redaction coverage (`Observability Guard`), and byte-identical `ui/app.html` build reproducibility.
+4. **Deterministic CI + Reproducible Bundle + Observability Gate:** Every PR runs on Ubuntu (Node 22), verifying `0` runtime npm dependencies, `Apache-2.0` SPDX headers, strict Marketplace manifest rules, mandatory error-tracking/redaction coverage (`Observability Guard`), and byte-identical `ui/app.html` build reproducibility.
 5. **Human Test & Release:** `@rbaccaro` test-drives the PR locally (`npm run maint:test-pr -- <PR#>`), approves/merges (`CODEOWNERS`), and cuts the signed/checksummed GitHub Release (`npm run maint:release -- <X.Y.Z>`).
 
 ---
@@ -116,7 +116,7 @@ flowchart LR
   MCP --> Guard
 ```
 
-- **Zero Runtime Dependencies:** Runs purely on Node.js (`>= 20`) built-in `node:*` modules; single-file byte-reproducible UI bundle (`< 2 MiB` budget, `~594 KiB`).
+- **Zero Runtime Dependencies:** Runs purely on Node.js (`>= 20`) built-in `node:*` modules; single-file byte-reproducible UI bundle (`< 2 MiB` budget, `~616 KiB`).
 - **Loopback-Only (`127.0.0.1`) & Symlink-Safe:** Preview proxy and static HTML server never bind to `0.0.0.0` and enforce `realpathSync` workspace containment.
 - **Zero-Secret Exposure:** Env Doctor checks variable **names** only; Pre-Stage Secret Scanner & Diagnostic Redactor block/scrub `.env*`, private keys, `service-account*.json`, live tokens (`sk-ant-`, `sk-proj-`, `sk-live-`, `sk-svcacct-`, `AIzaSy`, `ghp_`/`gho_`, `github_pat_`, `glpat-`, `AKIA`/`ASIA`, `rk_live_`/`whsec_`, `xox*-`, `hf_`, `ya29.`, `CLOUDSDK_AUTH_*`, `FIREBASE_TOKEN`, `GH_TOKEN`, `Bearer`/`Basic` headers), DB credential URLs, query-string tokens, and emails before `git add` or GitHub Issue reporting.
 

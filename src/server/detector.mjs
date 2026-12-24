@@ -860,6 +860,26 @@ function readBoundedFileInsideWorkspace(workspaceDir, relativeScriptPath) {
  * @param {string} scriptCommand
  * @returns {string} Matched flag (e.g. `--confirm-production`) or `''`.
  */
+export function detectSkipVerifySupport(workspaceDir, scriptCommand) {
+  const cmd = String(scriptCommand || '').trim();
+  if (!cmd || /--skip-verify\b/.test(cmd)) return false;
+  const localScriptPath = extractLocalScriptPathFromCommand(cmd);
+  if (!localScriptPath) return false;
+  const content = readBoundedFileInsideWorkspace(workspaceDir, localScriptPath);
+  if (!content) return false;
+  return /(?:^|[\s"'`=(])--skip-verify(?=$|[\s"'`),;\]])/.test(content);
+}
+
+export function appendScriptFlag(pm, command, flag) {
+  const cmd = String(command || '').trim();
+  const cleanFlag = String(flag || '').trim();
+  if (!cmd || !cleanFlag || cmd.includes(cleanFlag)) return cmd;
+  if (pm === 'npm' || /^npm\s+run\s+/.test(cmd)) {
+    return cmd.includes(' -- ') ? `${cmd} ${cleanFlag}` : `${cmd} -- ${cleanFlag}`;
+  }
+  return `${cmd} ${cleanFlag}`;
+}
+
 export function detectProductionConfirmationFlag(workspaceDir, scriptCommand) {
   const cmd = String(scriptCommand || '').trim();
   if (!cmd) return '';
@@ -1742,12 +1762,54 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
     hasGcloudIgnore = false;
   }
 
+  const prettierConfigFiles = [
+    '.prettierrc',
+    '.prettierrc.json',
+    '.prettierrc.js',
+    '.prettierrc.cjs',
+    '.prettierrc.mjs',
+    '.prettierrc.yml',
+    '.prettierrc.yaml',
+    'prettier.config.js',
+    'prettier.config.cjs',
+    'prettier.config.mjs',
+  ];
+  const hasPrettier = Boolean(
+    pkgJson?.devDependencies?.prettier ||
+      pkgJson?.dependencies?.prettier ||
+      pkgJson?.prettier ||
+      scripts.format ||
+      scripts['format:check'] ||
+      findExistingFile(workspaceDir, prettierConfigFiles),
+  );
+  const formatScript =
+    scripts.format && pm
+      ? formatRunScript(pm, 'format')
+      : hasPrettier
+        ? 'npx prettier --write .'
+        : '';
+  let hasFormatOnSave = false;
+  try {
+    const vsPath = path.join(workspaceDir, '.vscode', 'settings.json');
+    if (fs.existsSync(vsPath)) {
+      const vsRaw = fs.readFileSync(vsPath, 'utf8');
+      hasFormatOnSave = /"editor\.formatOnSave"\s*:\s*true/.test(vsRaw);
+    }
+  } catch {
+    hasFormatOnSave = false;
+  }
+
   return {
     projectName,
     framework,
     packageManager: pm || framework,
     hasConfigFile: Boolean(readProjectConfigFile(workspaceDir)),
     hasGcloudIgnore,
+    prettier: {
+      hasPrettier,
+      formatScript,
+      hasFormatOnSave,
+    },
     configFilePath: path.join(workspaceDir, CONFIG_FILENAME),
     devCommand,
     devPort,

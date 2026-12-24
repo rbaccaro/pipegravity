@@ -5,7 +5,9 @@ import path from 'node:path';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  appendScriptFlag,
   detectProductionConfirmationFlag,
+  detectSkipVerifySupport,
   detectWorkspaceStack,
 } from '../src/server/detector.mjs';
 import { isTransientGcloudError } from '../src/server/cloud-integrations.mjs';
@@ -743,5 +745,204 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
     expect(detectWorkspaceStack(withoutIgnore).hasGcloudIgnore).toBe(false);
     writeFile(withoutIgnore, '.gcloudignore', '.git/\ntest-results/\n');
     expect(detectWorkspaceStack(withoutIgnore).hasGcloudIgnore).toBe(true);
+  });
+
+  it('detects --skip-verify support, filters noisy warnings from highlights, detects format-only failures, and checks Prettier formatOnSave', () => {
+    const ws = makeTempDir('pg-opt-');
+    writeFile(ws, 'scripts/deploy-stage.mjs', "const skip = process.argv.includes('--skip-verify');");
+    writeFile(ws, 'scripts/no-skip.mjs', 'console.log("deploying");');
+
+    expect(detectSkipVerifySupport(ws, 'node scripts/deploy-stage.mjs')).toBe(true);
+    expect(detectSkipVerifySupport(ws, 'node scripts/deploy-stage.mjs --skip-verify')).toBe(false);
+    expect(detectSkipVerifySupport(ws, 'node scripts/no-skip.mjs')).toBe(false);
+    expect(detectSkipVerifySupport(ws, 'node ../../outside.mjs')).toBe(false);
+
+    expect(appendScriptFlag('npm', 'npm run deploy:stage', '--skip-verify')).toBe(
+      'npm run deploy:stage -- --skip-verify',
+    );
+    expect(appendScriptFlag('pnpm', 'pnpm run deploy:stage', '--skip-verify')).toBe(
+      'pnpm run deploy:stage --skip-verify',
+    );
+    expect(appendScriptFlag('yarn', 'yarn deploy:stage', '--skip-verify')).toBe(
+      'yarn deploy:stage --skip-verify',
+    );
+    expect(appendScriptFlag('bun', 'bun run deploy:stage', '--skip-verify')).toBe(
+      'bun run deploy:stage --skip-verify',
+    );
+    expect(appendScriptFlag('npm', 'npm run deploy:stage -- --skip-verify', '--skip-verify')).toBe(
+      'npm run deploy:stage -- --skip-verify',
+    );
+
+    // Strips noisy harmless warnings so the actual FAIL assertion surfaces first
+    const noisyLog = [
+      "The 'NO_COLOR' env is ignored due to the 'FORCE_COLOR' env being set.",
+      'Warning: An update to App inside a test was not wrapped in act(...).',
+      'FAIL tests/checkout.test.ts',
+      'AssertionError: expected 500 to be 200',
+    ].join('\n');
+    const cleaned = extractFailureHighlight(noisyLog);
+    expect(cleaned).not.toContain('NO_COLOR');
+    expect(cleaned).not.toContain('not wrapped in act');
+    expect(cleaned.startsWith('FAIL tests/checkout.test.ts')).toBe(true);
+
+    // Prettier format-only failure vs real test failure
+    const fmtOnly = diagnoseStepFailure(
+      '[warn] Code style issues found in the above file. Run Prettier with --write to fix.',
+    );
+    expect(fmtOnly.category).toBe('format_failed');
+
+    const fmtPlusTest = diagnoseStepFailure(
+      'Code style issues found. Run Prettier with --write.\nFAIL tests/app.test.ts\nAssertionError: boom',
+    );
+    expect(fmtPlusTest.category).not.toBe('format_failed');
+
+    // Prettier & VS Code formatOnSave detection
+    writeFile(
+      ws,
+      'package.json',
+      JSON.stringify({
+        name: 'fmt-app',
+        scripts: { format: 'prettier --write .', 'format:check': 'prettier --check .' },
+        devDependencies: { prettier: '^3.0.0' },
+      }),
+    );
+    const stBefore = detectWorkspaceStack(ws);
+    expect(stBefore.prettier?.hasPrettier).toBe(true);
+    expect(stBefore.prettier?.formatScript).toBe('npm run format');
+    expect(stBefore.prettier?.hasFormatOnSave).toBe(false);
+
+    writeFile(ws, '.vscode/settings.json', JSON.stringify({ 'editor.formatOnSave': true }));
+    expect(detectWorkspaceStack(ws).prettier?.hasFormatOnSave).toBe(true);
+  });
+
+  it('propagates stale status across Quality, Staging, and Production and tracks lastFinishedAt per stage', () => {
+    const t1 = '2026-12-23T10:00:00.000Z';
+    const t2 = '2026-12-23T11:30:00.000Z';
+    const snap = resolvePublishPipeline({
+      stack: {
+        gates: {
+          fullVerify: 'npm run verify',
+          e2eTest: 'npm run test:e2e',
+          deployStage: 'npm run deploy:stage',
+          stageE2e: 'npm run test:stage',
+          deployProd: 'npm run promote:prod -- --confirm-production',
+        },
+        stageUrl: 'https://stage.example.com',
+        prodUrl: 'https://prod.example.com',
+      },
+      git: { isRepo: true, remoteUrl: 'https://github.com/acme/app.git', branch: 'main' },
+      steps: {
+        full_verify: { status: 'stale', finishedAt: t1 },
+        e2e_test: { status: 'passed', finishedAt: t2 },
+        deploy_stage: { status: 'stale', finishedAt: t1 },
+        stage_e2e: { status: 'passed', finishedAt: t2 },
+        deploy_prod: { status: 'stale', finishedAt: t1 },
+        git_sync: { status: 'passed', finishedAt: t2 },
+      },
+    });
+    expect(snap.preflight.status).toBe('stale');
+    expect(snap.preflight.lastFinishedAt).toBe(t2);
+    expect(snap.staging.status).toBe('stale');
+    expect(snap.staging.lastFinishedAt).toBe(t2);
+    expect(snap.production.status).toBe('stale');
+    expect(snap.production.lastFinishedAt).toBe(t1);
+    expect(snap.github.lastFinishedAt).toBe(t2);
+  });
+
+  it('marks passed Quality/Stage/Prod steps stale immediately after a local file edit in a real Git workspace', async () => {
+    const ws = makeTempDir('pg-stale-e2e-');
+    const stateDir = makeTempDir('pg-stale-state-');
+    writeFile(ws, 'index.html', '<h1>v1</h1>');
+    writeFile(
+      ws,
+      '.pipegravity.json',
+      JSON.stringify({ gates: { fullVerify: 'node -e "console.log(\'ok\')"' } }),
+    );
+    const { execFileSync } = await import('node:child_process');
+    execFileSync('git', ['init'], { cwd: ws, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: ws, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: ws, stdio: 'ignore' });
+    execFileSync('git', ['add', '-A'], { cwd: ws, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: ws, stdio: 'ignore' });
+
+    const proc: ChildProcessWithoutNullStreams = spawn(
+      process.execPath,
+      [path.resolve('mcp/server.mjs')],
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, PLUGIN_DATA: stateDir },
+      },
+    );
+    let nextId = 1;
+    let buf = '';
+    const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+    proc.stdout.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      for (;;) {
+        const idx = buf.indexOf('\n');
+        if (idx === -1) break;
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (typeof msg.id === 'number' && pending.has(msg.id)) {
+            const p = pending.get(msg.id)!;
+            pending.delete(msg.id);
+            if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+            else p.resolve(msg.result);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    });
+    const request = (method: string, params?: Record<string, unknown>) =>
+      new Promise<any>((resolve, reject) => {
+        const id = nextId++;
+        pending.set(id, { resolve, reject });
+        proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params: params || {} })}\n`);
+      });
+
+    try {
+      await request('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'vitest', version: '1.0' },
+      });
+
+      await request('tools/call', {
+        name: 'app_run_step',
+        arguments: { workspacePath: ws, step: 'full_verify' },
+      });
+
+      let passedStatus = '';
+      for (let i = 0; i < 40; i += 1) {
+        const st = await request('tools/call', {
+          name: 'app_get_status',
+          arguments: { workspacePath: ws, passive: true },
+        });
+        const rec = st?.structuredContent?.steps?.full_verify;
+        if (rec && rec.status === 'passed') {
+          passedStatus = rec.status;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      expect(passedStatus).toBe('passed');
+
+      // Edit a tracked file locally and wait >2.1s for stamp cache TTL
+      writeFile(ws, 'index.html', '<h1>v2 - edited locally</h1>');
+      await new Promise((r) => setTimeout(r, 2150));
+
+      const afterEdit = await request('tools/call', {
+        name: 'app_get_status',
+        arguments: { workspacePath: ws, passive: true },
+      });
+      expect(afterEdit?.structuredContent?.steps?.full_verify?.status).toBe('stale');
+    } finally {
+      proc.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 80));
+    }
   });
 });

@@ -86,9 +86,25 @@ export function getStepWhyText(stepName) {
 function computeStageStatus(stepList, isRequired) {
   if (stepList.some((s) => s.status === 'running')) return 'running';
   if (stepList.some((s) => s.status === 'failed')) return 'failed';
+  if (stepList.some((s) => s.status === 'stale')) return 'stale';
   if (stepList.length > 0 && stepList.every((s) => s.status === 'passed')) return 'passed';
   if (stepList.some((s) => s.status === 'cancelled')) return 'cancelled';
   return isRequired ? 'pending' : 'optional';
+}
+
+function latestFinishedAt(...records) {
+  let best = '';
+  let bestMs = 0;
+  for (const r of records) {
+    const iso = r?.finishedAt;
+    if (!iso) continue;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms) && ms > bestMs) {
+      bestMs = ms;
+      best = iso;
+    }
+  }
+  return best;
 }
 
 /**
@@ -167,6 +183,7 @@ export function resolvePublishPipeline(snapshot, options = {}) {
     requirementLabel: 'Required',
     autoRunnable: Boolean(primaryCheckStep || gates.e2eTest),
     status: computeStageStatus(preflightSteps, true),
+    lastFinishedAt: latestFinishedAt(steps[primaryCheckStep], steps.e2e_test),
     steps: preflightSteps,
     badges: {
       secretSafe: true,
@@ -221,6 +238,7 @@ export function resolvePublishPipeline(snapshot, options = {}) {
     requirementLabel: hasStage ? 'Required before Prod' : 'Optional',
     autoRunnable: Boolean(activeStageDeployStep || gates.stageE2e),
     status: computeStageStatus(stagingSteps, hasStage),
+    lastFinishedAt: latestFinishedAt(steps[activeStageDeployStep], steps.deploy_stage, steps.stage_e2e),
     hasFastToggle: Boolean(gates.deployStage && gates.deployStageFast),
     activeDeployStep: activeStageDeployStep,
     stageUrl: stack.stageUrl || '',
@@ -238,11 +256,13 @@ export function resolvePublishPipeline(snapshot, options = {}) {
       ? 'running'
       : steps.deploy_prod?.status === 'failed' || steps.rollback_prod?.status === 'failed'
         ? 'failed'
-        : steps.deploy_prod?.status === 'cancelled' || steps.rollback_prod?.status === 'cancelled'
-          ? 'cancelled'
-          : steps.deploy_prod?.status === 'passed'
-            ? 'passed'
-            : 'optional';
+        : steps.deploy_prod?.status === 'stale'
+          ? 'stale'
+          : steps.deploy_prod?.status === 'cancelled' || steps.rollback_prod?.status === 'cancelled'
+            ? 'cancelled'
+            : steps.deploy_prod?.status === 'passed'
+              ? 'passed'
+              : 'optional';
   const production = {
     id: 'production',
     number: 3,
@@ -260,6 +280,7 @@ export function resolvePublishPipeline(snapshot, options = {}) {
     cloudIdentityLabel,
     dirtyOrUnpushed: Boolean(git.isRepo && dirtyOrUnpushed),
     status: prodStatus,
+    lastFinishedAt: latestFinishedAt(steps.deploy_prod, steps.rollback_prod),
     stageE2ePassed: Boolean(steps.stage_e2e?.status === 'passed'),
     checksPassed: Boolean(
       steps.full_verify?.status === 'passed' || steps.fast_check?.status === 'passed',
@@ -309,6 +330,7 @@ export function resolvePublishPipeline(snapshot, options = {}) {
     dirtyOrUnpushed,
     githubAccount: stack.githubAccount || git.ghLogin || '',
     status: githubStatus,
+    lastFinishedAt: latestFinishedAt(steps.git_sync),
   };
 
   // Guided Pre-Release Queue ("Ship to Staging" / "Run Pre-Release")
@@ -376,7 +398,10 @@ export function extractFailureHighlight(rawLog) {
         !/^\[(?:FAILED|PASSED|CANCELLED)\s*·/.test(l) &&
         !/^\[target\]\s+/.test(l) &&
         !/^\$\s+/.test(l) &&
-        !/^Running\s+\d+\s+test/i.test(l),
+        !/^Running\s+\d+\s+test/i.test(l) &&
+        !/not wrapped in act\(/i.test(l) &&
+        !/\b(?:NO_COLOR|FORCE_COLOR)\b.*(?:ignored|warning|conflict)/i.test(l) &&
+        !/The ['"]?(?:NO_COLOR|FORCE_COLOR)['"]? env/i.test(l),
     );
 
   const picked = [];
@@ -578,6 +603,27 @@ export function diagnoseStepFailure(rawLog, context = {}) {
       title: 'E2E Test Assertion Failed',
       explanation: `One or more browser test assertions failed${targetNote}.`,
       suggestion: 'Review the extracted failure summary below or click "Fix in Chat" to fix the root cause.',
+      highlight,
+    };
+  }
+
+  // 7b. Prettier / format:check formatting-only failure (1-click auto-fix candidate)
+  const hasRealTestOrTypeFailure =
+    /\berror ts\d{4}:/i.test(safeLog) ||
+    /\bassertionerror\b/i.test(safeLog) ||
+    /\bfail\s+\S+\.(?:test|spec)\./i.test(safeLog) ||
+    /\d+\)\s+\[[^\]]+\]\s*[›>]/.test(safeLog);
+  if (
+    !hasRealTestOrTypeFailure &&
+    /forgot to run prettier|code style issues found|run prettier with --write|prettier --check|format:check/i.test(
+      safeLog,
+    )
+  ) {
+    return {
+      category: 'format_failed',
+      title: 'Code Formatting Issues (Prettier)',
+      explanation: 'Only code formatting differs from Prettier rules — no logic or test failures were detected.',
+      suggestion: 'Click "Format & Fix" to auto-format your files, then re-run the check.',
       highlight,
     };
   }

@@ -162,6 +162,11 @@ export interface DetectedStack {
   packageManager: string;
   hasConfigFile: boolean;
   hasGcloudIgnore?: boolean;
+  prettier?: {
+    hasPrettier: boolean;
+    formatScript: string;
+    hasFormatOnSave: boolean;
+  };
   configFilePath?: string;
   configFileUri?: string;
   devCommand: string;
@@ -242,9 +247,10 @@ export interface EnvDoctorReport {
 }
 
 export interface StepRecord {
-  status: 'idle' | 'running' | 'passed' | 'failed' | 'cancelled';
+  status: 'idle' | 'running' | 'passed' | 'stale' | 'failed' | 'cancelled';
   durationMs?: number;
   finishedAt?: string;
+  stamp?: string;
 }
 
 export interface ActiveRun {
