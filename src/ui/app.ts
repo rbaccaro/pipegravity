@@ -193,12 +193,9 @@ let publishVisibilityDraft: 'private' | 'public' = 'private';
 let showRemoteForm = false;
 let remoteUrlDraft = '';
 let confirmDisconnectRemote = false;
-let showPublishPrForm = false;
-let prSubmitInFlight = false;
 let rebaseConflictFiles: string[] = [];
 let fetchingRemotes = false;
 let rebasingLatest = false;
-let confirmPushMainPublish = false;
 let confirmPushMainSettings = false;
 let useFastStageDeploy = false;
 type PublishStageId = 'preflight' | 'staging' | 'production' | 'github';
@@ -209,10 +206,6 @@ let guidedTotalSteps = 0;
 let guidedCompletedSteps = 0;
 let guidedLastRunId = '';
 let guidedCompletedMsg = '';
-let prTitleDraft = '';
-let prBranchDraft = '';
-let prDraftMode = true;
-let prTargetRepoDraft: 'upstream' | 'origin' = 'upstream';
 let selectedHostingProvider: 'firebase' | 'cloudrun' | 'custom' | null = null;
 let gitNameDraft = '';
 let gitEmailDraft = '';
@@ -718,7 +711,10 @@ function syncNavHighlights() {
   pubBtn.setAttribute('aria-expanded', String(publishPopoverOpen));
 
   $('btn-open-history').classList.toggle('active', activeDrawer === 'history');
-  $('btn-open-settings').classList.toggle('active', activeDrawer === 'settings');
+  $('btn-open-settings').classList.toggle('active', activeDrawer === 'settings' && settingsScope !== 'github');
+  document
+    .getElementById('btn-open-github')
+    ?.classList.toggle('active', activeDrawer === 'settings' && settingsScope === 'github');
 }
 
 function setPublishPopoverOpen(open: boolean) {
@@ -869,6 +865,17 @@ function formatDuration(ms?: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+function formatRelativeTime(iso?: string): string {
+  if (!iso) return '';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 45) return 'just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
 function renderStepPill(label: string, rec?: StepRecord): string {
   if (!rec || rec.status === 'idle') return '';
   if (rec.status === 'running') {
@@ -876,6 +883,9 @@ function renderStepPill(label: string, rec?: StepRecord): string {
   }
   if (rec.status === 'passed') {
     return `<span class="pg-badge success">✓ ${escapeHtml(label)} ${formatDuration(rec.durationMs)}</span>`;
+  }
+  if (rec.status === 'stale') {
+    return `<span class="pg-badge warning">↻ ${escapeHtml(label)} · Stale</span>`;
   }
   if (rec.status === 'cancelled') {
     return `<span class="pg-badge">${escapeHtml(label)} · Stopped</span>`;
@@ -1614,6 +1624,19 @@ function renderUnboundProjectOverlay() {
   });
 }
 
+function doesWorkspaceNeedRepublish(snap: PipeGravitySnapshot): boolean {
+  if (!snap.stack.prodUrl) return false;
+  const steps = snap.steps || {};
+  return (
+    steps.deploy_prod?.status === 'stale' ||
+    steps.deploy_stage?.status === 'stale' ||
+    steps.stage_e2e?.status === 'stale' ||
+    steps.full_verify?.status === 'stale' ||
+    steps.fast_check?.status === 'stale' ||
+    steps.e2e_test?.status === 'stale'
+  );
+}
+
 function updatePublishButtonState() {
   if (!snapshot) return;
   const pubDot = $('publish-status-dot');
@@ -1623,23 +1646,46 @@ function updatePublishButtonState() {
   const needsPreviewFirst =
     !snapshot.isPluginRepo && Boolean(snapshot.preview.devCommand) && !snapshot.preview.running;
   const lastRunFailed = snapshot.currentRun?.status === 'failed';
-  const dirtyOrUnpushed =
-    snapshot.git.isRepo && (snapshot.git.dirtyCount > 0 || snapshot.git.aheadCount > 0);
-  const hasProdUrl = Boolean(snapshot.stack.prodUrl);
 
   pubDot.classList.toggle('error', !isRunActive && (hasPreviewErr || lastRunFailed));
-  pubDot.classList.toggle('warn', isRunActive || (!hasPreviewErr && needsPreviewFirst));
+
+  const needsRepublish = doesWorkspaceNeedRepublish(snapshot);
+  pubDot.classList.toggle('warn', isRunActive || (!hasPreviewErr && (needsPreviewFirst || needsRepublish)));
   pubDot.classList.toggle(
     'live',
     !isRunActive &&
       !hasPreviewErr &&
       !needsPreviewFirst &&
+      !needsRepublish &&
       !lastRunFailed &&
       Boolean(snapshot.stack.prodUrl || snapshot.stack.stageUrl || snapshot.git.remoteUrl),
   );
 
   if (pubLabel) {
-    pubLabel.textContent = hasProdUrl && dirtyOrUnpushed ? 'Republish' : 'Publish';
+    pubLabel.textContent = needsRepublish ? 'Republish' : 'Publish';
+  }
+
+  const ghBtn = document.getElementById('btn-open-github');
+  const ghDot = document.getElementById('github-sync-dot');
+  if (ghBtn && ghDot) {
+    const g = snapshot.git;
+    const dirty = g.isRepo ? Number(g.dirtyCount) || 0 : 0;
+    const ahead = g.isRepo ? Number(g.aheadCount) || 0 : 0;
+    const behind = g.isRepo ? Math.max(Number(g.behindCount) || 0, Number(g.baseBehindCount) || 0) : 0;
+    const hasPending = Boolean(g.remoteUrl && (dirty > 0 || ahead > 0 || behind > 0));
+    ghDot.hidden = !hasPending;
+    ghDot.classList.toggle('behind', behind > 0 && dirty === 0 && ahead === 0);
+    if (!g.isRepo || !g.remoteUrl) {
+      ghBtn.title = 'Connect GitHub for backup, branches & PRs';
+    } else if (hasPending) {
+      const parts: string[] = [];
+      if (dirty > 0) parts.push(`${dirty} edited`);
+      if (ahead > 0) parts.push(`${ahead} unpushed`);
+      if (behind > 0) parts.push(`${behind} behind`);
+      ghBtn.title = `GitHub (${g.branch}): ${parts.join(' · ')} — click to sync or open PR`;
+    } else {
+      ghBtn.title = `GitHub (${g.branch}): synced — click for branches & PRs`;
+    }
   }
 }
 
@@ -1819,6 +1865,13 @@ function renderRunConsoleBlock(run: NonNullable<PipeGravitySnapshot['currentRun'
               : ''
           }
           ${
+            run.status === 'failed' &&
+            diagnosis?.category === 'format_failed' &&
+            snapshot?.stack?.prettier?.formatScript
+              ? `<button id="btn-format-fix" class="pg-pill-btn primary" type="button" title="Run ${escapeHtml(snapshot.stack.prettier.formatScript)}">${ICONS.sparkles} Format &amp; Fix</button>`
+              : ''
+          }
+          ${
             run.status === 'failed'
               ? `<button id="btn-rerun-step" class="pg-pill-btn" type="button" title="Re-run ${escapeHtml(run.label)}">${ICONS.reload} Re-run</button>`
               : ''
@@ -1892,12 +1945,31 @@ function bindRunConsoleListeners(rootEl: HTMLElement) {
       applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
     }
   });
+  rootEl.querySelector('#btn-format-fix')?.addEventListener('click', async (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const res = await callAppTool('app_run_format_fix');
+    if (res.structuredContent) {
+      applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+    }
+  });
   rootEl.querySelector('#btn-rerun-step')?.addEventListener('click', (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
     const r = snapshot?.currentRun;
     if (!r) return;
     if (r.step === 'deploy_prod' || r.step === 'rollback_prod') {
+      if (r.step === 'deploy_prod' && snapshot) {
+        const pipe = resolvePublishPipeline(snapshot, { useFastStageDeploy });
+        if (pipe.preflight.configured && pipe.preflight.status !== 'passed') {
+          showToast('Pass Stage 1 · Preflight first.');
+          return;
+        }
+        if (pipe.staging.configured && pipe.staging.status !== 'passed') {
+          showToast('Pass Stage 2 · Staging first.');
+          return;
+        }
+      }
       pendingProdAction = r.step;
       publishStageOverrides.production = true;
       setPublishPopoverOpen(true);
@@ -1975,7 +2047,7 @@ function renderPublishPopover() {
   pop.classList.toggle('open', publishPopoverOpen);
   if (!publishPopoverOpen || !snapshot) return;
 
-  const { gates, stageUrl, prodUrl, ecosystem, baseBranch } = snapshot.stack;
+  const { gates, stageUrl, prodUrl, ecosystem } = snapshot.stack;
   const g = snapshot.git;
   const run = snapshot.currentRun;
   const isRunning = run?.status === 'running';
@@ -1990,16 +2062,13 @@ function renderPublishPopover() {
   const hasProd = Boolean(gates.deployProd || prodUrl || gates.rollbackProd);
   const hasAnyCloud = hasStage || hasProd;
   const dirtyOrUnpushed = g.isRepo && (g.dirtyCount > 0 || g.aheadCount > 0);
-  const onDefaultBranch =
-    g.branch === g.defaultBranch || g.branch === 'main' || g.branch === 'master';
-  const isRepublish = Boolean(prodUrl && dirtyOrUnpushed);
+  const isRepublish = doesWorkspaceNeedRepublish(snapshot);
 
   const publishSteps = new Set([
     'fast_check',
     'full_verify',
     'e2e_test',
     'stage_e2e',
-    'git_sync',
     'deploy_stage',
     'deploy_stage_fast',
     'deploy_prod',
@@ -2014,14 +2083,11 @@ function renderPublishPopover() {
       run?.runId !== dismissedRunConsoleId);
 
   const pipeline = resolvePublishPipeline(snapshot, { useFastStageDeploy });
-  const { preflight, staging, production, github, preReleaseSteps, preReleaseLabel } = pipeline;
+  const { preflight, staging, production, preReleaseSteps, preReleaseLabel } = pipeline;
   const defaultExpanded = resolveDefaultStageExpanded(pipeline);
 
   const isStageOpen = (id: PublishStageId): boolean => {
     if (id === 'production' && pendingProdAction) return true;
-    if (id === 'github' && (showPublishPrForm || confirmPushMainPublish || rebaseConflictFiles.length > 0)) {
-      return true;
-    }
     const override = publishStageOverrides[id];
     if (typeof override === 'boolean') return override;
     return Boolean(defaultExpanded[id]);
@@ -2029,6 +2095,7 @@ function renderPublishPopover() {
 
   const renderStageStatusBadge = (status: string): string => {
     if (status === 'passed') return '<span class="pg-badge success">Passed</span>';
+    if (status === 'stale') return '<span class="pg-badge warning">Stale</span>';
     if (status === 'failed') return '<span class="pg-badge danger">Failed</span>';
     if (status === 'running') return '<span class="pg-badge warning">Running</span>';
     if (status === 'cancelled') return '<span class="pg-badge">Stopped</span>';
@@ -2064,9 +2131,11 @@ function renderPublishPopover() {
     status: string,
     bodyHtml: string,
     runAction?: { label: string; disabled: boolean; title?: string; primary?: boolean },
+    lastFinishedAt?: string,
   ): string => {
     const open = isStageOpen(id);
     const bodyId = `pub-stage-body-${id}`;
+    const lastRel = formatRelativeTime(lastFinishedAt);
     return `
       <div class="pg-pub-stage ${open ? '' : 'is-collapsed'}" data-stage-id="${id}">
         <div class="pg-pub-stage-header-row">
@@ -2099,6 +2168,7 @@ function renderPublishPopover() {
           }
         </div>
         <div id="${bodyId}" class="pg-pub-stage-body" ${open ? '' : 'hidden'}>
+          ${lastRel ? `<div class="pg-subtitle" style="font-size:10.5px;">Last run: ${escapeHtml(lastRel)}</div>` : ''}
           ${bodyHtml}
         </div>
       </div>`;
@@ -2232,6 +2302,7 @@ function renderPublishPopover() {
                   title: preflight.status === 'passed' ? 'Re-run Preflight checks' : 'Run Stage 1 · Preflight',
                 }
               : undefined,
+            preflight.lastFinishedAt,
           )
         : ''
     }
@@ -2296,6 +2367,7 @@ function renderPublishPopover() {
                   title: stagingLockedReason || (staging.status === 'passed' ? 'Re-run Staging deploy & E2E' : 'Run Stage 2 · Staging'),
                 }
               : undefined,
+            staging.lastFinishedAt,
           )
         : ''
     }
@@ -2398,184 +2470,8 @@ function renderPublishPopover() {
                   title: productionLockedReason || 'Open 2-step Production confirmation',
                 }
               : undefined,
+            production.lastFinishedAt,
           )
-        : ''
-    }
-
-    ${
-      github.visible && !releaseBlocked
-        ? (() => {
-            const hostType = github.hostType;
-            const isNonGithubWebHost = hostType === 'gitlab' || hostType === 'bitbucket';
-            const isGithubRemote = !isNonGithubWebHost;
-            const totalBehind = Math.max(g.behindCount || 0, g.baseBehindCount || 0);
-            const prTitleSlug = prTitleDraft
-              .trim()
-              .toLowerCase()
-              .replace(/[^a-z0-9]+/g, '-')
-              .replace(/^-|-$/g, '')
-              .slice(0, 32);
-            const suggestedPrBranch = prBranchDraft.trim() || (prTitleSlug ? `feat/${prTitleSlug}` : '');
-            return renderCollapsibleStage(
-              'github',
-              isGithubRemote ? ICONS.github : ICONS.branch,
-              `4 · ${escapeHtml(github.title)}`,
-              github.status,
-              `
-        <div class="pg-actions-row" style="gap:4px;flex-wrap:wrap;justify-content:space-between;">
-          <div class="pg-actions-row" style="gap:4px;flex-wrap:wrap;">
-            ${github.githubAccount && isGithubRemote ? `<span class="pg-badge mono" style="font-size:10px;">@${escapeHtml(github.githubAccount)}</span>` : ''}
-            <span class="pg-badge ${onDefaultBranch && dirtyOrUnpushed ? 'warning' : ''}" title="${onDefaultBranch ? 'Protected default branch' : 'Active feature branch'}">${onDefaultBranch && dirtyOrUnpushed ? '⚠ ' : ''}${escapeHtml(g.branch)}</span>
-          </div>
-          ${
-            g.remoteUrl
-              ? `<button id="pub-fetch-remotes" class="pg-header-icon-btn" ${isRunning || fetchingRemotes ? 'disabled' : ''} type="button" title="Check GitHub for new commits (git fetch)" aria-label="Check GitHub for new commits">${ICONS.reload}</button>`
-              : ''
-          }
-        </div>
-        <div class="pg-subtitle" style="font-size:11px;">
-          ${escapeHtml(github.subtitle)}
-          ${
-            g.remoteUrl
-              ? ` · <span class="mono">${dirtyOrUnpushed ? `↑${g.dirtyCount + g.aheadCount}` : '↑0'} ${totalBehind > 0 ? `↓${totalBehind}` : '↓0'}</span>`
-              : ''
-          }
-        </div>
-        ${
-          dirtyOrUnpushed && g.remoteUrl
-            ? `<div class="pg-pub-preview-gate" role="status" style="padding:7px 9px;gap:3px;">
-                 <div style="font-size:11.5px;font-weight:600;color:var(--pg-warning);">⚠ Unsynced local changes</div>
-                 <div class="pg-subtitle" style="font-size:11px;">Commit &amp; push so GitHub matches your workspace for traceability and rollback.</div>
-               </div>`
-            : ''
-        }
-        ${
-          totalBehind > 0 && g.remoteUrl
-            ? `<div class="pg-pub-preview-gate" style="padding:7px 9px;gap:5px;">
-                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                   <span style="font-size:11.5px;font-weight:600;color:var(--pg-warning);">↓ ${
-                     !onDefaultBranch && (g.baseBehindCount || 0) > 0
-                       ? `${escapeHtml(baseBranch || g.defaultBranch)} is ${g.baseBehindCount} commit${g.baseBehindCount === 1 ? '' : 's'} ahead`
-                       : `origin/${escapeHtml(g.branch)} is ${totalBehind} commit${totalBehind === 1 ? '' : 's'} ahead`
-                   }</span>
-                   <button id="pub-rebase-latest" class="pg-btn primary" style="height:24px;padding:0 8px;font-size:11px;" ${isRunning || rebasingLatest ? 'disabled' : ''} type="button">${rebasingLatest ? 'Rebasing…' : !onDefaultBranch && (g.baseBehindCount || 0) > 0 ? `Rebase onto ${escapeHtml(baseBranch || g.defaultBranch)}` : 'Pull & Rebase'}</button>
-                 </div>
-               </div>`
-            : ''
-        }
-        ${
-          rebaseConflictFiles.length > 0 && allowMsg
-            ? `<div class="pg-diag-banner" role="alert">
-                 <div style="font-size:11.5px;font-weight:600;color:var(--pg-danger);">Rebase conflict aborted safely</div>
-                 <div class="pg-subtitle mono" style="font-size:10.5px;">${escapeHtml(rebaseConflictFiles.slice(0, 4).join(', '))}</div>
-                 <button id="pub-resolve-conflict-chat" class="pg-btn primary" style="align-self:flex-start;" type="button">${ICONS.sparkles} Resolve Conflict in Chat</button>
-               </div>`
-            : ''
-        }
-        ${
-          g.remoteUrl
-            ? `
-          <div class="pg-actions-row">
-            ${
-              isGithubRemote
-                ? `<button id="pub-toggle-pr" class="pg-btn ${!hasStage && !hasProd ? 'primary' : ''}" ${isRunning ? 'disabled' : ''} type="button">${ICONS.branch} PR to GitHub</button>`
-                : g.remotePrUrl
-                  ? `<button class="pg-btn ${!hasStage && !hasProd ? 'primary' : ''}" data-open-url="${escapeHtml(g.remotePrUrl)}" type="button">${ICONS.branch} ${hostType === 'gitlab' ? 'Open Merge Request ↗' : 'Open Pull Request ↗'}</button>`
-                  : ''
-            }
-            ${
-              dirtyOrUnpushed
-                ? `<button id="pub-git-sync" class="pg-btn ${!isGithubRemote && !g.remotePrUrl && !hasStage && !hasProd ? 'primary' : ''}" ${isRunning ? 'disabled' : ''} type="button">${onDefaultBranch ? `↑ Push to ${escapeHtml(g.branch)}` : '↑ Commit &amp; Push'}</button>`
-                : ''
-            }
-            ${
-              totalBehind === 0
-                ? `<button id="pub-rebase-latest" class="pg-btn" ${isRunning || rebasingLatest ? 'disabled' : ''} type="button" title="Manually fetch and rebase onto latest remote commits">${rebasingLatest ? 'Rebasing…' : '↓ Rebase'}</button>`
-                : ''
-            }
-          </div>
-          ${
-            confirmPushMainPublish && onDefaultBranch
-              ? `<div class="pg-confirm-box" role="alertdialog" aria-label="Confirm direct push to protected branch">
-                   <span><strong>⚠ Protected branch (<code>${escapeHtml(g.branch)}</code>)</strong> — pushing directly bypasses Pull Request review.</span>
-                   <div class="pg-actions-row">
-                     ${
-                       isGithubRemote
-                         ? `<button id="pub-switch-to-pr" class="pg-btn primary" type="button">${ICONS.branch} Create Branch &amp; PR Instead</button>`
-                         : ''
-                     }
-                     <button id="pub-confirm-push-main" class="pg-btn danger" ${isRunning ? 'disabled' : ''} type="button">Push Directly to ${escapeHtml(g.branch)}</button>
-                     <button id="pub-cancel-push-main" class="pg-btn" type="button">Cancel</button>
-                   </div>
-                 </div>`
-              : ''
-          }
-          ${
-            isGithubRemote && showPublishPrForm
-              ? `
-            <div class="pg-field-grid" style="padding-top:4px;">
-              ${
-                onDefaultBranch
-                  ? `<div class="pg-pub-preview-gate" role="alert" style="padding:7px 9px;gap:4px;">
-                       <div style="font-size:11.5px;font-weight:600;color:var(--pg-warning);">⚠ You are on <code>${escapeHtml(g.branch)}</code> (not a feature branch)</div>
-                       <div class="pg-subtitle" style="font-size:11px;">PipeGravity will automatically create a new feature branch off <code>${escapeHtml(g.branch)}</code> and open your PR from it.</div>
-                     </div>`
-                  : `<div class="pg-subtitle" style="font-size:11px;color:var(--pg-success);">
-                       ✓ PR from <code>${escapeHtml(g.branch)}</code> → <code>${escapeHtml(baseBranch || g.defaultBranch)}</code>${
-                         dirtyOrUnpushed
-                           ? ` (${g.dirtyCount > 0 ? `${g.dirtyCount} edited` : ''}${g.dirtyCount > 0 && g.aheadCount > 0 ? ' · ' : ''}${g.aheadCount > 0 ? `${g.aheadCount} ahead` : ''})`
-                           : ''
-                       }
-                     </div>`
-              }
-              <input id="pub-pr-title" class="pg-input" type="text" placeholder="Pull Request title" value="${escapeHtml(prTitleDraft)}" />
-              ${
-                onDefaultBranch
-                  ? `<label class="pg-field-label" style="margin:0;">New Feature Branch Name
-                       <input id="pub-pr-branch" class="pg-input mono" type="text" placeholder="${escapeHtml(suggestedPrBranch || 'feat/my-change')}" value="${escapeHtml(prBranchDraft)}" />
-                     </label>`
-                  : ''
-              }
-              <div class="pg-actions-row">
-                <select id="pub-pr-mode" class="pg-input" style="flex:1;">
-                  <option value="draft" ${prDraftMode ? 'selected' : ''}>Draft PR</option>
-                  <option value="ready" ${!prDraftMode ? 'selected' : ''}>Ready PR</option>
-                </select>
-                ${
-                  g.isFork
-                    ? `<select id="pub-pr-target" class="pg-input" style="flex:1;">
-                        <option value="upstream" ${prTargetRepoDraft === 'upstream' ? 'selected' : ''}>Upstream</option>
-                        <option value="origin" ${prTargetRepoDraft === 'origin' ? 'selected' : ''}>My Fork</option>
-                      </select>`
-                    : ''
-                }
-              </div>
-              <div class="pg-actions-row">
-                <button id="pub-submit-pr" class="pg-btn primary" ${!g.ghAuthenticated || isRunning || prSubmitInFlight ? 'disabled' : ''} type="button">
-                  ${prSubmitInFlight ? 'Opening PR…' : prDraftMode ? 'Open Draft PR' : 'Open Pull Request'}
-                </button>
-                <button id="pub-cancel-pr" class="pg-btn" ${prSubmitInFlight ? 'disabled' : ''} type="button">Cancel</button>
-              </div>
-              ${!g.ghAuthenticated ? `<div class="pg-subtitle">Sign in via GitHub CLI (<code>gh auth login</code>) in Settings → GitHub first.</div>` : ''}
-            </div>`
-              : ''
-          }`
-            : `
-          <div class="pg-actions-row">
-            <button id="pub-go-github-sync" class="pg-btn" type="button">${ICONS.github} Connect Git Remote →</button>
-          </div>`
-        }`,
-              g.remoteUrl && dirtyOrUnpushed
-                ? {
-                    label: 'Sync',
-                    disabled: isRunning || guidedInFlight,
-                    title: onDefaultBranch
-                      ? `Confirm push to protected branch ${g.branch}`
-                      : `Commit & push changes to ${g.branch}`,
-                  }
-                : undefined,
-            );
-          })()
         : ''
     }
 
@@ -2671,15 +2567,6 @@ function renderPublishPopover() {
         pendingProdAction = 'deploy_prod';
         publishStageOverrides.production = true;
         renderPublishPopover();
-      } else if (stageId === 'github') {
-        if (onDefaultBranch) {
-          confirmPushMainPublish = true;
-          showPublishPrForm = false;
-          publishStageOverrides.github = true;
-          renderPublishPopover();
-          return;
-        }
-        void triggerStep('git_sync', false, '');
       }
     });
   });
@@ -2739,136 +2626,6 @@ function renderPublishPopover() {
     selectedHostingProvider = 'custom';
     openDrawer('settings', 'hosting');
   });
-  pop.querySelector('#pub-go-github-sync')?.addEventListener('click', () => {
-    setPublishPopoverOpen(false);
-    openDrawer('settings', 'github');
-  });
-
-  pop.querySelector('#pub-toggle-pr')?.addEventListener('click', () => {
-    showPublishPrForm = !showPublishPrForm;
-    confirmPushMainPublish = false;
-    renderPublishPopover();
-  });
-  pop.querySelector('#pub-cancel-pr')?.addEventListener('click', () => {
-    showPublishPrForm = false;
-    renderPublishPopover();
-  });
-  const pubPrTitleInp = pop.querySelector('#pub-pr-title') as HTMLInputElement | null;
-  pubPrTitleInp?.addEventListener('input', () => {
-    prTitleDraft = pubPrTitleInp.value;
-  });
-  const pubPrBranchInp = pop.querySelector('#pub-pr-branch') as HTMLInputElement | null;
-  pubPrBranchInp?.addEventListener('input', () => {
-    prBranchDraft = pubPrBranchInp.value;
-  });
-  const pubPrModeSel = pop.querySelector('#pub-pr-mode') as HTMLSelectElement | null;
-  pubPrModeSel?.addEventListener('change', () => {
-    prDraftMode = pubPrModeSel.value !== 'ready';
-    renderPublishPopover();
-  });
-  const pubPrTargetSel = pop.querySelector('#pub-pr-target') as HTMLSelectElement | null;
-  pubPrTargetSel?.addEventListener('change', () => {
-    prTargetRepoDraft = pubPrTargetSel.value === 'origin' ? 'origin' : 'upstream';
-  });
-  pop.querySelector('#pub-submit-pr')?.addEventListener('click', async () => {
-    if (prSubmitInFlight) return;
-    prSubmitInFlight = true;
-    const capturedTitle = (pubPrTitleInp?.value || prTitleDraft || '').trim();
-    const capturedBranch = (pubPrBranchInp?.value || prBranchDraft || '').trim();
-    prTitleDraft = capturedTitle;
-    prBranchDraft = capturedBranch;
-    renderPublishPopover();
-    try {
-      const res = await callAppTool('app_create_pr', {
-        draft: prDraftMode,
-        targetRepo: g.isFork ? prTargetRepoDraft : 'origin',
-        prTitle: capturedTitle || undefined,
-        branchName: onDefaultBranch && capturedBranch ? capturedBranch : undefined,
-      });
-      const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
-      const prRes = nextSnap?.draftPrResult;
-      if (prRes?.ok && prRes.prUrl) {
-        showPublishPrForm = false;
-        prTitleDraft = '';
-        prBranchDraft = '';
-        if (nextSnap) applySnapshot(nextSnap);
-        showToast(prRes.existing ? `Updated existing PR: ${prRes.prUrl}` : `PR opened: ${prRes.prUrl}`);
-        void openUrlOrPane(prRes.prUrl);
-      } else {
-        if (nextSnap) applySnapshot(nextSnap);
-        showToast(prRes?.error || 'Could not create Pull Request.');
-      }
-    } finally {
-      prSubmitInFlight = false;
-      if (publishPopoverOpen) renderPublishPopover();
-    }
-  });
-  pop.querySelector('#pub-fetch-remotes')?.addEventListener('click', async () => {
-    if (fetchingRemotes) return;
-    fetchingRemotes = true;
-    renderPublishPopover();
-    try {
-      const res = await callAppTool('app_github_collab', { action: 'fetch_remotes' });
-      const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
-      if (nextSnap) applySnapshot(nextSnap);
-      const cr = nextSnap?.collabResult as { ok?: boolean; message?: string; error?: string } | undefined;
-      showToast(cr?.ok ? cr.message || 'Checked GitHub for updates.' : cr?.error || 'Fetch failed.');
-    } finally {
-      fetchingRemotes = false;
-      if (publishPopoverOpen) renderPublishPopover();
-    }
-  });
-  pop.querySelector('#pub-rebase-latest')?.addEventListener('click', async () => {
-    if (rebasingLatest) return;
-    rebasingLatest = true;
-    renderPublishPopover();
-    try {
-      const res = await callAppTool('app_github_collab', { action: 'rebase_latest' });
-      const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
-      const cr = nextSnap?.collabResult as
-        | { ok?: boolean; message?: string; error?: string; conflict?: boolean; conflictingFiles?: string[] }
-        | undefined;
-      rebaseConflictFiles = cr?.conflict && Array.isArray(cr.conflictingFiles) ? cr.conflictingFiles : [];
-      if (nextSnap) applySnapshot(nextSnap);
-      showToast(cr?.ok ? cr.message || 'Rebased onto latest!' : cr?.error || 'Rebase failed.');
-    } finally {
-      rebasingLatest = false;
-      if (publishPopoverOpen) renderPublishPopover();
-    }
-  });
-  pop.querySelector('#pub-resolve-conflict-chat')?.addEventListener('click', () => {
-    const files = rebaseConflictFiles.join(', ');
-    rebaseConflictFiles = [];
-    setPublishPopoverOpen(false);
-    void sendPromptToAgent(
-      `Rebasing \`${snapshot?.workspace || ''}\` onto the latest remote branch hit overlapping edits in: ${files}. Please inspect these files, merge both sets of changes cleanly without losing work, and verify tests pass.`,
-      'Sent merge conflict files to chat.',
-    );
-  });
-
-  pop.querySelector('#pub-git-sync')?.addEventListener('click', () => {
-    if (onDefaultBranch) {
-      confirmPushMainPublish = true;
-      showPublishPrForm = false;
-      renderPublishPopover();
-      return;
-    }
-    void triggerStep('git_sync', false, '');
-  });
-  pop.querySelector('#pub-switch-to-pr')?.addEventListener('click', () => {
-    confirmPushMainPublish = false;
-    showPublishPrForm = true;
-    renderPublishPopover();
-  });
-  pop.querySelector('#pub-confirm-push-main')?.addEventListener('click', () => {
-    confirmPushMainPublish = false;
-    renderPublishPopover();
-    void triggerStep('git_sync', false, '');
-  });
-  pop.querySelector('#pub-cancel-push-main')?.addEventListener('click', () => {
-    confirmPushMainPublish = false;
-    renderPublishPopover();
-  });
 
   if (!hasAnyCloud) {
     pop.querySelector('#pub-cloud-open-settings')?.addEventListener('click', () => {
@@ -2914,6 +2671,10 @@ function renderPublishPopover() {
   });
 
   pop.querySelector('#btn-req-prod')?.addEventListener('click', () => {
+    if (productionLockedReason) {
+      showToast(productionLockedReason);
+      return;
+    }
     pendingProdAction = 'deploy_prod';
     renderPublishPopover();
   });
@@ -4819,11 +4580,19 @@ function renderSettingsDrawer() {
       }
       void triggerStep('git_sync', false, '');
     });
-    document.getElementById('gh-switch-to-pr')?.addEventListener('click', () => {
+    document.getElementById('gh-switch-to-pr')?.addEventListener('click', async () => {
       confirmPushMainSettings = false;
-      showPublishPrForm = true;
-      openDrawer(null);
-      setPublishPopoverOpen(true);
+      renderSettingsDrawer();
+      const res = await callAppTool('app_create_pr', { draft: true, targetRepo: g.isFork ? 'upstream' : 'origin' });
+      const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
+      const prRes = nextSnap?.draftPrResult;
+      if (nextSnap) applySnapshot(nextSnap);
+      if (prRes?.ok && prRes.prUrl) {
+        showToast(prRes.existing ? `Updated existing PR: ${prRes.prUrl}` : `Draft PR opened: ${prRes.prUrl}`);
+        void openUrlOrPane(prRes.prUrl);
+      } else {
+        showToast(prRes?.error || 'Could not create Pull Request.');
+      }
     });
     document.getElementById('gh-confirm-push-main')?.addEventListener('click', () => {
       confirmPushMainSettings = false;
@@ -4834,10 +4603,18 @@ function renderSettingsDrawer() {
       confirmPushMainSettings = false;
       renderSettingsDrawer();
     });
-    document.getElementById('btn-jump-publish-pr')?.addEventListener('click', () => {
-      showPublishPrForm = true;
-      openDrawer(null);
-      setPublishPopoverOpen(true);
+    document.getElementById('btn-jump-publish-pr')?.addEventListener('click', async () => {
+      showToast('Opening Draft PR on GitHub…');
+      const res = await callAppTool('app_create_pr', { draft: true, targetRepo: g.isFork ? 'upstream' : 'origin' });
+      const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
+      const prRes = nextSnap?.draftPrResult;
+      if (nextSnap) applySnapshot(nextSnap);
+      if (prRes?.ok && prRes.prUrl) {
+        showToast(prRes.existing ? `Updated existing PR: ${prRes.prUrl}` : `Draft PR opened: ${prRes.prUrl}`);
+        void openUrlOrPane(prRes.prUrl);
+      } else {
+        showToast(prRes?.error || 'Could not create Pull Request.');
+      }
     });
     const ghAcctSel = document.getElementById('set-gh-account') as HTMLSelectElement | null;
     ghAcctSel?.addEventListener('change', async () => {
@@ -4999,6 +4776,15 @@ function renderSettingsDrawer() {
         run.runId !== dismissedRunConsoleId);
 
     body.innerHTML = `
+      ${
+        s.prettier?.hasPrettier && !s.prettier.hasFormatOnSave
+          ? `<div class="pg-pub-preview-gate" role="status" style="padding:8px 10px;gap:5px;">
+               <div style="font-size:11.5px;font-weight:600;color:var(--pg-warning);">Tip: Enable Format on Save (Prettier)</div>
+               <div class="pg-subtitle" style="font-size:11px;">Saves time by auto-formatting files in VS Code / Antigravity so <code>format:check</code> never fails unexpectedly.</div>
+               <button id="btn-enable-format-save" class="pg-btn" style="align-self:flex-start;height:24px;padding:0 8px;font-size:11px;" type="button">Enable Format on Save</button>
+             </div>`
+          : ''
+      }
       <div class="pg-subcard">
         <div class="pg-card-head">
           <strong style="font-size:12.5px;">Project Instructions (Antigravity)</strong>
@@ -5136,6 +4922,13 @@ function renderSettingsDrawer() {
         const st = (btn as HTMLElement).dataset.runStep || '';
         if (st) void triggerStep(st, false);
       });
+    });
+    document.getElementById('btn-enable-format-save')?.addEventListener('click', async () => {
+      const res = await callAppTool('app_enable_format_on_save');
+      if (res.structuredContent) {
+        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+        showToast('Enabled Format on Save in .vscode/settings.json!');
+      }
     });
     document.getElementById('btn-create-agents-md')?.addEventListener('click', () => {
       void sendPromptToAgent(
@@ -7005,6 +6798,8 @@ function ensurePollingMode() {
 function mountStaticIcons() {
   $('btn-open-history').innerHTML = ICONS.history;
   $('settings-icon-slot').innerHTML = ICONS.settings;
+  const ghIconSlot = document.getElementById('github-icon-slot');
+  if (ghIconSlot) ghIconSlot.innerHTML = ICONS.github;
   $('btn-nav-reload').innerHTML = ICONS.reload;
   $('btn-device-cycle').innerHTML = ICONS.desktop;
   $('btn-rotate').innerHTML = ICONS.rotate;
@@ -7028,6 +6823,14 @@ function setupDomListeners() {
   $('btn-open-history').addEventListener('click', () =>
     openDrawer(activeDrawer === 'history' ? null : 'history'),
   );
+  document.getElementById('btn-open-github')?.addEventListener('click', () => {
+    setPublishPopoverOpen(false);
+    if (activeDrawer === 'settings' && settingsScope === 'github') {
+      openDrawer(null);
+    } else {
+      openDrawer('settings', 'github');
+    }
+  });
   $('btn-open-settings').addEventListener('click', () =>
     openDrawer(activeDrawer === 'settings' ? null : 'settings'),
   );
@@ -7062,6 +6865,16 @@ function setupDomListeners() {
     if (!pop.contains(target) && !trigger.contains(target)) {
       setPublishPopoverOpen(false);
     }
+  });
+
+  // Close popovers when the user clicks inside the cross-origin live preview <iframe>
+  // (iframe clicks do not bubble to parent document click listeners).
+  window.addEventListener('blur', () => {
+    window.setTimeout(() => {
+      if (document.activeElement?.tagName === 'IFRAME' && publishPopoverOpen) {
+        setPublishPopoverOpen(false);
+      }
+    }, 0);
   });
 
   document.getElementById('btn-dismiss-width-tip')?.addEventListener('click', () => {
