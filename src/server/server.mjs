@@ -487,10 +487,39 @@ function getWorkspaceStepsReadOnly(ws) {
   return sanitized;
 }
 
+const DOWNSTREAM_STEPS = {
+  fast_check: ['e2e_test', 'deploy_stage', 'stage_e2e', 'deploy_prod'],
+  full_verify: ['e2e_test', 'deploy_stage', 'stage_e2e', 'deploy_prod'],
+  e2e_test: ['deploy_stage', 'stage_e2e', 'deploy_prod'],
+  deploy_stage: ['stage_e2e', 'deploy_prod'],
+  deploy_stage_fast: ['stage_e2e', 'deploy_prod'],
+  stage_e2e: ['deploy_prod'],
+};
+
 function setWorkspaceStepRecord(ws, key, record) {
   const pState = getProjectState(ws);
   pState.stepHistory = { ...(pState.stepHistory || {}), [key]: record };
   persistProjectState(ws, pState);
+}
+
+function invalidateDownstreamSteps(ws, stepName) {
+  const downstream = DOWNSTREAM_STEPS[stepName];
+  if (!downstream || downstream.length === 0) return;
+  const pState = getProjectState(ws);
+  const history = pState.stepHistory || {};
+  let changed = false;
+  const next = { ...history };
+  for (const key of downstream) {
+    const rec = next[key];
+    if (rec && rec.status === 'passed') {
+      next[key] = { ...rec, status: 'stale' };
+      changed = true;
+    }
+  }
+  if (changed) {
+    pState.stepHistory = next;
+    persistProjectState(ws, pState);
+  }
 }
 
 function getEffectiveDevPort(session, stack) {
@@ -2115,6 +2144,7 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
       logTail: '',
     };
     setWorkspaceStepRecord(ws, def.recordKey, { status: 'running' });
+  invalidateDownstreamSteps(ws, stepName);
 
     const abortController = new AbortController();
     session.activeAbortController = abortController;
@@ -2371,6 +2401,7 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
     phases: {},
   };
   setWorkspaceStepRecord(ws, def.recordKey, { status: 'running' });
+  invalidateDownstreamSteps(ws, stepName);
 
   const launchStepChild = (cmdStartedAt) => {
     if (!session.currentRun || session.currentRun.runId !== runId || session.currentRun.status === 'cancelled') {
@@ -2493,6 +2524,39 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
         finishedAt: new Date(finishedAt).toISOString(),
         ...(endStamp ? { stamp: endStamp } : {}),
       });
+      if (
+        nextStatus === 'passed' &&
+        (stepName === 'deploy_stage' || stepName === 'deploy_stage_fast' || stepName === 'deploy_prod')
+      ) {
+        const postUrl =
+          extractDeployedUrlFromLog(session.currentRun?.logTail || '') ||
+          (stepName === 'deploy_prod' ? stack.prodUrl : stack.stageUrl);
+        if (postUrl && /^https?:\/\//i.test(postUrl)) {
+          void probeStageHealth(postUrl, { timeoutMs: 4000 }).then((health) => {
+            const checkedAt = new Date().toISOString();
+            const healthObj = {
+              ok: Boolean(health.ok),
+              status: health.status,
+              url: health.url,
+              ...(health.reason ? { reason: health.reason } : {}),
+              checkedAt,
+            };
+            if (session.currentRun && session.currentRun.runId === runId) {
+              session.currentRun.postDeployHealth = health;
+              session.currentRun.logTail = (
+                session.currentRun.logTail +
+                (health.ok
+                  ? `[post-deploy] Live & Healthy (${health.url} · HTTP ${health.status})\n`
+                  : `[post-deploy] Deployed, health check failed (${health.url} · ${health.reason || `HTTP ${health.status}`})\n`)
+              ).slice(-28000);
+            }
+            const cur = getProjectState(ws).stepHistory?.[def.recordKey];
+            if (cur && cur.status === 'passed') {
+              setWorkspaceStepRecord(ws, def.recordKey, { ...cur, health: healthObj });
+            }
+          });
+        }
+      }
       session.activeChild = null;
     });
   };
@@ -2541,6 +2605,33 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
           finishedAt: new Date(finishedAt).toISOString(),
         });
         return;
+      }
+      void probeStageHealth(targetUrl, { timeoutMs: 3500 }).then((health) => {
+        if (!session.currentRun || session.currentRun.runId !== runId || session.currentRun.status === 'cancelled') {
+          return;
+        }
+        if (!health.ok) {
+          session.currentRun.stageHealthIssue = health;
+        }
+        launchStepChild(Date.now());
+      });
+    });
+  } else if (stepName === 'e2e_test' && stack.stageUrl && /^https?:\/\//i.test(stack.stageUrl)) {
+    const abortController = new AbortController();
+    session.activeAbortController = abortController;
+    void probeStageHealth(stack.stageUrl, { signal: abortController.signal }).then((health) => {
+      if (session.activeAbortController === abortController) {
+        session.activeAbortController = null;
+      }
+      if (!session.currentRun || session.currentRun.runId !== runId || session.currentRun.status === 'cancelled') {
+        return;
+      }
+      if (!health.ok) {
+        session.currentRun.stageHealthIssue = health;
+        session.currentRun.logTail = (
+          session.currentRun.logTail +
+          `[preview-health] Preview server check returned ${health.status || 'no response'} (${health.reason || 'unhealthy'}). Click "Update Preview Server" to deploy the latest fix.\n`
+        ).slice(-28000);
       }
       launchStepChild(Date.now());
     });
@@ -2607,6 +2698,82 @@ function computeWorkspaceStamp(ws, { force = false } = {}) {
     workspaceStampCache.set(ws, { ts: now, stamp: '' });
     return '';
   }
+}
+
+function probeStageHealth(stageUrl, { signal, timeoutMs = 3500 } = {}) {
+  return new Promise((resolve) => {
+    let healthUrl = '';
+    let parsed;
+    try {
+      const base = new URL(stageUrl);
+      healthUrl = new URL('/api/health', base.origin).toString();
+      parsed = new URL(healthUrl);
+    } catch {
+      resolve({ ok: false, status: 0, url: stageUrl, reason: 'invalid URL' });
+      return;
+    }
+    const client = parsed.protocol === 'https:' ? https : http;
+    let settled = false;
+    const done = (res) => {
+      if (settled) return;
+      settled = true;
+      resolve({ ...res, url: healthUrl });
+    };
+    const req = client.request(
+      parsed,
+      {
+        method: 'GET',
+        timeout: timeoutMs,
+        headers: {
+          'User-Agent': 'PipeGravity-Health/1.0',
+          'Cache-Control': 'no-store',
+        },
+      },
+      (res) => {
+        const status = Number(res.statusCode) || 0;
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          if (body.length < 4096) body += chunk;
+        });
+        res.on('end', () => {
+          if (status < 200 || status >= 300) {
+            done({ ok: false, status, reason: `HTTP ${status}` });
+            return;
+          }
+          try {
+            const json = JSON.parse(body);
+            if (json && typeof json === 'object' && json.ok === false) {
+              done({ ok: false, status, reason: 'Preview health reported not ready' });
+              return;
+            }
+          } catch {
+            // Non-JSON 2xx is healthy
+          }
+          done({ ok: true, status });
+        });
+      },
+    );
+    const onAbort = () => {
+      req.destroy(new Error('aborted'));
+      done({ ok: true, status: 0 });
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    req.on('timeout', () => {
+      req.destroy(new Error('timeout'));
+      done({ ok: false, status: 0, reason: 'timed out' });
+    });
+    req.on('error', (err) => {
+      done({ ok: false, status: 0, reason: err?.message || 'unreachable' });
+    });
+    req.end();
+  });
 }
 
 function probeHttpStatusOnce(targetUrl, { signal, timeoutMs = 5000 } = {}) {

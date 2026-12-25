@@ -471,18 +471,46 @@ export function extractFailureHighlight(rawLog) {
 }
 
 /**
+ * Detects whether a local `e2e_test` failure looks like a remote backend / API mismatch
+ * (for example, an endpoint or schema change not yet deployed to Staging).
+ * 100% project-agnostic and secret-safe.
+ *
+ * @param {string} rawLog
+ * @returns {boolean}
+ */
+export function isRemoteBackendMismatch(rawLog) {
+  const safe = sanitizeCommandOrLog(rawLog || '');
+  if (!safe) return false;
+  return (
+    /\/api\/[^\s'")]*[\s\S]{0,120}(?:\b(?:404|405|500|501|502|503|409|422)\b|not found|method not allowed|internal server error|bad gateway|service unavailable)/i.test(
+      safe,
+    ) ||
+    /(?:expected|status(?:\s+code)?|received)[^\n]{0,40}\b(?:404|405|501|502|503)\b/i.test(safe) ||
+    /\b(?:api|backend|endpoint|route|schema|migration|contract)\s+(?:mismatch|not\s+found|missing|out\s+of\s+date|not\s+deployed)\b/i.test(
+      safe,
+    ) ||
+    /\b(?:unknown field|cannot query field|missing column|no such table|relation .+ does not exist)\b/i.test(
+      safe,
+    ) ||
+    /\bcors\b.*\b(?:blocked|error|policy|header)\b/i.test(safe)
+  );
+}
+
+/**
  * Agnostically inspects failing step stderr/stdout for high-frequency root causes
  * and returns a concise, secret-safe plain-English diagnosis + suggested fix.
  *
  * @param {string} rawLog
  * @param {{ step?: string, command?: string, targetUrl?: string }} [context]
- * @returns {{ category: string, title: string, explanation: string, suggestion: string, highlight: string }}
+ * @returns {{ category: string, title: string, explanation: string, suggestion: string, highlight: string, suggestDeployStageFirst?: boolean }}
  */
 export function diagnoseStepFailure(rawLog, context = {}) {
   const safeLog = sanitizeCommandOrLog(rawLog || '');
   const lower = safeLog.toLowerCase();
   const highlight = extractFailureHighlight(safeLog);
   const targetNote = context.targetUrl ? ` against ${sanitizeCommandOrLog(context.targetUrl)}` : '';
+  const suggestDeployStageFirst =
+    context.step === 'e2e_test' && isRemoteBackendMismatch(safeLog);
 
   // 1. Secret scanner block
   if (/secret scanner blocked/i.test(safeLog)) {
@@ -504,9 +532,9 @@ export function diagnoseStepFailure(rawLog, context = {}) {
   ) {
     return {
       category: 'playwright_browser_missing',
-      title: 'Playwright Browser Binary Missing',
-      explanation: 'Playwright could not find the Chromium browser binary required to run E2E tests.',
-      suggestion: 'Run `npx playwright install chromium` in your workspace and re-run the step.',
+      title: 'Playwright Browser Missing',
+      explanation: 'The browser needed for automated visual checks is not installed yet.',
+      suggestion: 'Click "Fix in Chat" to install it automatically, then re-run this check.',
       highlight,
     };
   }
@@ -601,9 +629,14 @@ export function diagnoseStepFailure(rawLog, context = {}) {
     return {
       category: 'e2e_failed',
       title: 'E2E Test Assertion Failed',
-      explanation: `One or more browser test assertions failed${targetNote}.`,
-      suggestion: 'Review the extracted failure summary below or click "Fix in Chat" to fix the root cause.',
+      explanation: suggestDeployStageFirst
+        ? 'Your live Preview server still has an older version or returned a backend error.'
+        : `One or more browser test assertions failed${targetNote}.`,
+      suggestion: suggestDeployStageFirst
+        ? 'Your live Preview server still has an older version. Click "Deploy Fix to Preview" to update it, then re-check.'
+        : 'Review the extracted failure summary below or click "Fix in Chat" to fix the root cause.',
       highlight,
+      ...(suggestDeployStageFirst ? { suggestDeployStageFirst: true } : {}),
     };
   }
 
@@ -650,8 +683,13 @@ export function diagnoseStepFailure(rawLog, context = {}) {
   return {
     category: 'command_failed',
     title: 'Pipeline Step Exited with Error',
-    explanation: `${stepLabel} exited with a non-zero status code${targetNote}.`,
-    suggestion: 'Review the sanitized log tail below or click "Fix in Chat" for guided troubleshooting.',
+    explanation: suggestDeployStageFirst
+      ? 'Your live Preview server still has an older version or returned a backend error.'
+      : `${stepLabel} exited with a non-zero status code${targetNote}.`,
+    suggestion: suggestDeployStageFirst
+      ? 'Your live Preview server still has an older version. Click "Deploy Fix to Preview" to update it, then re-check.'
+      : 'Review the sanitized log tail below or click "Fix in Chat" for guided troubleshooting.',
     highlight,
+    ...(suggestDeployStageFirst ? { suggestDeployStageFirst: true } : {}),
   };
 }

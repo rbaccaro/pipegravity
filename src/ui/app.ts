@@ -10,7 +10,6 @@ import {
   diagnoseStepFailure,
   formatBoundedFailureLog,
   getStepWhyText,
-  resolveDefaultStageExpanded,
   resolvePublishPipeline,
   sanitizeCommandOrLog,
 } from '../server/publish-pipeline.mjs';
@@ -198,14 +197,22 @@ let fetchingRemotes = false;
 let rebasingLatest = false;
 let confirmPushMainSettings = false;
 let useFastStageDeploy = false;
-type PublishStageId = 'preflight' | 'staging' | 'production' | 'github';
-let publishStageOverrides: Partial<Record<PublishStageId, boolean>> = {};
+type PublishStepCardId =
+  | 'fast_check'
+  | 'full_verify'
+  | 'e2e_test'
+  | 'deploy_stage'
+  | 'deploy_stage_fast'
+  | 'stage_e2e'
+  | 'deploy_prod';
+let publishStageOverrides: Partial<Record<PublishStepCardId, boolean>> = {};
 let guidedQueue: string[] = [];
 let guidedActiveStep = '';
 let guidedTotalSteps = 0;
 let guidedCompletedSteps = 0;
 let guidedLastRunId = '';
 let guidedCompletedMsg = '';
+const e2eFailureTracker = new Map<string, { sig: string; count: number; lastRunId: string }>();
 let selectedHostingProvider: 'firebase' | 'cloudrun' | 'custom' | null = null;
 let gitNameDraft = '';
 let gitEmailDraft = '';
@@ -1832,6 +1839,15 @@ function renderRunConsoleBlock(run: NonNullable<PipeGravitySnapshot['currentRun'
     ctxBadges.push(`PLAYWRIGHT_BASE_URL=${displayTarget}`);
   }
 
+  const stageDeployStepForFix =
+    snapshot?.stack?.gates?.deployStage
+      ? useFastStageDeploy && snapshot.stack.gates.deployStageFast
+        ? 'deploy_stage_fast'
+        : 'deploy_stage'
+      : snapshot?.stack?.gates?.deployStageFast
+        ? 'deploy_stage_fast'
+        : '';
+
   const diagnosis =
     run.status === 'failed'
       ? diagnoseStepFailure(safeLog, {
@@ -1840,6 +1856,31 @@ function renderRunConsoleBlock(run: NonNullable<PipeGravitySnapshot['currentRun'
           targetUrl: resolvedTargetUrl,
         })
       : null;
+
+  // Detect repeated identical e2e_test failures (e.g. a broken remote Preview backend loop)
+  // so non-technical users always get a clear one-click "Deploy Fix to Preview" action.
+  let isRepeatedE2eLoop = false;
+  if (run.status === 'failed' && run.step === 'e2e_test') {
+    const wsKey = snapshot?.workspace || '__default__';
+    const sig = (diagnosis?.highlight || safeLog.slice(-240)).trim().slice(0, 180);
+    const prev = e2eFailureTracker.get(wsKey);
+    if (prev && prev.lastRunId === run.runId) {
+      isRepeatedE2eLoop = prev.count >= 2;
+    } else if (prev && prev.sig === sig && sig) {
+      const nextCount = prev.count + 1;
+      e2eFailureTracker.set(wsKey, { sig, count: nextCount, lastRunId: run.runId || '' });
+      isRepeatedE2eLoop = nextCount >= 2;
+    } else {
+      e2eFailureTracker.set(wsKey, { sig, count: 1, lastRunId: run.runId || '' });
+    }
+  } else if (run.status === 'passed' && run.step === 'e2e_test') {
+    e2eFailureTracker.delete(snapshot?.workspace || '__default__');
+  }
+  const showDeployFixBtn =
+    run.status === 'failed' &&
+    run.step === 'e2e_test' &&
+    Boolean(stageDeployStepForFix) &&
+    Boolean(diagnosis?.suggestDeployStageFirst || isRepeatedE2eLoop);
   const visibleLog =
     safeLog.trim() ||
     (run.status === 'failed'
@@ -1850,52 +1891,42 @@ function renderRunConsoleBlock(run: NonNullable<PipeGravitySnapshot['currentRun'
           ? '(Waiting for command output…)'
           : '(Run stopped)');
 
+  const rawLogOpen = run.status !== 'failed';
+
   return `
     <details class="pg-console pg-step-accordion" ${defaultOpen ? 'open' : ''}>
       <summary class="pg-console-head" aria-expanded="${defaultOpen ? 'true' : 'false'}">
-        <span id="console-title" style="display:inline-flex;align-items:center;gap:6px;flex:1 1 140px;min-width:0;">
+        <span id="console-title" style="display:inline-flex;align-items:center;gap:6px;flex:1 1 120px;min-width:0;">
           <span class="pg-badge ${statusCls}" style="font-size:10.5px;flex-shrink:0;">${statusIcon} ${escapeHtml(run.status === 'passed' ? 'Passed' : run.status === 'failed' ? 'Failed' : run.status === 'running' ? 'Running' : 'Stopped')}</span>
           <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(run.label)}</strong>
         </span>
-        <div class="pg-actions-row" style="flex-shrink:0;flex-wrap:wrap;gap:5px;">
-          <span id="console-timer" class="pg-badge" role="status" aria-live="polite" ${phaseTimingText ? `title="${escapeHtml(phaseTimingText)}"` : ''}>${escapeHtml(phaseTimingText || durationText)}</span>
+        <div class="pg-actions-row" style="flex-shrink:0;gap:5px;">
+          <span id="console-timer" class="pg-badge" role="status" aria-live="polite" ${phaseTimingText ? `title="${escapeHtml(phaseTimingText)}"` : ''}>${escapeHtml(durationText)}</span>
           ${
             run.status === 'running'
               ? `<button id="btn-stop-run" class="pg-pill-btn danger-soft" type="button">Stop</button>`
-              : ''
-          }
-          ${
-            run.status === 'failed' &&
-            diagnosis?.category === 'format_failed' &&
-            snapshot?.stack?.prettier?.formatScript
-              ? `<button id="btn-format-fix" class="pg-pill-btn primary" type="button" title="Run ${escapeHtml(snapshot.stack.prettier.formatScript)}">${ICONS.sparkles} Format &amp; Fix</button>`
-              : ''
-          }
-          ${
-            run.status === 'failed'
-              ? `<button id="btn-rerun-step" class="pg-pill-btn" type="button" title="Re-run ${escapeHtml(run.label)}">${ICONS.reload} Re-run</button>`
-              : ''
-          }
-          ${
-            run.status === 'failed' && allowMsg
-              ? `<button id="btn-send-failure" class="pg-pill-btn primary" type="button">${ICONS.sparkles} Fix in Chat</button>
-                 <button id="btn-quiet-failure" class="pg-pill-btn" type="button" title="Fix quietly in background">${ICONS.zap}</button>`
-              : ''
-          }
-          ${
-            run.status !== 'running'
-              ? `<button id="btn-hide-log" class="pg-pill-btn" type="button">Hide</button>`
-              : ''
+              : `<button id="btn-hide-log" class="pg-pill-btn" type="button">Hide</button>`
           }
         </div>
       </summary>
       <div class="pg-step-accordion-body">
-        <div class="pg-subtitle" style="font-size:11px;">${escapeHtml(whyText)}</div>
         ${
-          ctxBadges.length > 0
-            ? `<div class="pg-actions-row" style="gap:4px;">${ctxBadges
-                .map((b) => `<span class="pg-badge mono" style="font-size:10px;">${escapeHtml(b)}</span>`)
-                .join('')}</div>`
+          run.stageHealthIssue && !run.stageHealthIssue.ok && stageDeployStepForFix
+            ? `<div class="pg-diag-banner" role="status" style="border-color:var(--pg-warning,#f59e0b);">
+                 <div style="font-weight:600;font-size:11.5px;color:var(--pg-warning,#f59e0b);">${ICONS.alert} Preview Server Needs an Update</div>
+                 <div class="pg-subtitle" style="font-size:11px;color:var(--pg-text);">Your live Preview server is unhealthy or running an older version (${escapeHtml(run.stageHealthIssue.reason || `HTTP ${run.stageHealthIssue.status || 0}`)}).</div>
+                 <div class="pg-actions-row" style="margin-top:4px;">
+                   <button class="pg-btn primary" type="button" data-deploy-stage-card="${stageDeployStepForFix}">${ICONS.cloud} Update Preview Server</button>
+                 </div>
+               </div>`
+            : ''
+        }
+        ${
+          run.postDeployHealth
+            ? `<div class="pg-actions-row" style="gap:6px;flex-wrap:wrap;">
+                 <span class="pg-badge ${run.postDeployHealth.ok ? 'success' : 'warning'}">${run.postDeployHealth.ok ? 'Live &amp; Healthy' : 'Deployed, health check failed'}</span>
+                 ${run.postDeployHealth.reason && !run.postDeployHealth.ok ? `<span class="pg-subtitle" style="font-size:10.5px;">${escapeHtml(run.postDeployHealth.reason)}</span>` : ''}
+               </div>`
             : ''
         }
         ${
@@ -1908,11 +1939,45 @@ function renderRunConsoleBlock(run: NonNullable<PipeGravitySnapshot['currentRun'
                      ? `<pre class="pg-console-pre" style="max-height:84px;margin:4px 0;padding:6px 8px;border-color:var(--pg-danger);font-size:10.5px;">${escapeHtml(diagnosis.highlight)}</pre>`
                      : ''
                  }
-                 <div class="pg-subtitle" style="font-size:11px;"><strong>Suggested fix:</strong> ${escapeHtml(diagnosis.suggestion)}</div>
+                 <div class="pg-subtitle" style="font-size:11px;"><strong>Suggested fix:</strong> ${escapeHtml(showDeployFixBtn && !diagnosis.suggestDeployStageFirst ? 'Your live Preview server still has an older version. Click "Deploy Fix to Preview" to update it, then re-check.' : diagnosis.suggestion)}</div>
+                 <div class="pg-actions-row" style="gap:5px;flex-wrap:wrap;margin-top:4px;">
+                   ${
+                     diagnosis.category === 'format_failed' &&
+                     snapshot?.stack?.prettier?.formatScript
+                       ? `<button id="btn-format-fix" class="pg-pill-btn primary" type="button" title="Run ${escapeHtml(snapshot.stack.prettier.formatScript)}">${ICONS.sparkles} Format &amp; Fix</button>`
+                       : ''
+                   }
+                   ${
+                     allowMsg
+                       ? `<button id="btn-send-failure" class="pg-pill-btn primary" type="button">${ICONS.sparkles} Fix in Chat</button>`
+                       : ''
+                   }
+                   ${
+                     showDeployFixBtn
+                       ? `<button id="btn-deploy-stage-first" class="pg-pill-btn" type="button" data-deploy-step="${stageDeployStepForFix}" title="Update your live Preview server before re-checking">${ICONS.cloud} Deploy Fix to Preview</button>`
+                       : ''
+                   }
+                   <button id="btn-rerun-step" class="pg-pill-btn" type="button" title="Re-run ${escapeHtml(run.label)}">${ICONS.reload} Re-run</button>
+                   ${
+                     allowMsg
+                       ? `<button id="btn-quiet-failure" class="pg-pill-btn" type="button" title="Fix quietly in background">${ICONS.zap}</button>`
+                       : ''
+                   }
+                 </div>
                </div>`
+            : `<div class="pg-subtitle" style="font-size:11px;">${escapeHtml(whyText)}</div>`
+        }
+        ${
+          ctxBadges.length > 0
+            ? `<div class="pg-actions-row" style="gap:4px;flex-wrap:wrap;">${ctxBadges
+                .map((b) => `<span class="pg-badge mono" style="font-size:10px;">${escapeHtml(b)}</span>`)
+                .join('')}</div>`
             : ''
         }
-        <pre id="console-pre" class="pg-console-pre" role="log" aria-live="polite">${escapeHtml(visibleLog)}</pre>
+        <details class="pg-raw-log" ${rawLogOpen ? 'open' : ''}>
+          <summary>Full output log</summary>
+          <pre id="console-pre" class="pg-console-pre" role="log" aria-live="polite">${escapeHtml(visibleLog)}</pre>
+        </details>
       </div>
     </details>
   `;
@@ -1953,6 +2018,19 @@ function bindRunConsoleListeners(rootEl: HTMLElement) {
       applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
     }
   });
+  rootEl.querySelectorAll('[data-deploy-stage-card], #btn-deploy-stage-first').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const el = ev.currentTarget as HTMLElement | null;
+      const targetStep = el?.dataset.deployStep || el?.dataset.deployStageCard;
+      if (!targetStep) return;
+      guidedQueue = [];
+      guidedActiveStep = '';
+      setPublishPopoverOpen(true);
+      void triggerStep(targetStep, false);
+    });
+  });
   rootEl.querySelector('#btn-rerun-step')?.addEventListener('click', (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
@@ -1962,16 +2040,16 @@ function bindRunConsoleListeners(rootEl: HTMLElement) {
       if (r.step === 'deploy_prod' && snapshot) {
         const pipe = resolvePublishPipeline(snapshot, { useFastStageDeploy });
         if (pipe.preflight.configured && pipe.preflight.status !== 'passed') {
-          showToast('Pass Stage 1 · Preflight first.');
+          showToast('Pass Preflight steps first.');
           return;
         }
         if (pipe.staging.configured && pipe.staging.status !== 'passed') {
-          showToast('Pass Stage 2 · Staging first.');
+          showToast('Pass Staging steps first.');
           return;
         }
       }
       pendingProdAction = r.step;
-      publishStageOverrides.production = true;
+      publishStageOverrides.deploy_prod = true;
       setPublishPopoverOpen(true);
       return;
     }
@@ -2047,7 +2125,7 @@ function renderPublishPopover() {
   pop.classList.toggle('open', publishPopoverOpen);
   if (!publishPopoverOpen || !snapshot) return;
 
-  const { gates, stageUrl, prodUrl, ecosystem } = snapshot.stack;
+  const { gates, stageUrl, prodUrl } = snapshot.stack;
   const g = snapshot.git;
   const run = snapshot.currentRun;
   const isRunning = run?.status === 'running';
@@ -2077,20 +2155,14 @@ function renderPublishPopover() {
   const showPublishRunLog =
     Boolean(run) &&
     publishSteps.has(run?.step || '') &&
-    (run?.status === 'running' ||
-      run?.status === 'failed' ||
-      forceExpandConsole ||
-      run?.runId !== dismissedRunConsoleId);
+    (run?.status === 'running' || run?.runId !== dismissedRunConsoleId);
 
   const pipeline = resolvePublishPipeline(snapshot, { useFastStageDeploy });
   const { preflight, staging, production, preReleaseSteps, preReleaseLabel } = pipeline;
-  const defaultExpanded = resolveDefaultStageExpanded(pipeline);
 
-  const isStageOpen = (id: PublishStageId): boolean => {
-    if (id === 'production' && pendingProdAction) return true;
-    const override = publishStageOverrides[id];
-    if (typeof override === 'boolean') return override;
-    return Boolean(defaultExpanded[id]);
+  const isStageOpen = (id: PublishStepCardId): boolean => {
+    if (id === 'deploy_prod' && pendingProdAction) return true;
+    return Boolean(publishStageOverrides[id]);
   };
 
   const renderStageStatusBadge = (status: string): string => {
@@ -2103,8 +2175,6 @@ function renderPublishPopover() {
     return '<span class="pg-badge">Optional</span>';
   };
 
-  const preflightDone = !preflight.configured || preflight.status === 'passed';
-  const stagingDone = !staging.configured || staging.status === 'passed';
   const renderStageCmdBar = (cmd: string): string => {
     const safe = sanitizeCommandOrLog(cmd || '');
     if (!safe) return '';
@@ -2114,30 +2184,56 @@ function renderPublishPopover() {
     </div>`;
   };
 
-  const preflightRunSteps = preflight.steps.map((s) => s.id);
-  const stagingRunSteps = staging.steps.map((s) => s.id);
+  const normalizeCardStatus = (
+    rec?: StepRecord,
+    isRequired = true,
+    stepId?: PublishStepCardId,
+  ): string => {
+    if (guidedInFlight && stepId) {
+      if (stepId === guidedActiveStep) return 'running';
+      if (
+        guidedQueue.includes(stepId) ||
+        (stepId === 'deploy_stage_fast' && guidedQueue.includes('deploy_stage'))
+      ) {
+        return 'pending';
+      }
+    }
+    if (!rec || rec.status === 'idle') return isRequired ? 'pending' : 'optional';
+    return rec.status;
+  };
 
-  const stagingLockedReason = !preflightDone ? 'Pass Stage 1 · Preflight first' : '';
-  const productionLockedReason = !preflightDone
-    ? 'Pass Stage 1 · Preflight first'
-    : !stagingDone
-      ? 'Pass Stage 2 · Staging first'
-      : '';
+  const renderStepInfoPopover = (
+    items: {
+      why: string;
+      lastRel?: string;
+      commands?: string[];
+    },
+  ): string => {
+    const cmds = (items.commands || []).filter(Boolean).map((c) => renderStageCmdBar(c)).join('');
+    return `<div style="display:flex;flex-direction:column;gap:6px;">
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;">
+        <span class="pg-subtitle" style="font-size:11px;flex:1;min-width:0;">${escapeHtml(items.why)}</span>
+        ${items.lastRel ? `<span class="pg-subtitle" style="font-size:10px;white-space:nowrap;flex-shrink:0;">${escapeHtml(items.lastRel)}</span>` : ''}
+      </div>
+      ${cmds}
+    </div>`;
+  };
 
-  const renderCollapsibleStage = (
-    id: PublishStageId,
+  const renderCollapsibleStep = (
+    num: number,
+    id: PublishStepCardId,
     iconHtml: string,
     titleText: string,
     status: string,
     bodyHtml: string,
-    runAction?: { label: string; disabled: boolean; title?: string; primary?: boolean },
-    lastFinishedAt?: string,
+    runAction?: { label: string; disabled: boolean; title?: string },
+    infoHtml?: string,
+    isCurrent = false,
   ): string => {
     const open = isStageOpen(id);
     const bodyId = `pub-stage-body-${id}`;
-    const lastRel = formatRelativeTime(lastFinishedAt);
     return `
-      <div class="pg-pub-stage ${open ? '' : 'is-collapsed'}" data-stage-id="${id}">
+      <div class="pg-pub-stage ${open ? '' : 'is-collapsed'} ${isCurrent ? 'is-current' : ''}" data-stage-id="${id}"${isCurrent ? ' aria-current="step"' : ''}>
         <div class="pg-pub-stage-header-row">
           <button
             type="button"
@@ -2149,7 +2245,7 @@ function renderPublishPopover() {
             <span class="pg-pub-stage-title">
               <span class="pg-pub-stage-chevron" aria-hidden="true">▸</span>
               ${iconHtml}
-              <span>${titleText}</span>
+              <span>${num} · ${titleText}</span>
             </span>
             <span class="pg-actions-row" style="gap:4px;flex-shrink:0;">
               ${renderStageStatusBadge(status)}
@@ -2162,22 +2258,320 @@ function renderPublishPopover() {
                    class="pg-pub-stage-run-btn"
                    data-run-stage="${id}"
                    ${runAction.disabled ? 'disabled' : ''}
-                   ${runAction.title ? `title="${escapeHtml(runAction.title)}" aria-label="${escapeHtml(runAction.title)}"` : `aria-label="${escapeHtml(runAction.label)} stage ${id}"`}
+                   ${runAction.title ? `title="${escapeHtml(runAction.title)}" aria-label="${escapeHtml(runAction.title)}"` : `aria-label="${escapeHtml(runAction.label)} step ${num}"`}
                  >${status === 'running' ? '◌' : ICONS.play}<span>${escapeHtml(runAction.label)}</span></button>`
               : ''
           }
         </div>
         <div id="${bodyId}" class="pg-pub-stage-body" ${open ? '' : 'hidden'}>
-          ${lastRel ? `<div class="pg-subtitle" style="font-size:10.5px;">Last run: ${escapeHtml(lastRel)}</div>` : ''}
           ${bodyHtml}
+          ${infoHtml || ''}
         </div>
       </div>`;
   };
 
+  interface FlatStepDef {
+    id: PublishStepCardId;
+    title: string;
+    icon: string;
+    status: string;
+    required: boolean;
+    hasRunBtn: boolean;
+    lastFinishedAt?: string;
+    infoHtml: string;
+    bodyHtml: string;
+  }
+
+  const guidedInFlight = Boolean(guidedActiveStep);
+  const flatSteps: FlatStepDef[] = [];
+
+  if (primaryCheckStep) {
+    const rec = snapshot.steps[primaryCheckStep];
+    const cmd = primaryCheckStep === 'full_verify' ? gates.fullVerify : gates.fastCheck;
+    flatSteps.push({
+      id: primaryCheckStep,
+      title: primaryCheckStep === 'full_verify' ? 'Verify &amp; Build' : 'Lint &amp; Typecheck',
+      icon: ICONS.check,
+      status: normalizeCardStatus(rec, true, primaryCheckStep),
+      required: true,
+      hasRunBtn: true,
+      lastFinishedAt: rec?.finishedAt,
+      infoHtml: renderStepInfoPopover({
+        why: getStepWhyText(primaryCheckStep),
+        lastRel: rec?.finishedAt ? formatRelativeTime(rec.finishedAt) : '',
+        commands: cmd ? [cmd] : [],
+      }),
+      bodyHtml: `
+        ${
+          preflight.badges.envMissingCount > 0
+            ? `<div class="pg-actions-row" style="gap:5px;">
+                 <span class="pg-badge warning">${preflight.badges.envMissingCount} missing .env key${preflight.badges.envMissingCount === 1 ? '' : 's'}</span>
+               </div>`
+            : ''
+        }`,
+    });
+  }
+
+  if (gates.e2eTest && !releaseBlocked) {
+    const rec = snapshot.steps.e2e_test;
+    flatSteps.push({
+      id: 'e2e_test',
+      title: 'Playwright E2E',
+      icon: ICONS.play,
+      status: normalizeCardStatus(rec, true, 'e2e_test'),
+      required: true,
+      hasRunBtn: true,
+      lastFinishedAt: rec?.finishedAt,
+      infoHtml: renderStepInfoPopover({
+        why: getStepWhyText('e2e_test'),
+        lastRel: rec?.finishedAt ? formatRelativeTime(rec.finishedAt) : '',
+        commands: gates.e2eTest ? [gates.e2eTest] : [],
+      }),
+      bodyHtml: '',
+    });
+  }
+
+  if (staging.visible && !releaseBlocked && staging.activeDeployStep) {
+    const deployStepId = staging.activeDeployStep as 'deploy_stage' | 'deploy_stage_fast';
+    const rec = snapshot.steps[deployStepId] || snapshot.steps.deploy_stage;
+    const cmd = deployStepId === 'deploy_stage_fast' ? gates.deployStageFast : gates.deployStage;
+    const localE2eFailed = snapshot.steps.e2e_test?.status === 'failed';
+    flatSteps.push({
+      id: deployStepId,
+      title: deployStepId === 'deploy_stage_fast' ? 'Fast Deploy Stage' : 'Deploy to Stage',
+      icon: ICONS.cloud,
+      status: normalizeCardStatus(rec, true, deployStepId),
+      required: true,
+      hasRunBtn: true,
+      lastFinishedAt: rec?.finishedAt,
+      infoHtml: renderStepInfoPopover({
+        why: getStepWhyText(deployStepId),
+        lastRel: rec?.finishedAt ? formatRelativeTime(rec.finishedAt) : '',
+        commands: cmd ? [cmd] : [],
+      }),
+      bodyHtml: `
+        ${
+          localE2eFailed
+            ? `<div class="pg-diag-banner" role="status" style="border-color:var(--pg-warning,#f59e0b);">
+                 <div style="font-weight:600;font-size:11px;color:var(--pg-warning,#f59e0b);">${ICONS.alert} Local E2E failed — Deploy Preview is still available</div>
+                 <div class="pg-subtitle" style="font-size:11px;">You can deploy a fix to Staging right away if local tests hit your remote Preview API.</div>
+               </div>`
+            : ''
+        }
+        ${
+          rec?.health
+            ? `<div class="pg-actions-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
+                 <span class="pg-badge ${rec.health.ok ? 'success' : 'warning'}">${rec.health.ok ? 'Live &amp; Healthy' : 'Deployed, health check failed'}</span>
+                 <button class="pg-pub-link-btn" type="button" data-view-deploy-logs="1" style="font-size:10.5px;">View Logs</button>
+               </div>`
+            : ''
+        }
+        ${
+          stageUrl
+            ? `<div class="pg-pub-url-group">
+                 <div class="pg-pub-url-row" style="padding:7px 10px;">
+                   <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
+                     <span class="pg-icon-inline">${ICONS.globe}</span>
+                     <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(stageUrl)}">${escapeHtml(formatDisplayHost(stageUrl))}</strong>
+                   </div>
+                   <div class="pg-actions-row" style="flex-shrink:0;">
+                     <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(stageUrl)}" type="button" title="Copy Staging URL" aria-label="Copy Staging URL">${ICONS.copy}</button>
+                     <button class="pg-header-icon-btn" data-open-url="${escapeHtml(stageUrl)}" type="button" title="Open Staging" aria-label="Open Staging">${ICONS.external}</button>
+                   </div>
+                 </div>
+               </div>`
+            : ''
+        }
+        ${
+          staging.hasFastToggle
+            ? `<label style="display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--pg-text-secondary);cursor:pointer;">
+                 <input id="pub-fast-stage-toggle" type="checkbox" ${useFastStageDeploy ? 'checked' : ''} />
+                 <span>Use fast incremental staging deploy</span>
+               </label>`
+            : ''
+        }`,
+    });
+  }
+
+  if (staging.visible && !releaseBlocked && gates.stageE2e) {
+    const rec = snapshot.steps.stage_e2e;
+    flatSteps.push({
+      id: 'stage_e2e',
+      title: 'Verify Staging (E2E)',
+      icon: ICONS.shield,
+      status: normalizeCardStatus(rec, true, 'stage_e2e'),
+      required: true,
+      hasRunBtn: true,
+      lastFinishedAt: rec?.finishedAt,
+      infoHtml: renderStepInfoPopover({
+        why: getStepWhyText('stage_e2e'),
+        lastRel: rec?.finishedAt ? formatRelativeTime(rec.finishedAt) : '',
+        commands: gates.stageE2e ? [gates.stageE2e] : [],
+      }),
+      bodyHtml: '',
+    });
+  }
+
   const checksPassed = production.checksPassed;
   const stagePassed = production.stagePassed;
   const stageE2ePassed = production.stageE2ePassed;
-  const guidedInFlight = Boolean(guidedActiveStep);
+
+  // Sequential lock: keep Deploy Preview (`deploy_stage` / `deploy_stage_fast`) always
+  // visible and clickable even when local `e2e_test` fails so users can push fixes to a
+  // remote Staging backend. Production stays strictly gated on stage_e2e + confirmProd.
+  let firstIncompleteLabel = '';
+  let firstIncompleteId: PublishStepCardId | '' = '';
+  const stepLockReasons = new Map<PublishStepCardId, string>();
+  flatSteps.forEach((step, idx) => {
+    const isStageDeployStep = step.id === 'deploy_stage' || step.id === 'deploy_stage_fast';
+    const lockMsg =
+      isStageDeployStep && firstIncompleteId === 'e2e_test'
+        ? ''
+        : firstIncompleteLabel
+          ? `Pass ${firstIncompleteLabel} first`
+          : '';
+    stepLockReasons.set(step.id, lockMsg);
+    if (!firstIncompleteLabel && step.required && step.status !== 'passed') {
+      firstIncompleteLabel = `${idx + 1} · ${step.title.replace(/&amp;/g, '&')}`;
+      firstIncompleteId = step.id;
+    }
+  });
+  const stageE2eStepDef = flatSteps.find((s) => s.id === 'stage_e2e');
+  const productionLockedReason =
+    stageE2eStepDef && stageE2eStepDef.status !== 'passed'
+      ? `Pass ${flatSteps.indexOf(stageE2eStepDef) + 1} · ${stageE2eStepDef.title.replace(/&amp;/g, '&')} first`
+      : firstIncompleteLabel
+        ? `Pass ${firstIncompleteLabel} first`
+        : '';
+
+  if (production.visible && !releaseBlocked) {
+    flatSteps.push({
+      id: 'deploy_prod',
+      title: 'Production',
+      icon: ICONS.globe,
+      status: production.status,
+      required: false,
+      hasRunBtn: Boolean(gates.deployProd),
+      lastFinishedAt: production.lastFinishedAt,
+      infoHtml: renderStepInfoPopover({
+        why: production.subtitle,
+        lastRel: production.lastFinishedAt ? formatRelativeTime(production.lastFinishedAt) : '',
+        commands: [production.deployCommand, production.rollbackCommand].filter(Boolean),
+      }),
+      bodyHtml: `
+        ${
+          Array.isArray(snapshot.cloudConflicts) && snapshot.cloudConflicts.length > 0
+            ? `<div class="pg-diag-banner" role="alert">
+                 <div style="font-size:11.5px;font-weight:600;color:var(--pg-danger);">${ICONS.alert} Cross-Workspace Cloud Conflict</div>
+                 ${snapshot.cloudConflicts
+                   .slice(0, 2)
+                   .map(
+                     (c) =>
+                       `<div class="pg-subtitle" style="font-size:11px;"><code>${escapeHtml(c.resource)}</code> is already linked to <strong>${escapeHtml(c.otherProjectName)}</strong> — deploying here could overwrite another app!</div>`,
+                   )
+                   .join('')}
+               </div>`
+            : ''
+        }
+        ${
+          snapshot.steps.deploy_prod?.health
+            ? `<div class="pg-actions-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
+                 <span class="pg-badge ${snapshot.steps.deploy_prod.health.ok ? 'success' : 'warning'}">${snapshot.steps.deploy_prod.health.ok ? 'Live &amp; Healthy' : 'Deployed, health check failed'}</span>
+                 <button class="pg-pub-link-btn" type="button" data-view-deploy-logs="1" style="font-size:10.5px;">View Logs</button>
+               </div>`
+            : ''
+        }
+        ${
+          prodUrl
+            ? `<div class="pg-pub-url-group">
+                 <div class="pg-pub-url-row" style="padding:7px 10px;">
+                   <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
+                     <span class="pg-icon-inline">${ICONS.globe}</span>
+                     <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(prodUrl)}">${escapeHtml(formatDisplayHost(prodUrl))}</strong>
+                   </div>
+                   <div class="pg-actions-row" style="flex-shrink:0;">
+                     <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(prodUrl)}" type="button" title="Copy Production URL" aria-label="Copy Production URL">${ICONS.copy}</button>
+                     <button class="pg-header-icon-btn" data-open-url="${escapeHtml(prodUrl)}" type="button" title="Open Production" aria-label="Open Production">${ICONS.external}</button>
+                   </div>
+                 </div>
+               </div>`
+            : ''
+        }
+        ${
+          pendingProdAction
+            ? `<div class="pg-confirm-box" role="alertdialog" aria-label="Confirm Production Action">
+                 <span>Confirm <strong>${pendingProdAction === 'deploy_prod' ? 'Promote to Production' : 'Rollback Production'}</strong>?</span>
+                 <div class="pg-prod-summary">
+                   ${prodUrl ? `<div><strong>Target:</strong> <span class="mono">${escapeHtml(formatDisplayHost(prodUrl))}</span></div>` : ''}
+                   ${production.cloudIdentityLabel ? `<div><strong>Identity:</strong> <span class="mono">${escapeHtml(production.cloudIdentityLabel)}</span></div>` : ''}
+                   ${
+                     (pendingProdAction === 'deploy_prod' ? production.deployCommand : production.rollbackCommand)
+                       ? `<div><strong>Command:</strong> <code style="word-break:break-all;">${escapeHtml(pendingProdAction === 'deploy_prod' ? production.deployCommand : production.rollbackCommand)}</code></div>`
+                       : ''
+                   }
+                   ${
+                     pendingProdAction === 'deploy_prod'
+                       ? `<div class="pg-subtitle" style="margin-top:2px;">
+                            Preview ${snapshot.preview.running ? '✓' : '○'}
+                            ${hasChecks ? ` · Checks ${checksPassed ? '✓' : '○'}` : ''}
+                            ${hasStage ? ` · Stage ${stagePassed ? '✓' : '○'}` : ''}
+                            ${gates.stageE2e ? ` · Stage E2E ${stageE2ePassed ? '✓' : '○'}` : ''}
+                            ${g.isRepo ? ` · GitHub ${production.dirtyOrUnpushed ? '⚠ unsynced' : '✓'}` : ''}
+                          </div>`
+                       : ''
+                   }
+                 </div>
+                 <div class="pg-actions-row">
+                   <button id="btn-confirm-prod" class="pg-btn danger" type="button">Confirm</button>
+                   <button id="btn-cancel-prod" class="pg-btn" type="button">Cancel</button>
+                 </div>
+               </div>`
+            : `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                 ${
+                   gates.deployProd
+                     ? `<button id="btn-req-prod" class="pg-pub-cta-pill" style="height:34px;padding:0 14px;" ${isRunning || Boolean(productionLockedReason) ? 'disabled' : ''} ${productionLockedReason ? `title="${escapeHtml(productionLockedReason)}"` : ''} type="button">Promote to Production</button>`
+                     : `<button id="pub-set-url-link" class="pg-pub-link-btn" type="button">Configure deploy command →</button>`
+                 }
+                 ${
+                   gates.rollbackProd
+                     ? `<button id="btn-req-rollback" class="pg-pub-link-btn" style="color:var(--pg-danger);" ${isRunning ? 'disabled' : ''} type="button">Rollback Production</button>`
+                     : ''
+                 }
+               </div>`
+        }`,
+    });
+  }
+
+  const currentStepDef =
+    flatSteps.find((s) => s.status === 'running') ||
+    flatSteps.find((s) => s.status === 'failed') ||
+    flatSteps.find((s) => s.required && s.status !== 'passed') ||
+    flatSteps.find((s) => s.id === 'deploy_prod' && s.status !== 'passed');
+  const currentStepId = currentStepDef?.id || '';
+
+  const flatStepsHtml = flatSteps
+    .map((step, idx) => {
+      const lockReason =
+        step.id === 'deploy_prod' ? productionLockedReason : stepLockReasons.get(step.id) || '';
+      return renderCollapsibleStep(
+        idx + 1,
+        step.id,
+        step.icon,
+        step.title,
+        step.status,
+        step.bodyHtml,
+        step.hasRunBtn
+          ? {
+              label: step.status === 'passed' ? 'Re-run' : 'Run',
+              disabled: isRunning || guidedInFlight || Boolean(lockReason),
+              title: lockReason || (step.status === 'passed' ? `Re-run ${step.title.replace(/&amp;/g, '&')}` : `Run ${idx + 1} · ${step.title.replace(/&amp;/g, '&')}`),
+            }
+          : undefined,
+        step.infoHtml,
+        step.id === currentStepId,
+      );
+    })
+    .join('');
 
   const statusLine = hasPreviewErrors
     ? `Fix ${capturedErrors.length} preview error${capturedErrors.length === 1 ? '' : 's'} before releasing`
@@ -2190,15 +2584,15 @@ function renderPublishPopover() {
           : 'Ready in local workspace';
 
   pop.innerHTML = `
-    <div style="display:flex;flex-direction:column;gap:3px;">
+    <div style="display:flex;flex-direction:column;gap:2px;">
       <div class="pg-card-head">
-        <div style="display:flex;align-items:center;gap:7px;">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0;">
           <span class="pg-dot ${hasPreviewErrors ? 'error' : isRunning || needsPreviewFirst ? 'warn' : prodUrl || stageUrl || g.remoteUrl ? 'live' : ''}"></span>
-          <strong style="font-size:15px;">${isRepublish ? 'Republish' : 'Publish'}</strong>
+          <strong style="font-size:14.5px;">${isRepublish ? 'Republish' : 'Publish'}</strong>
         </div>
-        <button id="pub-open-cloud-settings" class="pg-pub-link-btn" type="button">${ICONS.settings} Manage</button>
+        <button id="pub-open-cloud-settings" class="pg-header-icon-btn" type="button" title="Manage publish settings" aria-label="Manage publish settings">${ICONS.settings}</button>
       </div>
-      <div class="pg-subtitle">${escapeHtml(statusLine)}</div>
+      <div class="pg-subtitle" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(statusLine)}</div>
     </div>
 
     ${
@@ -2231,21 +2625,23 @@ function renderPublishPopover() {
         </div>
       </div>`
           : `
-      <div class="pg-pub-health-strip">
-        <span style="display:inline-flex;align-items:center;gap:6px;font-weight:500;">${ICONS.shield}<span>${snapshot.preview.running ? 'Preview live & clean' : 'Ready'} · Secret-safe</span></span>
-        ${ecosystem.cloud.providerLabel && hasAnyCloud ? `<span class="pg-badge success">${escapeHtml(ecosystem.cloud.providerLabel)}</span>` : ''}
-      </div>
       ${
         preReleaseSteps.length >= 1
-          ? `<div class="pg-prerelease-bar">
-               <div style="min-width:0;flex:1;">
-                 <div style="font-weight:600;font-size:12px;">${guidedInFlight ? `Running ${guidedCompletedSteps + 1}/${guidedTotalSteps}…` : 'Run All'}</div>
-                 <div class="pg-subtitle" style="font-size:10.5px;">${escapeHtml(hasStage ? 'Runs Preflight → Staging sequentially · pauses before Production.' : 'Runs all configured pre-release checks sequentially.')}</div>
-               </div>
-               <button id="pub-run-prerelease" class="pg-btn primary" ${isRunning || guidedInFlight ? 'disabled' : ''} type="button" title="${escapeHtml(preReleaseLabel)}">
-                 ${ICONS.play} ${guidedInFlight ? 'Running…' : 'Run All'}
-               </button>
-             </div>`
+          ? (() => {
+              const hasProdCard = production.visible && !releaseBlocked;
+              const rangeLabel =
+                preReleaseSteps.length === 1 ? 'Step 1' : `Steps 1–${preReleaseSteps.length}`;
+              const barTitle = hasProdCard ? `Run ${rangeLabel}` : `Run All (${preReleaseSteps.length})`;
+              const btnLabel = hasProdCard
+                ? `Run ${preReleaseSteps.length === 1 ? '1' : `1–${preReleaseSteps.length}`}`
+                : 'Run All';
+              return `<div class="pg-prerelease-bar" style="gap:6px;padding:6px 8px;">
+                <div style="font-weight:600;font-size:12px;min-width:0;flex:1;">${guidedInFlight ? `Running ${guidedCompletedSteps + 1}/${guidedTotalSteps}…` : barTitle}</div>
+                <button id="pub-run-prerelease" class="pg-btn primary" style="padding:4px 10px;font-size:11.5px;" ${isRunning || guidedInFlight ? 'disabled' : ''} type="button" title="${escapeHtml(preReleaseLabel)}">
+                  ${ICONS.play} ${guidedInFlight ? `${guidedCompletedSteps + 1}/${guidedTotalSteps}…` : btnLabel}
+                </button>
+              </div>`;
+            })()
           : ''
       }
       ${
@@ -2257,223 +2653,7 @@ function renderPublishPopover() {
       }`
     }
 
-    ${
-      preflight.visible
-        ? renderCollapsibleStage(
-            'preflight',
-            ICONS.check,
-            '1 · Preflight &amp; Quality',
-            preflight.status,
-            `
-        <div class="pg-actions-row" style="gap:4px;flex-wrap:wrap;">
-          <span class="pg-stage-pill">${escapeHtml(preflight.requirementLabel)}</span>
-          ${renderStepPill('Checks', snapshot.steps.full_verify || snapshot.steps.fast_check) || ''}
-          ${renderStepPill('E2E', snapshot.steps.e2e_test) || ''}
-        </div>
-        <div class="pg-subtitle" style="font-size:11px;">${escapeHtml(preflight.subtitle)}</div>
-        ${
-          preflight.badges.envMissingCount > 0
-            ? `<div class="pg-actions-row" style="gap:5px;">
-                 <span class="pg-badge warning">${preflight.badges.envMissingCount} missing .env key${preflight.badges.envMissingCount === 1 ? '' : 's'}</span>
-               </div>`
-            : ''
-        }
-        ${preflight.steps.map((s) => renderStageCmdBar(s.command)).join('')}
-        ${
-          preflight.configured
-            ? `<div class="pg-actions-row">
-                 ${
-                   primaryCheckStep
-                     ? `<button class="pg-btn" data-run-step="${primaryCheckStep}" ${isRunning ? 'disabled' : ''} type="button">${ICONS.check} Run Checks</button>`
-                     : ''
-                 }
-                 ${
-                   gates.e2eTest
-                     ? `<button class="pg-btn" data-run-step="e2e_test" ${isRunning ? 'disabled' : ''} type="button">${ICONS.play} Playwright E2E</button>`
-                     : ''
-                 }
-               </div>`
-            : ''
-        }`,
-            preflightRunSteps.length > 0
-              ? {
-                  label: preflight.status === 'passed' ? 'Re-run' : 'Run',
-                  disabled: isRunning || guidedInFlight,
-                  title: preflight.status === 'passed' ? 'Re-run Preflight checks' : 'Run Stage 1 · Preflight',
-                }
-              : undefined,
-            preflight.lastFinishedAt,
-          )
-        : ''
-    }
-
-    ${
-      staging.visible && !releaseBlocked
-        ? renderCollapsibleStage(
-            'staging',
-            ICONS.cloud,
-            '2 · Staging',
-            staging.status,
-            `
-        <div class="pg-actions-row" style="gap:4px;flex-wrap:wrap;">
-          <span class="pg-stage-pill">${escapeHtml(staging.requirementLabel)}</span>
-          ${renderStepPill('Stage', snapshot.steps.deploy_stage || snapshot.steps.deploy_stage_fast) || ''}
-          ${gates.stageE2e ? renderStepPill('Stage E2E', snapshot.steps.stage_e2e) || '' : ''}
-        </div>
-        <div class="pg-subtitle" style="font-size:11px;">${escapeHtml(staging.subtitle)}</div>
-        ${staging.cloudIdentityLabel ? `<div class="pg-badge mono" style="font-size:10px;align-self:flex-start;">${escapeHtml(staging.cloudIdentityLabel)}</div>` : ''}
-        ${
-          stageUrl
-            ? `
-          <div class="pg-pub-url-group">
-            <div class="pg-pub-url-row" style="padding:7px 10px;">
-              <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
-                <span class="pg-icon-inline">${ICONS.globe}</span>
-                <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(stageUrl)}">${escapeHtml(formatDisplayHost(stageUrl))}</strong>
-              </div>
-              <div class="pg-actions-row" style="flex-shrink:0;">
-                <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(stageUrl)}" type="button" title="Copy Staging URL" aria-label="Copy Staging URL">${ICONS.copy}</button>
-                <button class="pg-header-icon-btn" data-open-url="${escapeHtml(stageUrl)}" type="button" title="Open Staging" aria-label="Open Staging">${ICONS.external}</button>
-              </div>
-            </div>
-          </div>`
-            : ''
-        }
-        ${
-          staging.hasFastToggle
-            ? `<label style="display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--pg-text-secondary);cursor:pointer;">
-                 <input id="pub-fast-stage-toggle" type="checkbox" ${useFastStageDeploy ? 'checked' : ''} />
-                 <span>Use fast incremental staging deploy</span>
-               </label>`
-            : ''
-        }
-        ${staging.steps.map((s) => renderStageCmdBar(s.command)).join('')}
-        <div class="pg-actions-row">
-          ${
-            staging.activeDeployStep
-              ? `<button class="pg-btn ${!hasProd ? 'primary' : ''}" data-run-step="${staging.activeDeployStep}" ${isRunning || Boolean(stagingLockedReason) ? 'disabled' : ''} ${stagingLockedReason ? `title="${escapeHtml(stagingLockedReason)}"` : ''} type="button">${useFastStageDeploy && staging.hasFastToggle ? 'Fast Deploy Stage' : 'Deploy to Stage'}</button>`
-              : ''
-          }
-          ${
-            gates.stageE2e
-              ? `<button class="pg-btn" data-run-step="stage_e2e" ${isRunning || Boolean(stagingLockedReason) ? 'disabled' : ''} ${stagingLockedReason ? `title="${escapeHtml(stagingLockedReason)}"` : ''} type="button">${ICONS.play} Stage E2E</button>`
-              : ''
-          }
-        </div>`,
-            stagingRunSteps.length > 0
-              ? {
-                  label: staging.status === 'passed' ? 'Re-run' : 'Run',
-                  disabled: isRunning || guidedInFlight || Boolean(stagingLockedReason),
-                  title: stagingLockedReason || (staging.status === 'passed' ? 'Re-run Staging deploy & E2E' : 'Run Stage 2 · Staging'),
-                }
-              : undefined,
-            staging.lastFinishedAt,
-          )
-        : ''
-    }
-
-    ${
-      production.visible && !releaseBlocked
-        ? renderCollapsibleStage(
-            'production',
-            ICONS.globe,
-            '3 · Production',
-            production.status,
-            `
-        <div class="pg-actions-row" style="gap:4px;flex-wrap:wrap;">
-          <span class="pg-stage-pill manual">Manual Gate</span>
-          <span class="pg-stage-pill">${escapeHtml(production.requirementLabel)}</span>
-          ${renderStepPill('Prod', snapshot.steps.deploy_prod) || ''}
-        </div>
-        <div class="pg-subtitle" style="font-size:11px;">${escapeHtml(production.subtitle)}</div>
-        ${
-          Array.isArray(snapshot.cloudConflicts) && snapshot.cloudConflicts.length > 0
-            ? `<div class="pg-diag-banner" role="alert">
-                 <div style="font-size:11.5px;font-weight:600;color:var(--pg-danger);">${ICONS.alert} Cross-Workspace Cloud Conflict</div>
-                 ${snapshot.cloudConflicts
-                   .slice(0, 2)
-                   .map(
-                     (c) =>
-                       `<div class="pg-subtitle" style="font-size:11px;"><code>${escapeHtml(c.resource)}</code> is already linked to <strong>${escapeHtml(c.otherProjectName)}</strong> — deploying here could overwrite another app!</div>`,
-                   )
-                   .join('')}
-               </div>`
-            : ''
-        }
-        ${
-          prodUrl
-            ? `
-          <div class="pg-pub-url-group">
-            <div class="pg-pub-url-row" style="padding:7px 10px;">
-              <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
-                <span class="pg-icon-inline">${ICONS.globe}</span>
-                <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(prodUrl)}">${escapeHtml(formatDisplayHost(prodUrl))}</strong>
-              </div>
-              <div class="pg-actions-row" style="flex-shrink:0;">
-                <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(prodUrl)}" type="button" title="Copy Production URL" aria-label="Copy Production URL">${ICONS.copy}</button>
-                <button class="pg-header-icon-btn" data-open-url="${escapeHtml(prodUrl)}" type="button" title="Open Production" aria-label="Open Production">${ICONS.external}</button>
-              </div>
-            </div>
-          </div>`
-            : ''
-        }
-        ${!pendingProdAction ? renderStageCmdBar(production.deployCommand) : ''}
-        ${!pendingProdAction && production.rollbackCommand ? renderStageCmdBar(production.rollbackCommand) : ''}
-        ${
-          pendingProdAction
-            ? `
-          <div class="pg-confirm-box" role="alertdialog" aria-label="Confirm Production Action">
-            <span>Confirm <strong>${pendingProdAction === 'deploy_prod' ? 'Promote to Production' : 'Rollback Production'}</strong>?</span>
-            <div class="pg-prod-summary">
-              ${prodUrl ? `<div><strong>Target:</strong> <span class="mono">${escapeHtml(formatDisplayHost(prodUrl))}</span></div>` : ''}
-              ${production.cloudIdentityLabel ? `<div><strong>Identity:</strong> <span class="mono">${escapeHtml(production.cloudIdentityLabel)}</span></div>` : ''}
-              ${
-                (pendingProdAction === 'deploy_prod' ? production.deployCommand : production.rollbackCommand)
-                  ? `<div><strong>Command:</strong> <code style="word-break:break-all;">${escapeHtml(pendingProdAction === 'deploy_prod' ? production.deployCommand : production.rollbackCommand)}</code></div>`
-                  : ''
-              }
-              ${
-                pendingProdAction === 'deploy_prod'
-                  ? `<div class="pg-subtitle" style="margin-top:2px;">
-                       Preview ${snapshot.preview.running ? '✓' : '○'}
-                       ${hasChecks ? ` · Checks ${checksPassed ? '✓' : '○'}` : ''}
-                       ${hasStage ? ` · Stage ${stagePassed ? '✓' : '○'}` : ''}
-                       ${gates.stageE2e ? ` · Stage E2E ${stageE2ePassed ? '✓' : '○'}` : ''}
-                       ${g.isRepo ? ` · GitHub ${production.dirtyOrUnpushed ? '⚠ unsynced' : '✓'}` : ''}
-                     </div>`
-                  : ''
-              }
-            </div>
-            <div class="pg-actions-row">
-              <button id="btn-confirm-prod" class="pg-btn danger" type="button">Confirm</button>
-              <button id="btn-cancel-prod" class="pg-btn" type="button">Cancel</button>
-            </div>
-          </div>`
-            : `
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-            ${
-              gates.deployProd
-                ? `<button id="btn-req-prod" class="pg-pub-cta-pill" style="height:34px;padding:0 14px;" ${isRunning || Boolean(productionLockedReason) ? 'disabled' : ''} ${productionLockedReason ? `title="${escapeHtml(productionLockedReason)}"` : ''} type="button">Promote to Production</button>`
-                : `<button id="pub-set-url-link" class="pg-pub-link-btn" type="button">Configure deploy command →</button>`
-            }
-            ${
-              gates.rollbackProd
-                ? `<button id="btn-req-rollback" class="pg-pub-link-btn" style="color:var(--pg-danger);" ${isRunning ? 'disabled' : ''} type="button">Rollback Production</button>`
-                : ''
-            }
-          </div>`
-        }`,
-            gates.deployProd
-              ? {
-                  label: production.status === 'passed' ? 'Re-run' : 'Run',
-                  disabled: isRunning || guidedInFlight || Boolean(productionLockedReason),
-                  title: productionLockedReason || 'Open 2-step Production confirmation',
-                }
-              : undefined,
-            production.lastFinishedAt,
-          )
-        : ''
-    }
+    ${flatStepsHtml}
 
     ${
       !hasAnyCloud
@@ -2523,7 +2703,7 @@ function renderPublishPopover() {
   const stageToggleBtns = Array.from(pop.querySelectorAll<HTMLButtonElement>('[data-toggle-stage]'));
   stageToggleBtns.forEach((btn, idx) => {
     btn.addEventListener('click', () => {
-      const id = btn.dataset.toggleStage as PublishStageId | undefined;
+      const id = btn.dataset.toggleStage as PublishStepCardId | undefined;
       if (!id) return;
       publishStageOverrides[id] = !isStageOpen(id);
       renderPublishPopover();
@@ -2555,19 +2735,37 @@ function renderPublishPopover() {
   pop.querySelectorAll<HTMLButtonElement>('[data-run-stage]').forEach((btn) => {
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      const stageId = btn.dataset.runStage as PublishStageId | undefined;
-      if (!stageId || isRunning || guidedInFlight) return;
-      if (stageId === 'preflight') {
-        startGuidedQueue(preflightRunSteps);
-      } else if (stageId === 'staging') {
-        if (stagingLockedReason) return;
-        startGuidedQueue(stagingRunSteps);
-      } else if (stageId === 'production') {
+      const stepId = btn.dataset.runStage as PublishStepCardId | undefined;
+      if (!stepId || isRunning || guidedInFlight) return;
+      if (stepId === 'deploy_prod') {
         if (productionLockedReason) return;
         pendingProdAction = 'deploy_prod';
-        publishStageOverrides.production = true;
+        publishStageOverrides.deploy_prod = true;
         renderPublishPopover();
+        return;
       }
+      const lock = stepLockReasons.get(stepId) || '';
+      if (lock) return;
+      void triggerStep(stepId, false);
+    });
+  });
+
+  pop.querySelectorAll<HTMLButtonElement>('[data-view-deploy-logs]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      dismissedRunConsoleId = '';
+      forceExpandConsole = true;
+      renderPublishPopover();
+      pop.querySelector('.pg-console')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  });
+
+  pop.querySelectorAll<HTMLButtonElement>('[data-flow-target]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.flowTarget as PublishStepCardId | undefined;
+      if (!target) return;
+      publishStageOverrides[target] = true;
+      renderPublishPopover();
+      pop.querySelector(`[data-stage-id="${target}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     });
   });
 
@@ -4218,10 +4416,7 @@ function renderSettingsDrawer() {
     const showGitRun =
       Boolean(run) &&
       run?.step === 'git_sync' &&
-      (run.status === 'running' ||
-        run.status === 'failed' ||
-        forceExpandConsole ||
-        run.runId !== dismissedRunConsoleId);
+      (run.status === 'running' || run.runId !== dismissedRunConsoleId);
     const pendingSyncCount = g.dirtyCount + g.aheadCount;
     const totalBehind = Math.max(g.behindCount || 0, g.baseBehindCount || 0);
     const defaultBranchName = s.baseBranch || g.defaultBranch || 'main';
@@ -4770,10 +4965,7 @@ function renderSettingsDrawer() {
         run?.step === 'full_verify' ||
         run?.step === 'e2e_test' ||
         run?.step === 'stage_e2e') &&
-      (run.status === 'running' ||
-        run.status === 'failed' ||
-        forceExpandConsole ||
-        run.runId !== dismissedRunConsoleId);
+      (run.status === 'running' || run.runId !== dismissedRunConsoleId);
 
     body.innerHTML = `
       ${

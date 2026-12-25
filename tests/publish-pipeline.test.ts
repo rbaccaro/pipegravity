@@ -15,6 +15,7 @@ import {
   diagnoseStepFailure,
   extractFailureHighlight,
   formatBoundedFailureLog,
+  isRemoteBackendMismatch,
   resolveDefaultStageExpanded,
   resolvePublishPipeline,
   sanitizeCommandOrLog,
@@ -506,7 +507,8 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
       { step: 'e2e_test' },
     );
     expect(pw.category).toBe('playwright_browser_missing');
-    expect(pw.suggestion).toContain('npx playwright install chromium');
+    expect(pw.suggestion).toContain('Fix in Chat');
+    expect(pw.suggestion).not.toContain('npx playwright install');
 
     const auth = diagnoseStepFailure(
       'ERROR: (gcloud.run.deploy) Reauthentication required. Token has been expired or revoked.',
@@ -944,5 +946,35 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
       proc.kill('SIGTERM');
       await new Promise((r) => setTimeout(r, 80));
     }
+  });
+});
+
+describe('Remote backend / API mismatch detection for E2E deadlock recovery', () => {
+  it('flags suggestDeployStageFirst only on e2e_test failures caused by remote API/backend mismatches', () => {
+    expect(isRemoteBackendMismatch('POST /api/v2/items failed with 404 Not Found')).toBe(true);
+    expect(isRemoteBackendMismatch('Expected status 200, received 404')).toBe(true);
+    expect(isRemoteBackendMismatch('GraphQL error: unknown field "newStatus"')).toBe(true);
+    expect(isRemoteBackendMismatch('CORS policy blocked request')).toBe(true);
+    expect(isRemoteBackendMismatch('Expected button to be visible')).toBe(false);
+
+    const apiMismatch = diagnoseStepFailure(
+      '1) [chromium] › app.spec.ts:12 › loads feed\nError: expect(received).toBe(expected)\nPOST /api/feed returned 404 Not Found\nExpected: 200\nReceived: 404',
+      { step: 'e2e_test', targetUrl: 'http://localhost:3000' },
+    );
+    expect(apiMismatch.category).toBe('e2e_failed');
+    expect(apiMismatch.suggestDeployStageFirst).toBe(true);
+    expect(apiMismatch.suggestion).toContain('Deploy Fix to Preview');
+
+    const uiOnly = diagnoseStepFailure(
+      '1) [chromium] › app.spec.ts:20 › renders hero\nError: expect(locator).toBeVisible()\nExpected: visible\nReceived: hidden',
+      { step: 'e2e_test', targetUrl: 'http://localhost:3000' },
+    );
+    expect(uiOnly.category).toBe('e2e_failed');
+    expect(uiOnly.suggestDeployStageFirst).toBeUndefined();
+
+    const nonE2eStep = diagnoseStepFailure('GET /api/health returned 404 Not Found', {
+      step: 'full_verify',
+    });
+    expect(nonE2eStep.suggestDeployStageFirst).toBeUndefined();
   });
 });

@@ -251,6 +251,13 @@ export interface StepRecord {
   durationMs?: number;
   finishedAt?: string;
   stamp?: string;
+  health?: {
+    ok: boolean;
+    status?: number;
+    url?: string;
+    reason?: string;
+    checkedAt?: string;
+  };
 }
 
 export interface ActiveRun {
@@ -268,6 +275,18 @@ export interface ActiveRun {
   phases?: {
     readinessMs?: number;
     commandMs?: number;
+  };
+  stageHealthIssue?: {
+    ok: boolean;
+    status?: number;
+    url: string;
+    reason?: string;
+  };
+  postDeployHealth?: {
+    ok: boolean;
+    status?: number;
+    url: string;
+    reason?: string;
   };
 }
 
