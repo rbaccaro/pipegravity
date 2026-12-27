@@ -846,6 +846,12 @@ const TOOLS = [
           description:
             'Optional workspace-scoped GitHub CLI username (injected per child process via GH_TOKEN; never mutates global gh auth).',
         },
+        githubGate: {
+          type: 'string',
+          enum: ['off', 'before_stage', 'before_prod'],
+          description:
+            'Optional policy to require a clean, pushed GitHub branch before Stage deploy or before Production promotion.',
+        },
         stageUrl: { type: 'string' },
         prodUrl: { type: 'string' },
         cloud: CLOUD_CONFIG_SCHEMA,
@@ -1225,6 +1231,7 @@ const TOOLS = [
         devPort: { type: 'number' },
         baseBranch: { type: 'string' },
         githubAccount: { type: 'string' },
+        githubGate: { type: 'string', enum: ['off', 'before_stage', 'before_prod'] },
         stageUrl: { type: 'string' },
         prodUrl: { type: 'string' },
         cloud: CLOUD_CONFIG_SCHEMA,
@@ -1962,6 +1969,14 @@ async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {
     ...(args.baseBranch !== undefined ? { baseBranch: args.baseBranch } : {}),
     ...(args.githubAccount !== undefined
       ? { githubAccount: String(args.githubAccount).trim() }
+      : {}),
+    ...(args.githubGate !== undefined
+      ? {
+          githubGate:
+            args.githubGate === 'before_stage' || args.githubGate === 'before_prod'
+              ? args.githubGate
+              : 'off',
+        }
       : {}),
     ...(args.stageUrl !== undefined ? { stageUrl: args.stageUrl } : {}),
     ...(args.prodUrl !== undefined ? { prodUrl: args.prodUrl } : {}),
