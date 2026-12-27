@@ -173,6 +173,7 @@ export interface DetectedStack {
   devPort: number;
   baseBranch: string;
   githubAccount?: string;
+  githubGate?: 'off' | 'before_stage' | 'before_prod';
   stageUrl: string;
   prodUrl: string;
   cloud?: WorkspaceCloudConfig;

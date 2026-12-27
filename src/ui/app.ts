@@ -2336,6 +2336,9 @@ function renderPublishPopover() {
     const rec = snapshot.steps[deployStepId] || snapshot.steps.deploy_stage;
     const cmd = deployStepId === 'deploy_stage_fast' ? gates.deployStageFast : gates.deployStage;
     const localE2eFailed = snapshot.steps.e2e_test?.status === 'failed';
+    const ghBlocksStage =
+      snapshot.stack.githubGate === 'before_stage' &&
+      Boolean(g.isRepo && g.remoteUrl && production.dirtyOrUnpushed);
     flatSteps.push({
       id: deployStepId,
       title: deployStepId === 'deploy_stage_fast' ? 'Fast Deploy Stage' : 'Deploy to Stage',
@@ -2350,6 +2353,16 @@ function renderPublishPopover() {
         commands: cmd ? [cmd] : [],
       }),
       bodyHtml: `
+        ${
+          ghBlocksStage
+            ? `<div class="pg-diag-banner" role="status" style="border-color:var(--pg-warning,#f59e0b);">
+                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                   <span style="font-size:11px;font-weight:600;color:var(--pg-warning,#f59e0b);">${ICONS.github} Required: sync GitHub before Stage</span>
+                   <button class="pg-pub-link-btn" type="button" data-open-github-prod="1" style="font-size:11px;">Sync to GitHub →</button>
+                 </div>
+               </div>`
+            : ''
+        }
         ${
           localE2eFailed
             ? `<div class="pg-diag-banner" role="status" style="border-color:var(--pg-warning,#f59e0b);">
@@ -2421,15 +2434,19 @@ function renderPublishPopover() {
   // remote Staging backend. Production stays strictly gated on stage_e2e + confirmProd.
   let firstIncompleteLabel = '';
   let firstIncompleteId: PublishStepCardId | '' = '';
+  const ghGateEarly = snapshot.stack.githubGate || 'off';
+  const ghUnsyncedEarly = Boolean(g.isRepo && g.remoteUrl && production.dirtyOrUnpushed);
   const stepLockReasons = new Map<PublishStepCardId, string>();
   flatSteps.forEach((step, idx) => {
     const isStageDeployStep = step.id === 'deploy_stage' || step.id === 'deploy_stage_fast';
     const lockMsg =
-      isStageDeployStep && firstIncompleteId === 'e2e_test'
-        ? ''
-        : firstIncompleteLabel
-          ? `Pass ${firstIncompleteLabel} first`
-          : '';
+      isStageDeployStep && ghGateEarly === 'before_stage' && ghUnsyncedEarly
+        ? 'Sync to GitHub first'
+        : isStageDeployStep && firstIncompleteId === 'e2e_test'
+          ? ''
+          : firstIncompleteLabel
+            ? `Pass ${firstIncompleteLabel} first`
+            : '';
     stepLockReasons.set(step.id, lockMsg);
     if (!firstIncompleteLabel && step.required && step.status !== 'passed') {
       firstIncompleteLabel = `${idx + 1} · ${step.title.replace(/&amp;/g, '&')}`;
@@ -2442,7 +2459,9 @@ function renderPublishPopover() {
       ? `Pass ${flatSteps.indexOf(stageE2eStepDef) + 1} · ${stageE2eStepDef.title.replace(/&amp;/g, '&')} first`
       : firstIncompleteLabel
         ? `Pass ${firstIncompleteLabel} first`
-        : '';
+        : ghGateEarly === 'before_prod' && ghUnsyncedEarly
+          ? 'Sync to GitHub first'
+          : '';
 
   if (production.visible && !releaseBlocked) {
     flatSteps.push({
@@ -2478,6 +2497,17 @@ function renderPublishPopover() {
             ? `<div class="pg-actions-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
                  <span class="pg-badge ${snapshot.steps.deploy_prod.health.ok ? 'success' : 'warning'}">${snapshot.steps.deploy_prod.health.ok ? 'Live &amp; Healthy' : 'Deployed, health check failed'}</span>
                  <button class="pg-pub-link-btn" type="button" data-view-deploy-logs="1" style="font-size:10.5px;">View Logs</button>
+               </div>`
+            : ''
+        }
+        ${
+          g.isRepo && g.remoteUrl && production.dirtyOrUnpushed
+            ? `<div class="pg-diag-banner" role="status" style="border-color:var(--pg-warning,#f59e0b);">
+                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                   <span style="font-size:11px;font-weight:600;color:var(--pg-warning,#f59e0b);">${ICONS.github} ${snapshot.stack.githubGate === 'before_prod' ? 'Required: ' : ''}Unsynced changes on ${escapeHtml(g.branch)}</span>
+                   <button class="pg-pub-link-btn" type="button" data-open-github-prod="1" style="font-size:11px;">Sync to GitHub →</button>
+                 </div>
+                 <div class="pg-subtitle" style="font-size:10.5px;">${snapshot.stack.githubGate === 'before_prod' ? 'Push or open a PR before promoting to Production (configurable in Settings → GitHub).' : 'Optional: push or open a PR so live Production matches a committed branch.'}</div>
                </div>`
             : ''
         }
@@ -2747,6 +2777,13 @@ function renderPublishPopover() {
       const lock = stepLockReasons.get(stepId) || '';
       if (lock) return;
       void triggerStep(stepId, false);
+    });
+  });
+
+  pop.querySelectorAll<HTMLButtonElement>('[data-open-github-prod]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setPublishPopoverOpen(false);
+      openDrawer('settings', 'github');
     });
   });
 
@@ -4476,6 +4513,13 @@ function renderSettingsDrawer() {
                 </label>`
               : ''
           }
+          <label class="pg-field-label" style="margin-bottom:4px;">Require GitHub Sync on Publish
+            <select id="set-gh-gate" class="pg-input" style="height:28px;font-size:11.5px;" title="Choose whether and when to require a clean, pushed GitHub branch while publishing">
+              <option value="off" ${(s.githubGate || 'off') === 'off' ? 'selected' : ''}>Optional (default)</option>
+              <option value="before_stage" ${s.githubGate === 'before_stage' ? 'selected' : ''}>Required before Deploy to Stage</option>
+              <option value="before_prod" ${s.githubGate === 'before_prod' ? 'selected' : ''}>Required before Production</option>
+            </select>
+          </label>
           ${
             g.remoteUrl
               ? `
@@ -4811,6 +4855,23 @@ function renderSettingsDrawer() {
         showToast(prRes?.error || 'Could not create Pull Request.');
       }
     });
+    const ghGateSel = document.getElementById('set-gh-gate') as HTMLSelectElement | null;
+    ghGateSel?.addEventListener('change', async () => {
+      const targetGate = ghGateSel.value as 'off' | 'before_stage' | 'before_prod';
+      const res = await callAppTool('app_save_settings', { githubGate: targetGate });
+      if (res.structuredContent) {
+        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+        renderSettingsDrawer();
+      }
+      showToast(
+        targetGate === 'before_stage'
+          ? 'GitHub sync is now required before Deploy to Stage.'
+          : targetGate === 'before_prod'
+            ? 'GitHub sync is now required before Production.'
+            : 'GitHub sync is now optional during Publish.',
+      );
+    });
+
     const ghAcctSel = document.getElementById('set-gh-account') as HTMLSelectElement | null;
     ghAcctSel?.addEventListener('change', async () => {
       const targetAcct = ghAcctSel.value.trim();

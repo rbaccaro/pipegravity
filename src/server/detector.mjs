@@ -1108,6 +1108,10 @@ export function writeProjectConfigFile(workspaceDir, config) {
     devPort: Number(config.devPort) || undefined,
     baseBranch: String(config.baseBranch || '').trim() || undefined,
     githubAccount: String(config.githubAccount || '').trim() || undefined,
+    githubGate:
+      config.githubGate === 'before_stage' || config.githubGate === 'before_prod'
+        ? config.githubGate
+        : undefined,
     stageUrl: String(config.stageUrl || '').trim() || undefined,
     prodUrl: String(config.prodUrl || '').trim() || undefined,
     ...(hasCloudCfg ? { cloud: cloudCfg } : {}),
@@ -1510,6 +1514,10 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
     linkedHostingSites: normalizeStringList(mergedOverrides.cloud?.linkedHostingSites),
   };
   const githubAccount = String(mergedOverrides.githubAccount ?? '').trim();
+  const githubGate =
+    mergedOverrides.githubGate === 'before_stage' || mergedOverrides.githubGate === 'before_prod'
+      ? mergedOverrides.githubGate
+      : 'off';
 
   const buildFirebaseScopeFlags = () => {
     const parts = [];
@@ -1815,6 +1823,7 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
     devPort,
     baseBranch,
     githubAccount,
+    githubGate,
     stageUrl: mergedOverrides.stageUrl ?? inferredStageUrl ?? '',
     prodUrl: mergedOverrides.prodUrl ?? inferredProdUrl ?? '',
     cloud: resolvedCloud,
