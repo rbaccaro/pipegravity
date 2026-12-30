@@ -180,6 +180,7 @@ export interface DetectedStack {
     baseBranch: string;
     prTemplate?: string;
     requireConventionalTitle?: boolean;
+    ciStrategy?: 'keep_existing' | 'basic' | 'standard' | 'strict';
     pushEnv?: Record<string, string>;
   };
   workflows?: {

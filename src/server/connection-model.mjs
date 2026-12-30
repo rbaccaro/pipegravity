@@ -43,7 +43,7 @@ export function resolveGithubConnectionState({
  * Evaluates Google Cloud connection state for a single workspace.
  * Strictly binary: `'connected'` (read-only) or `'disconnected'`.
  *
- * @param {{ account?: string, projectId?: string, region?: string, stageService?: string, prodService?: string, stageWorkflow?: string, prodWorkflow?: string }} input
+ * @param {{ account?: string, projectId?: string, region?: string, stageService?: string, prodService?: string, stageWorkflow?: string, prodWorkflow?: string, skipServiceLink?: boolean }} input
  */
 export function resolveCloudConnectionState({
   account = '',
@@ -53,6 +53,7 @@ export function resolveCloudConnectionState({
   prodService = '',
   stageWorkflow = '',
   prodWorkflow = '',
+  skipServiceLink = false,
 } = {}) {
   const cleanAccount = String(account || '').trim();
   const cleanProject = String(projectId || '').trim();
@@ -61,18 +62,21 @@ export function resolveCloudConnectionState({
   const cleanProd = String(prodService || '').trim();
   const cleanStageWf = String(stageWorkflow || '').trim();
   const cleanProdWf = String(prodWorkflow || '').trim();
-  const connected = Boolean(cleanProject || (cleanAccount && (cleanStage || cleanProd || cleanStageWf || cleanProdWf)));
+  // Item 4: Connected ONLY after the user links Staging, links Production, or presses Skip.
+  // Merely choosing a project leaves the tab disconnected so the service picker stays visible.
+  const hasLinkedResource = Boolean(cleanStage || cleanProd || cleanStageWf || cleanProdWf || skipServiceLink);
+  const connected = Boolean(cleanProject && hasLinkedResource);
   if (!connected) {
     return {
       state: /** @type {'disconnected'} */ ('disconnected'),
       readOnly: false,
-      account: '',
-      projectId: '',
-      region: '',
-      stageService: '',
-      prodService: '',
-      stageWorkflow: '',
-      prodWorkflow: '',
+      account: cleanAccount,
+      projectId: cleanProject,
+      region: cleanRegion,
+      stageService: cleanStage,
+      prodService: cleanProd,
+      stageWorkflow: cleanStageWf,
+      prodWorkflow: cleanProdWf,
     };
   }
   return {
@@ -400,4 +404,242 @@ export function createProdConfirmController() {
       inFlight = false;
     },
   };
+}
+
+/**
+ * Industry-standard CI strategy options exposed in Settings -> GitHub.
+ * Workflow file generation is handled separately (PR 4).
+ */
+export const CI_STRATEGY_OPTIONS = [
+  {
+    id: /** @type {'keep_existing'} */ ('keep_existing'),
+    label: 'Keep existing',
+    description: 'Use the CI workflows already in this repository.',
+  },
+  {
+    id: /** @type {'basic'} */ ('basic'),
+    label: 'Basic (lint, types, unit tests)',
+    description: 'Fast checks on every pull request and base branch push.',
+  },
+  {
+    id: /** @type {'standard'} */ ('standard'),
+    label: 'Standard (+ build, secret scan)',
+    description: 'Adds production build verification and secret scanning.',
+  },
+  {
+    id: /** @type {'strict'} */ ('strict'),
+    label: 'Strict (+ browser smoke, dep audit)',
+    description: 'Adds browser smoke tests and dependency vulnerability audit.',
+  },
+];
+
+/**
+ * Parses `gh auth login --web` output to extract the one-time device code,
+ * browser verification URL, and whether the `workflow` scope is requested.
+ *
+ * @param {string} rawText
+ * @returns {{ code: string, verificationUrl: string, hasWorkflowScope: boolean }}
+ */
+export function parseGhDeviceLoginOutput(rawText) {
+  const text = String(rawText || '').replace(/\x1b\[[0-9;]*m/g, '');
+  const codeMatch = text.match(/one-time code:\s*([A-Z0-9]{4}-[A-Z0-9]{4})/i)
+    || text.match(/\b([A-Z0-9]{4}-[A-Z0-9]{4})\b/);
+  const urlMatch = text.match(/https:\/\/github\.com\/login\/device[^\s)'"<>]*/i);
+  return {
+    code: codeMatch ? codeMatch[1].toUpperCase() : '',
+    verificationUrl: urlMatch ? urlMatch[0] : '',
+    hasWorkflowScope: /\bworkflow\b/i.test(text),
+  };
+}
+
+/**
+ * Returns a cross-platform install command and official download link for
+ * `gh` (GitHub CLI) or `gcloud` (Google Cloud CLI).
+ *
+ * @param {'gh' | 'gcloud'} tool
+ * @param {string} [platform]
+ * @returns {{ tool: 'gh' | 'gcloud', label: string, command: string, url: string }}
+ */
+export function getCliInstallCommand(tool, platform = 'darwin') {
+  const os = String(platform || '').toLowerCase();
+  if (tool === 'gh') {
+    if (os === 'win32') {
+      return {
+        tool: 'gh',
+        label: 'Install GitHub CLI (Windows)',
+        command: 'winget install --id GitHub.cli',
+        url: 'https://cli.github.com/',
+      };
+    }
+    if (os === 'linux') {
+      return {
+        tool: 'gh',
+        label: 'Install GitHub CLI (Linux)',
+        command: 'sudo apt install gh',
+        url: 'https://github.com/cli/cli/blob/trunk/docs/install_linux.md',
+      };
+    }
+    return {
+      tool: 'gh',
+      label: 'Install GitHub CLI (macOS)',
+      command: 'brew install gh',
+      url: 'https://cli.github.com/',
+    };
+  }
+  if (os === 'win32') {
+    return {
+      tool: 'gcloud',
+      label: 'Install Google Cloud CLI (Windows)',
+      command: 'winget install Google.CloudSDK',
+      url: 'https://cloud.google.com/sdk/docs/install#windows',
+    };
+  }
+  if (os === 'linux') {
+    return {
+      tool: 'gcloud',
+      label: 'Install Google Cloud CLI (Linux)',
+      command: 'curl https://sdk.cloud.google.com | bash',
+      url: 'https://cloud.google.com/sdk/docs/install#linux',
+    };
+  }
+  return {
+    tool: 'gcloud',
+    label: 'Install Google Cloud CLI (macOS)',
+    command: 'brew install --cask google-cloud-sdk',
+    url: 'https://cloud.google.com/sdk/docs/install#mac',
+  };
+}
+
+/**
+ * Picks the single clear "next action" for the Publish popover based strictly
+ * on which steps are linked and what state each step is in.
+ *
+ * @param {{
+ *   githubConnected?: boolean,
+ *   hasOpenPr?: boolean,
+ *   prChecksGreen?: boolean,
+ *   hasDirtyOrAhead?: boolean,
+ *   stageLinked?: boolean,
+ *   stageAllowed?: boolean,
+ *   stageDone?: boolean,
+ *   stageReason?: string,
+ *   prodLinked?: boolean,
+ *   prodAllowed?: boolean,
+ *   prodDone?: boolean,
+ *   prodReason?: string,
+ * }} input
+ * @returns {{
+ *   id: 'connect' | 'send_pr' | 'wait_ci' | 'merge_pr' | 'deploy_stage' | 'promote_prod' | 'done',
+ *   label: string,
+ *   reason: string,
+ *   blocked: boolean,
+ * }}
+ */
+export function resolvePublishNextAction({
+  githubConnected = false,
+  hasOpenPr = false,
+  prChecksGreen = false,
+  hasDirtyOrAhead = false,
+  stageLinked = false,
+  stageAllowed = false,
+  stageDone = false,
+  stageReason = '',
+  prodLinked = false,
+  prodAllowed = false,
+  prodDone = false,
+  prodReason = '',
+} = {}) {
+  if (!githubConnected) {
+    return {
+      id: /** @type {'connect'} */ ('connect'),
+      label: 'Connect Provider',
+      reason: 'Connect GitHub to open PRs and run checks.',
+      blocked: false,
+    };
+  }
+  if (hasOpenPr && !prChecksGreen) {
+    return {
+      id: /** @type {'wait_ci'} */ ('wait_ci'),
+      label: 'Check PR CI',
+      reason: 'Waiting for required GitHub checks to pass before merging.',
+      blocked: true,
+    };
+  }
+  if (hasOpenPr && prChecksGreen) {
+    return {
+      id: /** @type {'merge_pr'} */ ('merge_pr'),
+      label: 'Merge PR',
+      reason: 'All PR checks passed. Merge to update the base branch.',
+      blocked: false,
+    };
+  }
+  if (hasDirtyOrAhead) {
+    return {
+      id: /** @type {'send_pr'} */ ('send_pr'),
+      label: 'Send to GitHub (PR)',
+      reason: 'Push your changes and open a pull request.',
+      blocked: false,
+    };
+  }
+  if (stageLinked && !stageDone) {
+    if (stageAllowed) {
+      return {
+        id: /** @type {'deploy_stage'} */ ('deploy_stage'),
+        label: 'Deploy to Staging',
+        reason: 'Checks passed on this commit. Deploy to Staging next.',
+        blocked: false,
+      };
+    }
+    return {
+      id: /** @type {'deploy_stage'} */ ('deploy_stage'),
+      label: 'Staging blocked',
+      reason: stageReason || 'Staging is blocked until its gate passes.',
+      blocked: true,
+    };
+  }
+  if (prodLinked && !prodDone) {
+    if (prodAllowed) {
+      return {
+        id: /** @type {'promote_prod'} */ ('promote_prod'),
+        label: 'Promote to Production',
+        reason: 'Ready to promote this verified commit to Production.',
+        blocked: false,
+      };
+    }
+    return {
+      id: /** @type {'promote_prod'} */ ('promote_prod'),
+      label: 'Production blocked',
+      reason: prodReason || 'Production is blocked until its gate passes.',
+      blocked: true,
+    };
+  }
+  return {
+    id: /** @type {'done'} */ ('done'),
+    label: 'Up to date',
+    reason: 'Everything linked is current for this commit.',
+    blocked: false,
+  };
+}
+
+/**
+ * Extracts an explicit `KEY=VALUE` push-override flag hinted by a local `pre-push` hook error.
+ * 100% project-agnostic — never hardcodes any repository's env var name.
+ *
+ * @param {string} rawError
+ * @returns {{ key: string, value: string, pair: string } | null}
+ */
+export function extractPrePushEnvHint(rawError) {
+  const text = String(rawError || '');
+  if (!text) return null;
+  // Prefer explicit instructions ("Set FOO=1", "export FOO=true", "with FOO=1")
+  const explicit = text.match(/(?:set|export|with|pass)\s+([A-Z][A-Z0-9_]{2,})=([A-Za-z0-9._-]+)/i);
+  if (explicit) {
+    return { key: explicit[1], value: explicit[2], pair: `${explicit[1]}=${explicit[2]}` };
+  }
+  // Fallback: any ALL_CAPS env assignment matching *ALLOW* / *PUSH* / *FORCE* / *SKIP*
+  const fallback = text.match(/\b([A-Z][A-Z0-9_]*(?:ALLOW|PUSH|APPROV|ENABLE)[A-Z0-9_]*)=([A-Za-z0-9._-]+)/);
+  if (fallback) {
+    return { key: fallback[1], value: fallback[2], pair: `${fallback[1]}=${fallback[2]}` };
+  }
+  return null;
 }

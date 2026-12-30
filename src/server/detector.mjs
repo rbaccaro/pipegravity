@@ -1129,6 +1129,11 @@ export function writeProjectConfigFile(workspaceDir, config) {
       typeof config.github?.requireConventionalTitle === 'boolean'
         ? config.github.requireConventionalTitle
         : undefined,
+    ciStrategy:
+      typeof config.github?.ciStrategy === 'string' &&
+      ['keep_existing', 'basic', 'standard', 'strict'].includes(config.github.ciStrategy)
+        ? config.github.ciStrategy
+        : undefined,
     ...(pushEnvCfg ? { pushEnv: pushEnvCfg } : {}),
   };
   const hasWorkflowStage = Boolean(config.workflows?.stage?.file);
@@ -1176,7 +1181,7 @@ export function writeProjectConfigFile(workspaceDir, config) {
     stageUrl: String(config.stageUrl || config.cloud?.stageUrl || '').trim() || undefined,
     prodUrl: String(config.prodUrl || config.cloud?.prodUrl || '').trim() || undefined,
     ...(previewCfg.command || previewCfg.port ? { preview: previewCfg } : {}),
-    ...(githubCfg.account || githubCfg.baseBranch || githubCfg.prTemplate || githubCfg.requireConventionalTitle !== undefined || githubCfg.pushEnv
+    ...(githubCfg.account || githubCfg.baseBranch || githubCfg.prTemplate || githubCfg.requireConventionalTitle !== undefined || githubCfg.pushEnv || githubCfg.ciStrategy
       ? { github: githubCfg }
       : {}),
     ...(workflowsCfg ? { workflows: workflowsCfg } : {}),
@@ -1828,6 +1833,7 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
     baseBranch,
     prTemplate: String(mergedOverrides.github?.prTemplate ?? '').trim(),
     requireConventionalTitle: mergedOverrides.github?.requireConventionalTitle === true,
+    ciStrategy: mergedOverrides.github?.ciStrategy || 'keep_existing',
     ...(Object.keys(resolvedPushEnv).length > 0 ? { pushEnv: resolvedPushEnv } : {}),
   };
 

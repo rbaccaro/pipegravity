@@ -381,6 +381,7 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
         combinedStatuses?: Array<{ context: string; state: string }>;
         prCombinedState?: string;
         prCombinedStatuses?: Array<{ context: string; state: string }>;
+        prCheckRuns?: Array<Record<string, unknown>>;
         pushWorkflowRuns?: Array<{ id: number; check_suite_id: number }>;
         stageRunSha?: string;
         stageConclusion?: string;
@@ -399,6 +400,9 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
       const mergedState = opts.combinedState ?? (mergedStatuses.length ? 'success' : 'pending');
       const prStatuses = opts.prCombinedStatuses ?? [];
       const prState = opts.prCombinedState ?? (prStatuses.length ? 'success' : 'pending');
+      const prRuns = opts.prCheckRuns ?? [
+        { name: 'CI', status: 'completed', conclusion: 'success', html_url: 'https://x/pr', check_suite: { id: 1002 } },
+      ];
       const pushRuns = opts.pushWorkflowRuns ?? [{ id: 10, check_suite_id: 1001 }];
       const ghBin = writeFakeGh(
         bin,
@@ -414,7 +418,7 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
         if (args[0] === 'api' && args[1].includes('/git/commits/${squashSha}')) { process.stdout.write(${JSON.stringify((opts.mergeTree ?? treeA) + '\n')}); process.exit(0); }
         if (args[0] === 'api' && args[1].includes('/git/commits/${prHeadSha}')) { process.stdout.write(${JSON.stringify((opts.headTree ?? treeA) + '\n')}); process.exit(0); }
         if (args[0] === 'api' && args[1].includes('/commits/${prHeadSha}/check-runs')) {
-          process.stdout.write(JSON.stringify({ total_count: 1, check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success', html_url: 'https://x/pr', check_suite: { id: 1002 } }] }));
+          process.stdout.write(JSON.stringify({ total_count: ${prRuns.length}, check_runs: ${JSON.stringify(prRuns)} }));
           process.exit(0);
         }
         if (args[0] === 'api' && args[1].includes('/commits/${prHeadSha}/status')) {
@@ -486,6 +490,27 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
       'CI has not run on this commit. Update the branch before merging, or run CI on trunk.',
     );
     expect(diffNoCi.calls.some((c) => c[0] === 'workflow' && c[1] === 'run')).toBe(false);
+
+    // Part B item 6: When the merged PR's own check failed, name that check instead of "CI has not run"
+    const prCheckFailed = await runScenario(
+      'pr-check-failed',
+      {
+        mergeTree: treeA,
+        headTree: treeA,
+        checkRuns: [],
+        totalCount: 0,
+        combinedState: '',
+        prCheckRuns: [
+          { name: 'Lint Check', status: 'completed', conclusion: 'failure', html_url: 'https://x/lint', check_suite: { id: 1002 } },
+        ],
+      },
+      'app_dispatch_workflow',
+      { target: 'stage' },
+    );
+    expect(prCheckFailed.res.isError).toBe(true);
+    expect(prCheckFailed.res.content?.[0]?.text).toContain('Lint Check');
+    expect(prCheckFailed.res.content?.[0]?.text).not.toContain('CI has not run');
+    expect(prCheckFailed.calls.some((c) => c[0] === 'workflow' && c[1] === 'run')).toBe(false);
 
     // Test 3: Failed Staging run (check_suite.id 7771) does NOT block retry; failed CI check DOES
     const retryOk = await runScenario(
