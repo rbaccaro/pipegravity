@@ -315,6 +315,8 @@ let workflowPreflightCache: {
   missingSecrets: string[];
   settingsUrl: string;
 } | null = null;
+let deployDispatchBusy: 'stage' | 'prod' | null = null;
+let deployDispatchError = '';
 let ciStatusLoading = false;
 let useFastStageDeploy = false;
 type PublishStepCardId =
@@ -2422,7 +2424,7 @@ function renderPublishPopover() {
                 </div>`
               : '';
             const preflightHtml =
-              workflowPreflightCache && !workflowPreflightCache.ok
+              (workflowPreflightCache && !workflowPreflightCache.ok
                 ? `<div class="pg-diag-banner" role="alert" style="margin:4px 0;">
                     <div style="font-size:11px;font-weight:600;color:var(--pg-warning);">Missing GitHub Actions config (${escapeHtml(workflowPreflightCache.target)})</div>
                     <div class="pg-subtitle" style="font-size:10.5px;">Names only — add these in GitHub Settings → Secrets and variables → Actions:</div>
@@ -2435,7 +2437,13 @@ function renderPublishPopover() {
                       <button id="btn-preflight-recheck" class="pg-pub-link-btn" type="button">↻ Re-check</button>
                     </div>
                   </div>`
-                : '';
+                : '') +
+              (deployDispatchError
+                ? `<div class="pg-diag-banner" role="alert" style="margin:4px 0;">
+                    <div style="font-size:11px;font-weight:600;color:var(--pg-danger);">Deploy blocked / failed</div>
+                    <div class="pg-subtitle" style="font-size:10.5px;word-break:break-word;">${escapeHtml(deployDispatchError)}</div>
+                  </div>`
+                : '');
             const deployRows = resolveDeployRows({
               stageWf,
               prodWf,
@@ -2462,8 +2470,8 @@ function renderPublishPopover() {
               (nextAction.id === 'deploy_stage' && !deployRows.stageRow?.allowed) ||
               (nextAction.id === 'promote_prod' && !deployRows.prodRow?.allowed);
             const nextActionHtml = `<div style="display:flex;flex-direction:column;gap:4px;margin-bottom:4px;">
-              <button id="btn-publish-next-action" class="pg-btn ${nextAction.blocked ? '' : 'primary'}" type="button" data-next-action="${escapeHtml(nextAction.id)}" ${nextActionDisabled ? 'disabled' : ''} style="width:100%;justify-content:center;font-weight:600;">
-                ${escapeHtml(nextAction.label)}
+              <button id="btn-publish-next-action" class="pg-btn ${nextAction.blocked ? '' : 'primary'}" type="button" data-next-action="${escapeHtml(nextAction.id)}" ${nextActionDisabled || deployDispatchBusy ? 'disabled' : ''} style="width:100%;justify-content:center;font-weight:600;">
+                ${escapeHtml(deployDispatchBusy ? (deployDispatchBusy === 'prod' ? 'Dispatching Production…' : 'Dispatching Staging…') : nextAction.label)}
               </button>
               <div class="pg-subtitle" style="font-size:10.5px;text-align:center;">${escapeHtml(nextAction.reason)}</div>
             </div>`;
@@ -2708,14 +2716,25 @@ function renderPublishPopover() {
     const action = btn?.dataset.nextAction || '';
     if (action === 'connect') {
       (pop.querySelector('#btn-pub-connect-github') as HTMLButtonElement | null)?.click();
-    } else if (action === 'send_pr' || action === 'merge_pr') {
+    } else if (action === 'send_pr') {
       (pop.querySelector('#btn-ci-send-pr') as HTMLButtonElement | null)?.click();
+    } else if (action === 'merge_pr') {
+      const mergeBtn =
+        (pop.querySelector('#btn-ci-merge-cleanup') as HTMLButtonElement | null) ||
+        (pop.querySelector('#btn-ci-send-pr') as HTMLButtonElement | null);
+      mergeBtn?.click();
     } else if (action === 'wait_ci') {
       (pop.querySelector('#btn-ci-refresh') as HTMLButtonElement | null)?.click();
     } else if (action === 'deploy_stage') {
-      (pop.querySelector('#btn-ci-deploy-stage') as HTMLButtonElement | null)?.click();
+      const stageBtn =
+        (pop.querySelector('#btn-ci-deploy-stage') as HTMLButtonElement | null) ||
+        (pop.querySelector('[data-run-local-step]') as HTMLButtonElement | null);
+      stageBtn?.click();
     } else if (action === 'promote_prod') {
-      (pop.querySelector('#btn-ci-promote-prod') as HTMLButtonElement | null)?.click();
+      const prodBtn =
+        (pop.querySelector('#btn-ci-promote-prod') as HTMLButtonElement | null) ||
+        (pop.querySelector('[data-req-local-confirm="deploy_prod"]') as HTMLButtonElement | null);
+      prodBtn?.click();
     }
   });
 
@@ -3015,36 +3034,50 @@ function renderPublishPopover() {
   });
 
   pop.querySelector('#btn-ci-deploy-stage')?.addEventListener('click', async () => {
-    const preRes = await callAppTool('app_check_workflow_preflight', { target: 'stage' });
-    const pre = evaluatePreflightOutcome(preRes as { isError?: boolean; structuredContent?: { ok?: boolean; error?: string; missingVars?: string[]; missingSecrets?: string[]; settingsUrl?: string } });
-    if (!pre.ok) {
-      workflowPreflightCache = {
-        target: 'stage',
-        ok: false,
-        missingVars: pre.missingVars,
-        missingSecrets: pre.missingSecrets,
-        settingsUrl: pre.settingsUrl,
-      };
-      renderPublishPopover();
-      showToast(pre.error);
-      return;
-    }
-    workflowPreflightCache = null;
-    const optMissing = (
-      (preRes.structuredContent as { missingOptionalSecrets?: string[] } | undefined)?.missingOptionalSecrets || []
-    );
-    if (optMissing.length > 0) {
-      showToast(`Note: optional secrets skipped (${optMissing.join(', ')}) — dispatching Staging…`);
-    }
-    const res = await callAppTool('app_dispatch_workflow', { target: 'stage' });
-    showToast(res.isError ? 'Stage workflow dispatch failed.' : 'Dispatched Staging workflow.');
-    if (!res.isError && snapshot) {
-      const ciRes = await callAppTool('app_get_ci_status', {});
-      const ciData = ciRes.structuredContent as Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'> | undefined;
-      if (ciData && snapshot) {
-        ciStatusCache = { workspace: snapshot.workspace, checkedAt: Date.now(), ...ciData };
-        renderPublishPopover();
+    if (deployDispatchBusy) return;
+    deployDispatchBusy = 'stage';
+    deployDispatchError = '';
+    renderPublishPopover();
+    try {
+      const preRes = await callAppTool('app_check_workflow_preflight', { target: 'stage' });
+      const pre = evaluatePreflightOutcome(preRes as { isError?: boolean; structuredContent?: { ok?: boolean; error?: string; missingVars?: string[]; missingSecrets?: string[]; settingsUrl?: string } });
+      if (!pre.ok) {
+        workflowPreflightCache = {
+          target: 'stage',
+          ok: false,
+          missingVars: pre.missingVars,
+          missingSecrets: pre.missingSecrets,
+          settingsUrl: pre.settingsUrl,
+        };
+        deployDispatchError = pre.error || 'Missing required GitHub Actions config.';
+        showToast(deployDispatchError);
+        return;
       }
+      workflowPreflightCache = null;
+      const optMissing = (
+        (preRes.structuredContent as { missingOptionalSecrets?: string[] } | undefined)?.missingOptionalSecrets || []
+      );
+      if (optMissing.length > 0) {
+        showToast(`Note: optional secrets skipped (${optMissing.join(', ')}) — dispatching Staging…`);
+      }
+      const res = await callAppTool('app_dispatch_workflow', { target: 'stage' });
+      const dispatchMsg =
+        (res.structuredContent as { reason?: string; error?: string } | undefined)?.reason ||
+        (res.structuredContent as { error?: string } | undefined)?.error ||
+        (res.content?.[0]?.type === 'text' ? res.content[0].text : '') ||
+        'Stage workflow dispatch failed.';
+      if (res.isError) deployDispatchError = dispatchMsg;
+      showToast(res.isError ? dispatchMsg : 'Dispatched Staging workflow.');
+      if (snapshot) {
+        const ciRes = await callAppTool('app_get_ci_status', {});
+        const ciData = ciRes.structuredContent as Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'> | undefined;
+        if (ciData && snapshot) {
+          ciStatusCache = { workspace: snapshot.workspace, checkedAt: Date.now(), ...ciData };
+        }
+      }
+    } finally {
+      deployDispatchBusy = null;
+      renderPublishPopover();
     }
   });
 
@@ -3077,6 +3110,10 @@ function renderPublishPopover() {
       showToast(gate.reason || 'Production confirmation cleared.');
       return;
     }
+    if (deployDispatchBusy) return;
+    deployDispatchBusy = 'prod';
+    deployDispatchError = '';
+    renderPublishPopover();
     try {
       const preRes = await callAppTool('app_check_workflow_preflight', { target: 'prod' });
       const pre = evaluatePreflightOutcome(preRes as { isError?: boolean; structuredContent?: { ok?: boolean; error?: string; missingVars?: string[]; missingSecrets?: string[]; settingsUrl?: string } });
@@ -3088,8 +3125,8 @@ function renderPublishPopover() {
           missingSecrets: pre.missingSecrets,
           settingsUrl: pre.settingsUrl,
         };
-        renderPublishPopover();
-        showToast(pre.error);
+        deployDispatchError = pre.error || 'Missing required GitHub Actions config.';
+        showToast(deployDispatchError);
         return;
       }
       workflowPreflightCache = null;
@@ -3098,17 +3135,24 @@ function renderPublishPopover() {
         confirmProd: true,
         expectedSha: gate.expectedSha,
       });
-      showToast(res.isError ? 'Production workflow dispatch failed.' : 'Dispatched Production workflow.');
-      if (!res.isError && snapshot) {
+      const dispatchMsg =
+        (res.structuredContent as { reason?: string; error?: string } | undefined)?.reason ||
+        (res.structuredContent as { error?: string } | undefined)?.error ||
+        (res.content?.[0]?.type === 'text' ? res.content[0].text : '') ||
+        'Production workflow dispatch failed.';
+      if (res.isError) deployDispatchError = dispatchMsg;
+      showToast(res.isError ? dispatchMsg : 'Dispatched Production workflow.');
+      if (snapshot) {
         const ciRes = await callAppTool('app_get_ci_status', {});
         const ciData = ciRes.structuredContent as Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'> | undefined;
         if (ciData && snapshot) {
           ciStatusCache = { workspace: snapshot.workspace, checkedAt: Date.now(), ...ciData };
         }
       }
-      renderPublishPopover();
     } finally {
+      deployDispatchBusy = null;
       wfProdConfirm.finish();
+      renderPublishPopover();
     }
   });
 
