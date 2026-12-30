@@ -18,6 +18,10 @@
   - For UI/plugin changes: build & install locally (`bash scripts/install.sh --archive dist/pipegravity.zip`) so the user can inspect it in the Side Pane first.
   - For copy/docs/config changes: show the exact rendered text/diff in chat and wait for explicit approval before creating a PR or tagging a release.
 - **Verification & Local Plugin Sync:**
-  - Run `npm run verify` (`lint`, `typecheck`, `build`, `validate:plugin`, `check:license`, `vitest run`, `package`) before every commit or release.
+  - Before reporting done, run `npm run verify` (`lint`, `typecheck`, `build`, `validate:plugin`, `check:license`, `vitest run`, `package`, `check:smoke`) and paste the real result.
+  - Never use `--no-verify`, skip or delete tests, weaken an assertion, or change a check just to get green. If a test must change, explain why.
+  - A passing test is not proof if it passes for another reason. Blocked cases must assert the specific reason.
+  - Never call real `gh` or `gcloud` from tests.
+  - If GitHub fails, read the failed log, reproduce it locally, fix the cause, and push once. No trial-and-error pushes.
   - Reinstall locally after UI/server changes via `bash scripts/install.sh --archive dist/pipegravity.zip` (`~/.gemini/config/plugins/pipegravity/`) and refresh the running MCP server (`pipegravity_pipegravity`).
 - **Agnostic & Additive Evolution:** Every bug fix or feature proposal (whether local self-heal or upstream PR to `https://github.com/rbaccaro/pipegravity`) must be 100% project/stack-agnostic and purely additive—amplifying PipeGravity's usefulness across ecosystems without restricting existing workflows or manual overrides.

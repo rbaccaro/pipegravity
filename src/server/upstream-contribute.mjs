@@ -2,7 +2,7 @@
 import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { checkGhStatus, runProcessAsync } from './git-ops.mjs';
+import { checkGhStatus, resolveGhBin, runProcessAsync } from './git-ops.mjs';
 import { buildChildEnv } from './platform.mjs';
 import {
   formatUpstreamProposalMarkdown,
@@ -109,7 +109,7 @@ async function findExistingUpstreamIssueByFingerprint(fingerprint) {
   const cleanFp = String(fingerprint || '').trim();
   if (!cleanFp || !/^[a-f0-9]{8,20}$/i.test(cleanFp)) return null;
   const searchRes = await runProcessAsync(
-    'gh',
+    resolveGhBin(),
     [
       'issue',
       'list',
@@ -164,7 +164,7 @@ export function submitUpstreamProposal({
         ? ['--label', 'bug', '--label', 'triage']
         : ['--label', 'enhancement', '--label', 'triage'];
     let res = spawnSync(
-      'gh',
+      resolveGhBin(),
       [
         'issue',
         'create',
@@ -186,7 +186,7 @@ export function submitUpstreamProposal({
     // Retry without `--label` if custom repo labels haven't been created yet
     if (res.status !== 0 && /label/i.test(String(res.stderr || ''))) {
       res = spawnSync(
-        'gh',
+        resolveGhBin(),
         [
           'issue',
           'create',
@@ -271,7 +271,7 @@ export async function submitUpstreamProposalAsync({
           `- **Platform**: \`${process.platform}-${process.arch}\` · **Node**: \`${process.version}\``,
         ].join('\n');
         await runProcessAsync(
-          'gh',
+          resolveGhBin(),
           ['issue', 'comment', String(existing.number), '--repo', UPSTREAM_REPO_SLUG, '--body', commentBody],
           { env: buildChildEnv(), timeoutMs: 15000 },
         );
@@ -292,7 +292,7 @@ export async function submitUpstreamProposalAsync({
         ? ['--label', 'bug', '--label', 'triage']
         : ['--label', 'enhancement', '--label', 'triage'];
     let res = await runProcessAsync(
-      'gh',
+      resolveGhBin(),
       [
         'issue',
         'create',
@@ -312,7 +312,7 @@ export async function submitUpstreamProposalAsync({
 
     if (res.status !== 0 && /label/i.test(String(res.stderr || ''))) {
       res = await runProcessAsync(
-        'gh',
+        resolveGhBin(),
         [
           'issue',
           'create',

@@ -31,6 +31,7 @@
     "test:e2e": "playwright test",
     "check:smoke": "node scripts/smoke-pack.mjs",
     "verify": "npm run lint && npm run typecheck && npm run build && npm run validate:plugin && npm run check:license && npm test && npm run package && npm run check:smoke",
+    "setup:hooks": "git config --local core.hooksPath .githooks",
     "maint:doctor": "node scripts/maintainer.mjs doctor",
     "maint:pr": "node scripts/maintainer.mjs pr",
     "maint:triage": "node scripts/maintainer.mjs triage",

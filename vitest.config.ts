@@ -5,6 +5,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],
+    setupFiles: ['./tests/vitest.setup.ts'],
     testTimeout: 35000,
     hookTimeout: 20000,
   },

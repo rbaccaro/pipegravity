@@ -12,6 +12,9 @@ import {
 } from '../src/server/detector.mjs';
 import { isTransientGcloudError } from '../src/server/cloud-integrations.mjs';
 import {
+  buildFixAllFailurePrompt,
+  canSafeAutoFix,
+  detectFailingScript,
   diagnoseStepFailure,
   extractFailureHighlight,
   formatBoundedFailureLog,
@@ -933,6 +936,19 @@ describe('Part 2: Dynamic 4-Stage Publish Pipeline Resolver & Failure Diagnostic
       }
       expect(passedStatus).toBe('passed');
 
+      // Writing ephemeral test/report artifacts MUST NOT mark full_verify stale
+      writeFile(ws, 'test-results/.last-run.json', '{"status":"failed"}');
+      writeFile(ws, 'playwright-report/index.html', '<h1>report</h1>');
+      writeFile(ws, '.vitest/cache.json', '{}');
+      writeFile(ws, 'tmp/scratch.txt', 'temp');
+      await new Promise((r) => setTimeout(r, 2150));
+
+      const afterEphemeral = await request('tools/call', {
+        name: 'app_get_status',
+        arguments: { workspacePath: ws, passive: true },
+      });
+      expect(afterEphemeral?.structuredContent?.steps?.full_verify?.status).toBe('passed');
+
       // Edit a tracked file locally and wait >2.1s for stamp cache TTL
       writeFile(ws, 'index.html', '<h1>v2 - edited locally</h1>');
       await new Promise((r) => setTimeout(r, 2150));
@@ -976,5 +992,174 @@ describe('Remote backend / API mismatch detection for E2E deadlock recovery', ()
       step: 'full_verify',
     });
     expect(nonE2eStep.suggestDeployStageFirst).toBeUndefined();
+  });
+
+  it('never blames Prettier when another script fails, extracts exact check error lines, and detects verify:changed', () => {
+    const verifyLog = [
+      '> demo@1.0.0 verify',
+      '> npm run format:check && npm run check-strict-ts && npm run audit:arch',
+      'All matched files use Prettier code style!',
+      '> demo@1.0.0 check-strict-ts',
+      '[check-strict-ts] FAIL: 2 strict TypeScript errors in src/app.ts',
+      'src/app.ts(14,5): error TS2322: Type string is not assignable to type number.',
+      '✗ 1 check failed (exit 1)',
+    ].join('\n');
+
+    expect(detectFailingScript(verifyLog)).toBe('check-strict-ts');
+    const diag = diagnoseStepFailure(verifyLog, { step: 'full_verify' });
+    expect(diag.category).toBe('check_failed');
+    expect(diag.title).toBe('Check Failed: check-strict-ts');
+    expect(diag.highlight).toContain('[check-strict-ts] FAIL');
+    expect(diag.highlight).toContain('error TS2322');
+
+    // Genuine Prettier failure IS labeled format_failed
+    const realPrettier = diagnoseStepFailure(
+      '[warn] src/ui/app.ts\n[warn] Code style issues found in the above file. Run Prettier with --write to fix.',
+      { step: 'full_verify' },
+    );
+    expect(realPrettier.category).toBe('format_failed');
+
+    // Auto-detects npm run verify:changed for fastCheck when present
+    const ws = makeTempDir('pg-verify-changed-');
+    writeFile(ws, 'package-lock.json', '');
+    writeFile(
+      ws,
+      'package.json',
+      JSON.stringify({
+        name: 'demo-changed',
+        scripts: {
+          'verify:changed': 'node scripts/verify-changed.mjs',
+          verify: 'npm run verify:changed && npm test',
+        },
+      }),
+    );
+    const stack = detectWorkspaceStack(ws);
+    expect(stack.gates.fastCheck).toBe('npm run verify:changed');
+
+    // Baseline / origin/main ratchet diff hint
+    const baselineLog = [
+      '> demo@1.0.0 audit:arch',
+      '[audit:arch] Baseline regression vs origin/main: 2 new boundary violations',
+    ].join('\n');
+    const baselineDiag = diagnoseStepFailure(baselineLog, { step: 'full_verify' });
+    expect(baselineDiag.category).toBe('check_failed');
+    expect(baselineDiag.title).toContain('Baseline Diff');
+    expect(baselineDiag.explanation).toContain('base branch');
+    expect(baselineDiag.explanation).toContain('rather than a syntax or formatting bug');
+  });
+
+  it('ignores [PASS]/✓/: PASS lines, isolates last command segment, and handles (a) db:test, (b) baseline loosening, (c) prettier', () => {
+    // (a) Passing [PASS] / ✓ / : PASS lines followed by a db:test failure
+    const dbFailLog = [
+      '> demo@1.0.0 check-baseline',
+      '[PASS] baseline vs origin/main: no regression',
+      '✓ i18n check: PASS',
+      'lint: PASS',
+      '> demo@1.0.0 db:test',
+      'Connection refused to test database on port 5432',
+    ].join('\n');
+    expect(detectFailingScript(dbFailLog)).toBe('db:test');
+    const dbDiag = diagnoseStepFailure(dbFailLog, { step: 'full_verify' });
+    expect(dbDiag.category).toBe('check_failed');
+    expect(dbDiag.title).toBe('Check Failed: db:test');
+    expect(dbDiag.highlight).toContain('Connection refused');
+    expect(dbDiag.highlight).not.toContain('[PASS]');
+
+    // (b) Real check-strict-ts baseline loosening failure
+    const loosenedLog = [
+      '> demo@1.0.0 check-strict-ts',
+      '[check-strict-ts] FAIL: baseline was loosened vs origin/main (42 -> 45)',
+    ].join('\n');
+    const loosenedDiag = diagnoseStepFailure(loosenedLog, { step: 'full_verify' });
+    expect(loosenedDiag.category).toBe('check_failed');
+    expect(loosenedDiag.title).toBe('Baseline Diff: check-strict-ts');
+    expect(loosenedDiag.explanation).toContain('base branch');
+
+    // (c) Real prettier --check failure
+    const prettierLog = [
+      '> demo@1.0.0 format:check',
+      '$ prettier --check .',
+      '[warn] src/index.ts',
+      '[warn] Code style issues found in the above file. Run Prettier with --write to fix.',
+    ].join('\n');
+    const prettierDiag = diagnoseStepFailure(prettierLog, { step: 'full_verify' });
+    expect(prettierDiag.category).toBe('format_failed');
+    expect(prettierDiag.title).toBe('Code Formatting Issues (Prettier)');
+  });
+
+  it('strips 57P01 DB teardown noise, classifies trailing test failures accurately, and never returns : PASS titles', () => {
+    // 1. Passing static/baseline check followed by failing test at end of chained run
+    const chainedLog = [
+      '> app@1.0.0 verify',
+      '[PASS] baseline check vs origin/main: OK — 0 diffs',
+      '12 tests passed (42ms)',
+      '> app@1.0.0 db:test',
+      'FAIL tests/integration/orders.test.ts > creates order',
+      'AssertionError: expected 201 to equal 200',
+      'error: terminating connection due to administrator command (57P01)',
+    ].join('\n');
+    const chainedDiag = diagnoseStepFailure(chainedLog, { step: 'full_verify' });
+    expect(chainedDiag.title).not.toContain('Baseline Diff');
+    expect(chainedDiag.title).not.toMatch(/:\s*PASS\b/i);
+    expect(chainedDiag.title).toBe('Check Failed: db:test');
+    expect(chainedDiag.highlight).toContain('FAIL tests/integration/orders.test.ts');
+    expect(chainedDiag.highlight).not.toContain('57P01');
+    expect(chainedDiag.highlight).not.toContain('terminating connection');
+    expect(chainedDiag.highlight).not.toContain('[PASS]');
+
+    // 2. Genuine baseline regression failure
+    const realBaseline = [
+      '> app@1.0.0 audit:parity',
+      'Access parity diffs found vs origin/main: 1 endpoint dropped below baseline',
+    ].join('\n');
+    const realBaselineDiag = diagnoseStepFailure(realBaseline, { step: 'full_verify' });
+    expect(realBaselineDiag.title).toBe('Baseline Diff: audit:parity');
+    expect(realBaselineDiag.highlight).toContain('dropped below baseline');
+
+    // 3. Never return a ": PASS" label even if a script outputs PASS text
+    const weirdPassLog = [
+      '> app@1.0.0 PASS',
+      'ERROR: unexpected exit code 1',
+    ].join('\n');
+    const weirdDiag = diagnoseStepFailure(weirdPassLog, { step: 'full_verify' });
+    expect(weirdDiag.title).not.toMatch(/:\s*PASS\b/i);
+  });
+
+  it('guards safe auto-fix strictly and builds grouped Fix All prompts with owner-approval safety boundary', () => {
+    // Safe formatting-only -> allowed
+    const fmtLog = '[warn] src/ui/app.ts\nCode style issues found. Run Prettier with --write.';
+    const fmtDiag = diagnoseStepFailure(fmtLog, { step: 'full_verify' });
+    expect(canSafeAutoFix(fmtDiag, fmtLog)).toMatchObject({ safe: true, kind: 'format' });
+
+    // Baseline/approval/RLS failure -> NEVER safe auto-fix
+    const baselineLog = '[check-strict-ts] FAIL: baseline was loosened vs origin/main';
+    const baselineDiag = diagnoseStepFailure(baselineLog, { step: 'full_verify' });
+    expect(canSafeAutoFix(baselineDiag, baselineLog).safe).toBe(false);
+
+    // Fix All prompt groups distinct failures, strips [PASS]/57P01 noise, and includes owner-approval note
+    const mixedLog = [
+      '[PASS] i18n check: OK',
+      '[warn] src/app.ts',
+      'src/app.ts(10,2): error TS2322: Type string is not assignable to number.',
+      'FAIL tests/auth.test.ts > verifies session',
+      'AssertionError: expected 401 to equal 200',
+      'error: terminating connection due to administrator command (57P01)',
+      '[security] baseline was loosened vs origin/main (4 -> 5)',
+    ].join('\n');
+    const prompt = buildFixAllFailurePrompt({
+      workspace: '/tmp/demo',
+      step: 'full_verify',
+      label: 'Verify & Build',
+      exitCode: 1,
+      command: 'npm run verify',
+      rawLog: mixedLog,
+    });
+    expect(prompt).toContain('Formatting:');
+    expect(prompt).toContain('Lint / Types:');
+    expect(prompt).toContain('Tests:');
+    expect(prompt).toContain('Security / Approval Gates:');
+    expect(prompt).toContain('STOP and ask for explicit owner approval');
+    expect(prompt).not.toContain('57P01');
+    expect(prompt).not.toContain('[PASS]');
   });
 });

@@ -1084,8 +1084,11 @@ export function writeProjectConfigFile(workspaceDir, config) {
   const linkedHostingSites = normalizeStringList(config.cloud?.linkedHostingSites);
   const cloudCfg = {
     gcpAccount: String(config.cloud?.gcpAccount || '').trim() || undefined,
-    gcpProjectId: String(config.cloud?.gcpProjectId || '').trim() || undefined,
-    gcpRegion: String(config.cloud?.gcpRegion || '').trim() || undefined,
+    gcpProjectId: String(config.cloud?.gcpProjectId || config.cloud?.projectId || '').trim() || undefined,
+    gcpRegion: String(config.cloud?.gcpRegion || config.cloud?.region || '').trim() || undefined,
+    provider: String(config.cloud?.provider || '').trim() || undefined,
+    stageUrl: String(config.cloud?.stageUrl || '').trim() || undefined,
+    prodUrl: String(config.cloud?.prodUrl || '').trim() || undefined,
     stageService: String(config.cloud?.stageService || '').trim() || undefined,
     prodService: String(config.cloud?.prodService || '').trim() || undefined,
     linkedJobs: linkedJobs.length > 0 ? linkedJobs : undefined,
@@ -1102,18 +1105,81 @@ export function writeProjectConfigFile(workspaceDir, config) {
       cloudCfg.linkedDatabases ||
       cloudCfg.linkedHostingSites,
   );
+  const previewCfg = {
+    command: String(config.preview?.command || config.devCommand || '').trim() || undefined,
+    port: Number(config.preview?.port || config.devPort) || undefined,
+  };
+  const sanitizePushEnv = (raw) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+      const key = String(k || '').trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+      if (v === undefined || v === null) continue;
+      out[key] = String(v);
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
+  const pushEnvCfg = sanitizePushEnv(config.github?.pushEnv);
+  const githubCfg = {
+    account: String(config.github?.account || config.githubAccount || '').trim() || undefined,
+    baseBranch: String(config.github?.baseBranch || config.baseBranch || '').trim() || undefined,
+    prTemplate: String(config.github?.prTemplate || '').trim() || undefined,
+    requireConventionalTitle:
+      typeof config.github?.requireConventionalTitle === 'boolean'
+        ? config.github.requireConventionalTitle
+        : undefined,
+    ...(pushEnvCfg ? { pushEnv: pushEnvCfg } : {}),
+  };
+  const hasWorkflowStage = Boolean(config.workflows?.stage?.file);
+  const hasWorkflowProd = Boolean(config.workflows?.prod?.file);
+  const workflowsCfg =
+    hasWorkflowStage || hasWorkflowProd
+      ? {
+          ...(hasWorkflowStage
+            ? {
+                stage: {
+                  file: String(config.workflows.stage.file).trim(),
+                  ref: String(config.workflows.stage.ref || '').trim() || undefined,
+                  inputs:
+                    config.workflows.stage.inputs && typeof config.workflows.stage.inputs === 'object'
+                      ? config.workflows.stage.inputs
+                      : undefined,
+                },
+              }
+            : {}),
+          ...(hasWorkflowProd
+            ? {
+                prod: {
+                  file: String(config.workflows.prod.file).trim(),
+                  ref: String(config.workflows.prod.ref || '').trim() || undefined,
+                  inputs:
+                    config.workflows.prod.inputs && typeof config.workflows.prod.inputs === 'object'
+                      ? config.workflows.prod.inputs
+                      : undefined,
+                  requireConfirm: true,
+                },
+              }
+            : {}),
+        }
+      : undefined;
   const clean = {
     projectName: String(config.projectName || '').trim() || undefined,
-    devCommand: String(config.devCommand || '').trim() || undefined,
-    devPort: Number(config.devPort) || undefined,
-    baseBranch: String(config.baseBranch || '').trim() || undefined,
-    githubAccount: String(config.githubAccount || '').trim() || undefined,
+    devCommand: String(config.devCommand || config.preview?.command || '').trim() || undefined,
+    devPort: Number(config.devPort || config.preview?.port) || undefined,
+    baseBranch: String(config.baseBranch || config.github?.baseBranch || '').trim() || undefined,
+    githubAccount: String(config.githubAccount || config.github?.account || '').trim() || undefined,
     githubGate:
       config.githubGate === 'before_stage' || config.githubGate === 'before_prod'
         ? config.githubGate
         : undefined,
-    stageUrl: String(config.stageUrl || '').trim() || undefined,
-    prodUrl: String(config.prodUrl || '').trim() || undefined,
+    stageUrl: String(config.stageUrl || config.cloud?.stageUrl || '').trim() || undefined,
+    prodUrl: String(config.prodUrl || config.cloud?.prodUrl || '').trim() || undefined,
+    ...(previewCfg.command || previewCfg.port ? { preview: previewCfg } : {}),
+    ...(githubCfg.account || githubCfg.baseBranch || githubCfg.prTemplate || githubCfg.requireConventionalTitle !== undefined || githubCfg.pushEnv
+      ? { github: githubCfg }
+      : {}),
+    ...(workflowsCfg ? { workflows: workflowsCfg } : {}),
     ...(hasCloudCfg ? { cloud: cloudCfg } : {}),
     gates: {
       fastCheck: String(config.gates?.fastCheck || '').trim(),
@@ -1503,10 +1569,16 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
   }
 
   // Resolve workspace-scoped Cloud & GitHub identity BEFORE auto-detecting deploy commands
+  const cloudProvider = String(mergedOverrides.cloud?.provider ?? '').trim();
+  const cloudStageUrl = String(mergedOverrides.cloud?.stageUrl ?? '').trim();
+  const cloudProdUrl = String(mergedOverrides.cloud?.prodUrl ?? '').trim();
   const resolvedCloud = {
     gcpAccount: String(mergedOverrides.cloud?.gcpAccount ?? '').trim(),
-    gcpProjectId: String(mergedOverrides.cloud?.gcpProjectId ?? '').trim(),
-    gcpRegion: String(mergedOverrides.cloud?.gcpRegion ?? '').trim(),
+    gcpProjectId: String(mergedOverrides.cloud?.gcpProjectId ?? mergedOverrides.cloud?.projectId ?? '').trim(),
+    gcpRegion: String(mergedOverrides.cloud?.gcpRegion ?? mergedOverrides.cloud?.region ?? '').trim(),
+    ...(cloudProvider ? { provider: cloudProvider } : {}),
+    ...(cloudStageUrl ? { stageUrl: cloudStageUrl } : {}),
+    ...(cloudProdUrl ? { prodUrl: cloudProdUrl } : {}),
     stageService: String(mergedOverrides.cloud?.stageService ?? '').trim(),
     prodService: String(mergedOverrides.cloud?.prodService ?? '').trim(),
     linkedJobs: normalizeStringList(mergedOverrides.cloud?.linkedJobs),
@@ -1599,8 +1671,10 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
   let autoRollbackProd = '';
 
   if (pkgJson && pm) {
-    // 1. Fast Check (Typecheck + Lint: scripts first, then Biome / ESLint / Oxlint config fallback!)
-    if (scripts['check:fast']) {
+    // 1. Fast Check (verify:changed / check:fast first, then Typecheck + Lint!)
+    if (scripts['verify:changed']) {
+      autoFastCheck = formatRunScript(pm, 'verify:changed');
+    } else if (scripts['check:fast']) {
       autoFastCheck = formatRunScript(pm, 'check:fast');
     } else {
       const fastParts = [];
@@ -1730,14 +1804,56 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
   const devCommand =
     mergedOverrides.devCommand !== undefined && mergedOverrides.devCommand !== ''
       ? mergedOverrides.devCommand
-      : defaultDevCmd;
+      : mergedOverrides.preview?.command !== undefined && mergedOverrides.preview?.command !== ''
+        ? mergedOverrides.preview.command
+        : defaultDevCmd;
 
-  const devPort =
-    Number.isInteger(Number(mergedOverrides.devPort)) && Number(mergedOverrides.devPort) > 0
-      ? Number(mergedOverrides.devPort)
-      : defaultPort;
+  const devPortRaw = Number(mergedOverrides.devPort ?? mergedOverrides.preview?.port);
+  const devPort = Number.isInteger(devPortRaw) && devPortRaw > 0 ? devPortRaw : defaultPort;
 
-  const baseBranch = String(mergedOverrides.baseBranch || '').trim() || 'main';
+  const baseBranch =
+    String(mergedOverrides.baseBranch || mergedOverrides.github?.baseBranch || '').trim() || 'main';
+
+  const rawPushEnv = mergedOverrides.github?.pushEnv;
+  const resolvedPushEnv = {};
+  if (rawPushEnv && typeof rawPushEnv === 'object' && !Array.isArray(rawPushEnv)) {
+    for (const [k, v] of Object.entries(rawPushEnv)) {
+      const key = String(k || '').trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || v === undefined || v === null) continue;
+      resolvedPushEnv[key] = String(v);
+    }
+  }
+  const resolvedGithub = {
+    account: String(mergedOverrides.github?.account ?? githubAccount ?? '').trim(),
+    baseBranch,
+    prTemplate: String(mergedOverrides.github?.prTemplate ?? '').trim(),
+    requireConventionalTitle: mergedOverrides.github?.requireConventionalTitle === true,
+    ...(Object.keys(resolvedPushEnv).length > 0 ? { pushEnv: resolvedPushEnv } : {}),
+  };
+
+  const resolvedWorkflows = {
+    stage: mergedOverrides.workflows?.stage?.file
+      ? {
+          file: String(mergedOverrides.workflows.stage.file).trim(),
+          ref: String(mergedOverrides.workflows.stage.ref || baseBranch).trim(),
+          inputs:
+            mergedOverrides.workflows.stage.inputs && typeof mergedOverrides.workflows.stage.inputs === 'object'
+              ? mergedOverrides.workflows.stage.inputs
+              : {},
+        }
+      : null,
+    prod: mergedOverrides.workflows?.prod?.file
+      ? {
+          file: String(mergedOverrides.workflows.prod.file).trim(),
+          ref: String(mergedOverrides.workflows.prod.ref || baseBranch).trim(),
+          inputs:
+            mergedOverrides.workflows.prod.inputs && typeof mergedOverrides.workflows.prod.inputs === 'object'
+              ? mergedOverrides.workflows.prod.inputs
+              : {},
+          requireConfirm: true,
+        }
+      : null,
+  };
 
   const pickGate = (key, fallback) =>
     mergedOverrides.gates?.[key] !== undefined ? mergedOverrides.gates[key] : fallback;
@@ -1822,10 +1938,13 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
     devCommand,
     devPort,
     baseBranch,
-    githubAccount,
+    githubAccount: resolvedGithub.account,
     githubGate,
-    stageUrl: mergedOverrides.stageUrl ?? inferredStageUrl ?? '',
-    prodUrl: mergedOverrides.prodUrl ?? inferredProdUrl ?? '',
+    preview: { command: devCommand, port: devPort },
+    github: resolvedGithub,
+    workflows: resolvedWorkflows,
+    stageUrl: mergedOverrides.stageUrl ?? resolvedCloud.stageUrl ?? inferredStageUrl ?? '',
+    prodUrl: mergedOverrides.prodUrl ?? resolvedCloud.prodUrl ?? inferredProdUrl ?? '',
     cloud: resolvedCloud,
     ecosystem,
     gates: resolvedGates,

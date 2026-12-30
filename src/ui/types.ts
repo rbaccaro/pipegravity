@@ -174,6 +174,18 @@ export interface DetectedStack {
   baseBranch: string;
   githubAccount?: string;
   githubGate?: 'off' | 'before_stage' | 'before_prod';
+  preview?: { command: string; port: number };
+  github?: {
+    account: string;
+    baseBranch: string;
+    prTemplate?: string;
+    requireConventionalTitle?: boolean;
+    pushEnv?: Record<string, string>;
+  };
+  workflows?: {
+    stage?: { file: string; ref: string; inputs?: Record<string, string> } | null;
+    prod?: { file: string; ref: string; inputs?: Record<string, string>; requireConfirm: true } | null;
+  };
   stageUrl: string;
   prodUrl: string;
   cloud?: WorkspaceCloudConfig;

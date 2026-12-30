@@ -412,14 +412,28 @@ export function extractFailureHighlight(rawLog) {
     if (!picked.includes(bounded)) picked.push(bounded);
   };
 
-  // 1. First failing Playwright / Vitest / Jest test header
-  const failingTestLine = lines.find(
+  // 1. Exact check-script error lines (`[<check-name>]`, `FAIL`, `✗`, `error TS`)
+  const bracketErrLines = lines.filter(
+    (l) =>
+      /^\[[a-z][a-z0-9:._-]{1,40}\]\s+/i.test(l) &&
+      !/^\[(?:warn|info|debug|skip-verify|remote-safe|post-deploy|preview-health|cutover_timeout|promote)\]/i.test(l) &&
+      /\b(?:fail(?:ed|ure)?|error|violation|invalid|missing|exceed(?:ed|s)?|denied|blocked|mismatch|not\s+found|unused|regression|drift)\b/i.test(l),
+  );
+  for (const bl of bracketErrLines) {
+    if (picked.length < 3) pushUnique(bl);
+  }
+
+  // 1b. First failing Playwright / Vitest / Jest / check line (`FAIL`, `✗`, `✘`)
+  const failingTestLines = lines.filter(
     (l) =>
       /^\d+\)\s+\[[^\]]+\]\s*[›>]/.test(l) ||
-      /^[✘×✕]\s+/.test(l) ||
-      /^FAIL\s+\S+/.test(l),
+      /^[✘×✕✗]\s+/.test(l) ||
+      /^FAIL\s+\S+/.test(l) ||
+      /\berror TS\d{4}:/i.test(l),
   );
-  if (failingTestLine) pushUnique(failingTestLine);
+  for (const fl of failingTestLines) {
+    if (picked.length < 3) pushUnique(fl);
+  }
 
   // 2. WebServer timeout or connection refusal
   const serverErrLine = lines.find((l) =>
@@ -496,12 +510,140 @@ export function isRemoteBackendMismatch(rawLog) {
   );
 }
 
+const KNOWN_CHECK_SCRIPT_RE =
+  /\b(vitest|jest|mocha|pytest|go\s+test|cargo\s+test|typecheck|lint|eslint|biome|tsc|mypy|ruff|golangci-lint|clippy|verify)\b/i;
+
+const PASSING_LINE_RE = /\[PASS\]|^\s*✓|\bOK\s*—|\bpassed\s*\(/i;
+const DB_TEARDOWN_NOISE_RE = /\b57P01\b|terminating connection due to administrator command/i;
+
+function isPassingOutputLine(line) {
+  const s = String(line || '');
+  return PASSING_LINE_RE.test(s) || /:\s*PASS\b/i.test(s) || DB_TEARDOWN_NOISE_RE.test(s);
+}
+
+const FAILURE_MARKER_RE =
+  /⎯⎯⎯\s*Failed Tests|\bFAIL\s+\S+|AssertionError:|ERROR:|SyntaxError:|TypeError:|##\[error\]|\[FAILED\b/;
+
+/**
+ * Isolates the failing section after the last failure marker, stripping passing lines
+ * and harmless database teardown noise (e.g. PostgreSQL 57P01).
+ * @param {string} safeLog
+ * @returns {string[]}
+ */
+export function extractFailingSection(safeLog) {
+  const lines = String(safeLog || '').split(/\r?\n/);
+  let lastMarkerIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (isPassingOutputLine(line)) continue;
+    if (/^\[(?:FAILED|PASSED|CANCELLED)\s*·/.test(line.trim())) continue;
+    if (FAILURE_MARKER_RE.test(line)) {
+      lastMarkerIdx = i;
+    }
+  }
+  const slice = lastMarkerIdx >= 0 ? lines.slice(lastMarkerIdx) : lines;
+  return slice.filter(
+    (l) =>
+      l.trim().length > 0 &&
+      !isPassingOutputLine(l) &&
+      !/^\[(?:FAILED|PASSED|CANCELLED)\s*·/.test(l.trim()),
+  );
+}
+
+function guardFailureTitle(title) {
+  const clean = String(title || '').trim();
+  if (!clean || /:\s*PASS\b/i.test(clean) || /^PASS$/i.test(clean)) {
+    return 'Pipeline Step Exited with Error';
+  }
+  return clean;
+}
+
+/**
+ * Splits a sanitized command log on the last `> <pkg>@<ver> <script>` or `$ <cmd>` header
+ * so failure classification inspects only the active failing command segment.
+ * @param {string} safeLog
+ * @returns {{ scriptName: string, segmentLines: string[] }}
+ */
+export function extractLastCommandSegment(safeLog) {
+  const lines = String(safeLog || '').split(/\r?\n/);
+  let lastIdx = -1;
+  let scriptName = '';
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    const npmHdr = trimmed.match(/^>\s+(?:[^\s]+@\S+\s+)?([a-z0-9][a-z0-9:._-]{1,48})(?:\s|$)/i);
+    if (npmHdr) {
+      lastIdx = i;
+      scriptName = npmHdr[1];
+      continue;
+    }
+    const cmdHdr = trimmed.match(/^\$\s+(.+)$/);
+    if (cmdHdr) {
+      lastIdx = i;
+      const runMatch = cmdHdr[1].match(/^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?([a-z0-9:._-]+)/i);
+      scriptName = runMatch ? runMatch[1] : cmdHdr[1].split(/\s+/)[0] || '';
+    }
+  }
+  const slice = lastIdx >= 0 ? lines.slice(lastIdx + 1) : lines;
+  const segmentLines = slice.filter(
+    (l) => l.trim().length > 0 && !isPassingOutputLine(l) && !/^\[(?:FAILED|PASSED|CANCELLED)\s*·/.test(l.trim()),
+  );
+  return { scriptName, segmentLines };
+}
+
+/**
+ * Identifies the exact failing script or check command from sanitized build/verify output.
+ * @param {string} safeLog
+ * @returns {string}
+ */
+export function detectFailingScript(safeLog) {
+  const text = String(safeLog || '');
+  if (!text) return '';
+
+  const { scriptName, segmentLines } = extractLastCommandSegment(text);
+  // 1. If the last command header is a specific non-wrapper script, prefer it
+  if (scriptName && !/^(?:verify|check|test|build)$/i.test(scriptName)) {
+    return scriptName;
+  }
+
+  // 2. Check for `[<check-name>]` error markers inside non-passing lines of the active segment
+  for (const line of segmentLines) {
+    const trimmed = line.trim();
+    const bracket = trimmed.match(/^\[([a-z][a-z0-9:._-]{1,40})\]\s+/i);
+    if (
+      bracket &&
+      !/^(?:warn|info|debug|pass|skip-verify|remote-safe|post-deploy|preview-health|cutover_timeout|promote|failed|passed|cancelled|target)$/i.test(
+        bracket[1],
+      ) &&
+      /\b(?:fail(?:ed|ure)?|error|violation|invalid|missing|exceed(?:ed|s)?|denied|blocked|mismatch|not\s+found|unused|raised|loosened)\b/i.test(
+        trimmed,
+      )
+    ) {
+      return bracket[1];
+    }
+  }
+
+  // 3. Fallback: known check names on non-passing error lines
+  for (const line of segmentLines) {
+    const m = line.match(KNOWN_CHECK_SCRIPT_RE);
+    if (
+      m &&
+      /\b(?:fail(?:ed|ure)?|error|exit\s+[1-9]|violation|invalid|missing|unused|raised|loosened)\b|[✗✘×]/i.test(
+        line,
+      )
+    ) {
+      return m[1].replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  return scriptName;
+}
+
 /**
  * Agnostically inspects failing step stderr/stdout for high-frequency root causes
  * and returns a concise, secret-safe plain-English diagnosis + suggested fix.
  *
  * @param {string} rawLog
- * @param {{ step?: string, command?: string, targetUrl?: string }} [context]
+ * @param {{ step?: string, command?: string, targetUrl?: string, baseBranch?: string }} [context]
  * @returns {{ category: string, title: string, explanation: string, suggestion: string, highlight: string, suggestDeployStageFirst?: boolean }}
  */
 export function diagnoseStepFailure(rawLog, context = {}) {
@@ -640,18 +782,29 @@ export function diagnoseStepFailure(rawLog, context = {}) {
     };
   }
 
-  // 7b. Prettier / format:check formatting-only failure (1-click auto-fix candidate)
+  // 7b. Prettier / format:check formatting-only failure (STRICT: only when Prettier itself failed or warned!)
+  const { segmentLines } = extractLastCommandSegment(safeLog);
+  const failingSectionLines = extractFailingSection(safeLog);
+  const isolatedLines = failingSectionLines.length > 0 ? failingSectionLines : segmentLines;
+  const nonPassingText = isolatedLines.join('\n');
+  const verbatimFallbackSnippet = isolatedLines.slice(0, 10).join('\n');
+  const rawFailingScript = detectFailingScript(safeLog);
+  const failingScript = /^pass$/i.test(rawFailingScript) ? '' : rawFailingScript;
+  const nonPrettierScriptFailed = Boolean(
+    failingScript && !/^(?:format:check|prettier)$/i.test(failingScript),
+  );
   const hasRealTestOrTypeFailure =
-    /\berror ts\d{4}:/i.test(safeLog) ||
-    /\bassertionerror\b/i.test(safeLog) ||
-    /\bfail\s+\S+\.(?:test|spec)\./i.test(safeLog) ||
-    /\d+\)\s+\[[^\]]+\]\s*[›>]/.test(safeLog);
-  if (
-    !hasRealTestOrTypeFailure &&
-    /forgot to run prettier|code style issues found|run prettier with --write|prettier --check|format:check/i.test(
-      safeLog,
-    )
-  ) {
+    nonPrettierScriptFailed ||
+    /\berror ts\d{4}:/i.test(nonPassingText) ||
+    /\bassertionerror\b/i.test(nonPassingText) ||
+    /\bfail\s+\S+\.(?:test|spec)\./i.test(nonPassingText) ||
+    /\bFAIL\s+\S+/.test(nonPassingText) ||
+    /^[✘×✕✗]\s+/m.test(nonPassingText) ||
+    /\d+\)\s+\[[^\]]+\]\s*[›>]/.test(nonPassingText);
+  const prettierItselfReportedIssue =
+    /^\[warn\]\s+\S+/im.test(nonPassingText) ||
+    /forgot to run prettier|code style issues found|run prettier with --write/i.test(nonPassingText);
+  if (!hasRealTestOrTypeFailure && prettierItselfReportedIssue) {
     return {
       category: 'format_failed',
       title: 'Code Formatting Issues (Prettier)',
@@ -661,24 +814,58 @@ export function diagnoseStepFailure(rawLog, context = {}) {
     };
   }
 
-  // 8. Lint / TypeScript / Unit Test assertion failures
+  // 8. Lint / TypeScript / Unit Test / Named check-script failures
+  const baseBranchLabel = String(context?.baseBranch || '').trim()
+    ? `origin/${String(context.baseBranch).trim()}`
+    : 'base branch';
+  const baselineMatchLine = isolatedLines.find((l) =>
+    /\b(?:dropped\s+below\s+baseline|baseline\s+(?:was\s+loosened|loosened|raised|regression|drift|exceeded|mismatch|increased)|not\s+equal)\b/i.test(
+      l,
+    ),
+  );
+  const isBaselineDiff = Boolean(baselineMatchLine);
+  const activeHighlight = baselineMatchLine
+    ? baselineMatchLine.trim()
+    : highlight && !isPassingOutputLine(highlight)
+      ? highlight
+      : verbatimFallbackSnippet;
   if (
-    /\berror ts\d{4}:/i.test(safeLog) ||
-    /\bassertionerror\b/i.test(safeLog) ||
-    /\bfail\s+\S+\.(?:test|spec)\./i.test(safeLog) ||
-    (lower.includes('eslint') && /\berror\b/i.test(safeLog)) ||
-    (lower.includes('biome') && /\berror\b/i.test(safeLog))
+    nonPrettierScriptFailed ||
+    isBaselineDiff ||
+    /\berror ts\d{4}:/i.test(nonPassingText) ||
+    /\bassertionerror\b/i.test(nonPassingText) ||
+    /\bfail\s+\S+\.(?:test|spec)\./i.test(nonPassingText) ||
+    /^[✘×✕✗]\s+/m.test(nonPassingText) ||
+    (lower.includes('eslint') && /\berror\b/i.test(nonPassingText)) ||
+    (lower.includes('biome') && /\berror\b/i.test(nonPassingText))
   ) {
+    if (isBaselineDiff) {
+      return {
+        category: 'check_failed',
+        title: guardFailureTitle(
+          failingScript ? `Baseline Diff: ${failingScript}` : `Baseline Diff vs ${baseBranchLabel}`,
+        ),
+        explanation:
+          `This ratchet check reported a baseline diff against \`${baseBranchLabel}\` rather than a syntax or formatting bug.`,
+        suggestion:
+          'Inspect the changed/renamed items below, fix the regression or update the baseline intentionally, then re-run.',
+        highlight: activeHighlight,
+      };
+    }
     return {
       category: 'check_failed',
-      title: 'Code Check or Test Failed',
-      explanation: 'One or more lint, typecheck, or automated test assertions did not pass.',
-      suggestion: 'Inspect the highlighted lines below or click "Fix in Chat" to resolve the root cause.',
-      highlight,
+      title: guardFailureTitle(
+        failingScript ? `Check Failed: ${failingScript}` : 'Code Check or Test Failed',
+      ),
+      explanation: failingScript
+        ? `The \`${failingScript}\` check reported an error and stopped the pipeline.`
+        : 'One or more lint, typecheck, or automated test assertions did not pass.',
+      suggestion: 'Inspect the highlighted error lines below or click "Fix in Chat" to resolve the root cause.',
+      highlight: activeHighlight,
     };
   }
 
-  // 9. Generic fallback
+  // 9. Generic fallback (verbatim failing section up to 10 lines, noise stripped)
   const stepLabel = context.step ? `Step \`${context.step}\`` : 'This pipeline step';
   return {
     category: 'command_failed',
@@ -689,7 +876,139 @@ export function diagnoseStepFailure(rawLog, context = {}) {
     suggestion: suggestDeployStageFirst
       ? 'Your live Preview server still has an older version. Click "Deploy Fix to Preview" to update it, then re-check.'
       : 'Review the sanitized log tail below or click "Fix in Chat" for guided troubleshooting.',
-    highlight,
+    highlight: verbatimFallbackSnippet || highlight,
     ...(suggestDeployStageFirst ? { suggestDeployStageFirst: true } : {}),
   };
+}
+
+const UNSAFE_AUTOFIX_TARGET_RE =
+  /\b(?:baseline|approval|approved|rls|policy|security|hash-pinned|snapshot|lockfile|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|firestore\.rules|storage\.rules)\b/i;
+
+/**
+ * Determines whether a pipeline failure is eligible for a safe mechanical auto-fix
+ * (formatting or auto-fixable lint only). Never allows auto-editing baselines,
+ * approval files, security/RLS rules, snapshots, or lockfiles.
+ *
+ * @param {{ category?: string, title?: string }} diagnosis
+ * @param {string} rawLog
+ * @returns {{ safe: boolean, kind: 'format' | 'lint' | '', reason: string }}
+ */
+export function canSafeAutoFix(diagnosis, rawLog) {
+  const safeLog = sanitizeCommandOrLog(rawLog || '');
+  const isolated = extractFailingSection(safeLog).join('\n');
+  if (UNSAFE_AUTOFIX_TARGET_RE.test(isolated)) {
+    return {
+      safe: false,
+      kind: '',
+      reason: 'Failure touches a protected baseline, approval, security/RLS, snapshot, or lockfile target.',
+    };
+  }
+  if (diagnosis?.category === 'format_failed') {
+    return { safe: true, kind: 'format', reason: 'Formatting-only issue (safe Prettier auto-fix).' };
+  }
+  if (
+    diagnosis?.category === 'check_failed' &&
+    /\b(?:eslint|biome)\b/i.test(isolated) &&
+    !/\berror ts\d{4}:/i.test(isolated) &&
+    !/\bassertionerror\b/i.test(isolated) &&
+    !/\bfail\s+\S+\.(?:test|spec)\./i.test(isolated)
+  ) {
+    return { safe: true, kind: 'lint', reason: 'Auto-fixable lint issue.' };
+  }
+  return { safe: false, kind: '', reason: 'Not a safe mechanical formatting or lint-only failure.' };
+}
+
+/**
+ * Groups distinct failure lines from a failing pipeline run (stripping passing lines
+ * and DB teardown noise) and returns a single actionable "Fix All in Chat" prompt with
+ * strict owner-approval boundaries for security/baseline/approval files.
+ *
+ * @param {{
+ *   workspace?: string,
+ *   step?: string,
+ *   label?: string,
+ *   exitCode?: number | null,
+ *   command?: string,
+ *   targetUrl?: string,
+ *   baseBranch?: string,
+ *   rawLog?: string,
+ * }} input
+ * @returns {string}
+ */
+export function buildFixAllFailurePrompt(input = {}) {
+  const safeLog = sanitizeCommandOrLog(input.rawLog || '');
+  const safeCmd = sanitizeCommandOrLog(input.command || '');
+  const safeTarget = sanitizeCommandOrLog(input.targetUrl || '');
+  const diag = diagnoseStepFailure(safeLog, {
+    step: input.step,
+    command: safeCmd,
+    targetUrl: safeTarget,
+    baseBranch: input.baseBranch || '',
+  });
+
+  const nonNoiseLines = safeLog
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(
+      (l) =>
+        l.length > 0 &&
+        !isPassingOutputLine(l) &&
+        !/^\[(?:FAILED|PASSED|CANCELLED)\s*·/.test(l),
+    );
+
+  const groups = {
+    formatting: [],
+    lintTypes: [],
+    tests: [],
+    securityApproval: [],
+  };
+  const pushCap = (arr, line) => {
+    const clean = line.slice(0, 220);
+    if (!arr.includes(clean) && arr.length < 6) arr.push(clean);
+  };
+
+  for (const line of nonNoiseLines) {
+    if (
+      /\b(?:baseline\s+(?:was\s+loosened|loosened|raised|regression|drift|exceeded|mismatch)|dropped\s+below\s+baseline|approval\s+hash|rls\s+policy|security\s+gate|secret\s+scanner)\b/i.test(
+        line,
+      )
+    ) {
+      pushCap(groups.securityApproval, line);
+    } else if (/^\[warn\]\s+\S+/i.test(line) || /code style issues found|prettier/i.test(line)) {
+      pushCap(groups.formatting, line);
+    } else if (/\berror ts\d{4}:/i.test(line) || /\b(?:eslint|biome)\b.*\berror\b/i.test(line)) {
+      pushCap(groups.lintTypes, line);
+    } else if (
+      /\bFAIL\s+\S+/.test(line) ||
+      /^\d+\)\s+\[[^\]]+\]\s*[›>]/.test(line) ||
+      /AssertionError:|Expected\b.*\bReceived\b|^[✘×✕✗]\s+/i.test(line)
+    ) {
+      pushCap(groups.tests, line);
+    }
+  }
+
+  const sections = [];
+  if (groups.formatting.length) sections.push(`- **Formatting:**\n${groups.formatting.map((l) => `  - \`${l}\``).join('\n')}`);
+  if (groups.lintTypes.length) sections.push(`- **Lint / Types:**\n${groups.lintTypes.map((l) => `  - \`${l}\``).join('\n')}`);
+  if (groups.tests.length) sections.push(`- **Tests:**\n${groups.tests.map((l) => `  - \`${l}\``).join('\n')}`);
+  if (groups.securityApproval.length) sections.push(`- **Security / Approval Gates:**\n${groups.securityApproval.map((l) => `  - \`${l}\``).join('\n')}`);
+
+  const boundedLog = formatBoundedFailureLog(extractFailingSection(safeLog).join('\n') || safeLog);
+
+  return [
+    `Step **${input.label || input.step || 'Pipeline'}** (\`${input.step || 'step'}\`) failed${typeof input.exitCode === 'number' ? ` (exit code \`${input.exitCode}\`)` : ''}${input.workspace ? ` in \`${input.workspace}\`` : ''}.`,
+    safeCmd ? `- **Command:** \`${safeCmd}\`` : '',
+    safeTarget ? `- **Target URL (\`PLAYWRIGHT_BASE_URL\`):** \`${safeTarget}\`` : '',
+    `- **Diagnosis:** ${diag.title} — ${diag.explanation}`,
+    diag.highlight ? `- **Failure summary:**\n\`\`\`text\n${diag.highlight}\n\`\`\`` : '',
+    sections.length > 0 ? `\n### Grouped Failures\n${sections.join('\n')}` : '',
+    '',
+    '> **Safety boundary:** Fix code and test failures directly, but **STOP and ask for explicit owner approval** before loosening or updating any security approval, hash-pinned baseline, RLS policy, snapshot, or threshold file. Never skip tests or weaken lint/TS rules just to make Verify & Build pass.',
+    '',
+    '```text',
+    boundedLog,
+    '```',
+  ]
+    .filter((line) => line !== '')
+    .join('\n');
 }

@@ -7,6 +7,17 @@ import {
 import { z } from 'zod';
 import { ICONS } from './icons';
 import {
+  buildWorkspaceDisconnectPatch,
+  createProdConfirmController,
+  evaluatePreflightOutcome,
+  resolveAdaptivePublishState,
+  resolveCloudConnectionState,
+  resolveDeployRows,
+  resolveGithubConnectionState,
+  waitForStepStatus,
+} from '../server/connection-model.mjs';
+import {
+  buildFixAllFailurePrompt,
   diagnoseStepFailure,
   formatBoundedFailureLog,
   getStepWhyText,
@@ -32,7 +43,6 @@ import type {
   CloudResourcesResult,
   PipeGravitySnapshot,
   SelectedElementPayload,
-  StepRecord,
 } from './types';
 
 const app = new App({ name: 'PipeGravity', version: '0.5.0' }, {});
@@ -66,15 +76,13 @@ const SETTINGS_SCOPES: readonly SettingsScope[] = [
   'general',
   'github',
   'hosting',
-  'quality',
-  'help',
 ];
 
 const SCOPE_TAGLINES: Record<SettingsScope, string> = {
-  general: 'App folder, live preview & API keys',
-  github: 'Cloud backup, account & branches',
-  hosting: 'Go live on the web & manage URLs',
-  quality: 'Feature roadmap & automated checks',
+  general: 'Live preview command, port & fast check',
+  github: 'Account, PR conventions, metadata kit & CI-ready skill',
+  hosting: 'Google Cloud (Keyless WIF), workflows & live URLs',
+  quality: 'Automated checks & feature roadmap',
   help: 'Updates, quick guide & plugin support',
 };
 
@@ -82,8 +90,6 @@ function normalizeSettingsScope(raw?: string): SettingsScope {
   const k = String(raw || '').toLowerCase();
   if (k === 'github') return 'github';
   if (k === 'hosting' || k === 'cloud') return 'hosting';
-  if (k === 'quality' || k === 'checks') return 'quality';
-  if (k === 'help' || k === 'about' || k === 'support') return 'help';
   return 'general';
 }
 
@@ -201,6 +207,56 @@ let prMilestoneDraft = '';
 let prMilestonesList: Array<{ number: number; title: string }> = [];
 let prMilestonesLoadedFor = '';
 let prMetadataDefaultAssignee = '';
+let wifPlanPreview: {
+  ok: boolean;
+  repoSlug?: string;
+  projectId?: string;
+  variablesOnly?: string[];
+  commands?: string[];
+  optionalSecretNamesChecklist?: string[];
+  error?: string;
+} | null = null;
+let ciStatusCache: {
+  workspace: string;
+  checkedAt: number;
+  headSha: string;
+  remoteSha?: string;
+  stageRef?: string;
+  prodRef?: string;
+  stageRemoteSha?: string;
+  prodRemoteSha?: string;
+  prUrl: string;
+  ci: {
+    ok: boolean;
+    ciPassed: boolean;
+    passed: number;
+    failed: number;
+    pending: number;
+    total: number;
+    failingChecks?: Array<{ name: string; state: string; link: string; kind?: string; hint?: string }>;
+    passingChecks?: Array<{ name: string; state: string; link: string }>;
+    pendingChecks?: Array<{ name: string; state: string; link: string }>;
+    error?: string;
+  };
+  stageRun: { url?: string; status?: string; conclusion?: string; headSha?: string } | null;
+  prodRun: { url?: string; status?: string; conclusion?: string; headSha?: string } | null;
+  stageValidForHead: boolean;
+  gates?: { stage: { allowed: boolean; reason: string }; prod: { allowed: boolean; reason: string } };
+} | null = null;
+let prePushHookError = '';
+let pendingPrAction: 'merge' | 'send_pr' | null = null;
+let pendingPrWorkspace = '';
+let pendingProdWorkspace = '';
+let pendingPrTitleDraft = '';
+const wfProdConfirm = createProdConfirmController();
+let workflowPreflightCache: {
+  target: 'stage' | 'prod';
+  ok: boolean;
+  missingVars: string[];
+  missingSecrets: string[];
+  settingsUrl: string;
+} | null = null;
+let ciStatusLoading = false;
 let useFastStageDeploy = false;
 type PublishStepCardId =
   | 'fast_check'
@@ -213,7 +269,6 @@ type PublishStepCardId =
 let publishStageOverrides: Partial<Record<PublishStepCardId, boolean>> = {};
 let guidedQueue: string[] = [];
 let guidedActiveStep = '';
-let guidedTotalSteps = 0;
 let guidedCompletedSteps = 0;
 let guidedLastRunId = '';
 let guidedCompletedMsg = '';
@@ -254,6 +309,10 @@ let cloudLoginPollToken = 0;
 let cloudLoginAuthUrl = '';
 let confirmRevokeCloudAccount = '';
 let confirmDisconnectCloudApp = false;
+let confirmDisconnectGhApp = false;
+let confirmRemoveGhAccount = false;
+let ghLoginInFlight = false;
+let ghLogoutInFlight = false;
 let disconnectAlsoClearUrls = false;
 let confirmUnbindUrlTarget: '' | 'stage' | 'prod' = '';
 let pendingCloudBind: {
@@ -506,9 +565,20 @@ async function sendPromptToAgent(
     return;
   }
 
-  const finalPrompt = /reply in the user'?s.*language/i.test(prompt)
+  const fastCheckCmd = snapshot?.stack?.gates?.fastCheck || '';
+  const guidedPrompt = /explicit owner approval/i.test(prompt)
     ? prompt
-    : `${prompt}\n\n(Reply in the user's conversation language.)`;
+    : [
+        String(prompt || '').trim(),
+        '',
+        '---',
+        '- Read and follow `AGENTS.md` and matching `.agents/skills/*/SKILL.md` before editing.',
+        `- ${fastCheckCmd ? `Run \`${fastCheckCmd}\` after editing.` : 'Run the configured fast check after editing.'} Update matching tests/specs when UI copy or dialogs change.`,
+        '- **STOP and ask for explicit owner approval** before modifying security approvals, hash-pinned baselines, RLS policies, coverage thresholds, or lint/TS rules.',
+      ].join('\n');
+  const finalPrompt = /reply in the user'?s.*language/i.test(guidedPrompt)
+    ? guidedPrompt
+    : `${guidedPrompt}\n\n(Reply in the user's conversation language.)`;
 
   if (opts.background) {
     try {
@@ -723,16 +793,18 @@ function syncNavHighlights() {
   pubBtn.setAttribute('aria-expanded', String(publishPopoverOpen));
 
   $('btn-open-history').classList.toggle('active', activeDrawer === 'history');
-  $('btn-open-settings').classList.toggle('active', activeDrawer === 'settings' && settingsScope !== 'github');
-  document
-    .getElementById('btn-open-github')
-    ?.classList.toggle('active', activeDrawer === 'settings' && settingsScope === 'github');
+  $('btn-open-settings').classList.toggle('active', activeDrawer === 'settings');
 }
 
 function setPublishPopoverOpen(open: boolean) {
   publishPopoverOpen = open;
   if (open) {
     publishStageOverrides = {};
+  } else {
+    wfProdConfirm.cancel();
+    pendingPrAction = null;
+    pendingPrTitleDraft = '';
+    pendingProdAction = null;
   }
   if (open && activeDrawer !== null) {
     openDrawer(null);
@@ -875,37 +947,6 @@ function formatDuration(ms?: number): string {
   if (ms === undefined || ms === null || ms < 0) return '';
   if (ms < 100) return '<0.1s';
   return `${(ms / 1000).toFixed(1)}s`;
-}
-
-function formatRelativeTime(iso?: string): string {
-  if (!iso) return '';
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return '';
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 45) return 'just now';
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-  return `${Math.floor(diffSec / 86400)}d ago`;
-}
-
-function renderStepPill(label: string, rec?: StepRecord): string {
-  if (!rec || rec.status === 'idle') return '';
-  if (rec.status === 'running') {
-    return `<span class="pg-badge warning">${escapeHtml(label)} · Running…</span>`;
-  }
-  if (rec.status === 'passed') {
-    return `<span class="pg-badge success">✓ ${escapeHtml(label)} ${formatDuration(rec.durationMs)}</span>`;
-  }
-  if (rec.status === 'stale') {
-    return `<span class="pg-badge warning">↻ ${escapeHtml(label)} · Stale</span>`;
-  }
-  if (rec.status === 'cancelled') {
-    return `<span class="pg-badge">${escapeHtml(label)} · Stopped</span>`;
-  }
-  if (rec.status === 'failed') {
-    return `<span class="pg-badge danger">✗ ${escapeHtml(label)}</span>`;
-  }
-  return '';
 }
 
 async function startOrTogglePreview(explicitAction?: 'start' | 'stop' | 'restart') {
@@ -1674,30 +1715,30 @@ function updatePublishButtonState() {
   );
 
   if (pubLabel) {
-    pubLabel.textContent = needsRepublish ? 'Republish' : 'Publish';
-  }
-
-  const ghBtn = document.getElementById('btn-open-github');
-  const ghDot = document.getElementById('github-sync-dot');
-  if (ghBtn && ghDot) {
-    const g = snapshot.git;
-    const dirty = g.isRepo ? Number(g.dirtyCount) || 0 : 0;
-    const ahead = g.isRepo ? Number(g.aheadCount) || 0 : 0;
-    const behind = g.isRepo ? Math.max(Number(g.behindCount) || 0, Number(g.baseBehindCount) || 0) : 0;
-    const hasPending = Boolean(g.remoteUrl && (dirty > 0 || ahead > 0 || behind > 0));
-    ghDot.hidden = !hasPending;
-    ghDot.classList.toggle('behind', behind > 0 && dirty === 0 && ahead === 0);
-    if (!g.isRepo || !g.remoteUrl) {
-      ghBtn.title = 'Connect GitHub for backup, branches & PRs';
-    } else if (hasPending) {
-      const parts: string[] = [];
-      if (dirty > 0) parts.push(`${dirty} edited`);
-      if (ahead > 0) parts.push(`${ahead} unpushed`);
-      if (behind > 0) parts.push(`${behind} behind`);
-      ghBtn.title = `GitHub (${g.branch}): ${parts.join(' · ')} — click to sync or open PR`;
-    } else {
-      ghBtn.title = `GitHub (${g.branch}): synced — click for branches & PRs`;
-    }
+    const ghC = resolveGithubConnectionState({
+      githubAccount: snapshot.stack.githubAccount || snapshot.stack.github?.account || '',
+      remoteUrl: snapshot.git.remoteUrl || '',
+      baseBranch: snapshot.stack.baseBranch || 'main',
+      ghAuthenticated: Boolean(snapshot.git.ghAuthenticated),
+    });
+    const hasStg = Boolean(
+      snapshot.stack.gates.deployStage ||
+        snapshot.stack.gates.deployStageFast ||
+        snapshot.stack.stageUrl ||
+        snapshot.stack.workflows?.stage?.file,
+    );
+    const hasPrd = Boolean(
+      snapshot.stack.gates.deployProd ||
+        snapshot.stack.prodUrl ||
+        snapshot.stack.gates.rollbackProd ||
+        snapshot.stack.workflows?.prod?.file,
+    );
+    const adapt = resolveAdaptivePublishState({
+      githubConnected: ghC.state === 'connected',
+      hasStaging: hasStg,
+      hasProduction: hasPrd,
+    });
+    pubLabel.textContent = adapt.mode === 'none' ? adapt.primaryLabel : needsRepublish ? 'Republish' : adapt.primaryLabel;
   }
 }
 
@@ -1859,6 +1900,7 @@ function renderRunConsoleBlock(run: NonNullable<PipeGravitySnapshot['currentRun'
           step: run.step,
           command: safeCmd,
           targetUrl: resolvedTargetUrl,
+          baseBranch: snapshot?.stack?.baseBranch || '',
         })
       : null;
 
@@ -2080,28 +2122,16 @@ function bindRunConsoleListeners(rootEl: HTMLElement) {
         : r.step === 'e2e_test' && (snapshot.preview?.devPort || snapshot.stack?.devPort)
           ? `http://localhost:${snapshot.preview?.devPort || snapshot.stack?.devPort}`
           : '');
-    const boundedLog = formatBoundedFailureLog(r.logTail || '');
-    const diag = diagnoseStepFailure(r.logTail || '', {
+    const prompt = buildFixAllFailurePrompt({
+      workspace: snapshot.workspace,
       step: r.step,
+      label: r.label,
+      exitCode: r.exitCode,
       command: safeCmd,
       targetUrl: resolvedTarget,
+      baseBranch: snapshot.stack.baseBranch || '',
+      rawLog: r.logTail || '',
     });
-    const prompt = [
-      `Step **${r.label}** (\`${r.step}\`) failed${typeof r.exitCode === 'number' ? ` (exit code \`${r.exitCode}\`)` : ''} in \`${snapshot.workspace}\`.`,
-      safeCmd ? `- **Command:** \`${safeCmd}\`` : '',
-      resolvedTarget ? `- **Target URL (\`PLAYWRIGHT_BASE_URL\`):** \`${sanitizeCommandOrLog(resolvedTarget)}\`` : '',
-      `- **Diagnosis:** ${diag.title} — ${diag.explanation}`,
-      diag.highlight ? `- **Failure summary:**\n\`\`\`text\n${diag.highlight}\n\`\`\`` : '',
-      `- **Suggested direction:** ${diag.suggestion}`,
-      '',
-      'Please inspect the sanitized output below and fix the root cause:',
-      '',
-      '```text',
-      boundedLog,
-      '```',
-    ]
-      .filter((line) => line !== '')
-      .join('\n');
     await sendPromptToAgent(
       prompt,
       background ? 'Dispatched quiet background fix.' : 'Sent failure diagnosis & log to Antigravity chat.',
@@ -2139,10 +2169,19 @@ function renderPublishPopover() {
   const needsPreviewFirst =
     !snapshot.isPluginRepo && Boolean(snapshot.preview.devCommand) && !snapshot.preview.running;
   const releaseBlocked = hasPreviewErrors || needsPreviewFirst;
-  const hasChecks = Boolean(gates.fullVerify || gates.fastCheck || gates.e2eTest);
-  const primaryCheckStep = gates.fullVerify ? 'full_verify' : gates.fastCheck ? 'fast_check' : '';
-  const hasStage = Boolean(gates.deployStage || gates.deployStageFast || stageUrl);
-  const hasProd = Boolean(gates.deployProd || prodUrl || gates.rollbackProd);
+  const hasStage = Boolean(gates.deployStage || gates.deployStageFast || stageUrl || snapshot.stack.workflows?.stage?.file);
+  const hasProd = Boolean(gates.deployProd || prodUrl || gates.rollbackProd || snapshot.stack.workflows?.prod?.file);
+  const ghConn = resolveGithubConnectionState({
+    githubAccount: snapshot.stack.githubAccount || snapshot.stack.github?.account || '',
+    remoteUrl: g.remoteUrl || '',
+    baseBranch: snapshot.stack.baseBranch || 'main',
+    ghAuthenticated: Boolean(g.ghAuthenticated),
+  });
+  const adaptive = resolveAdaptivePublishState({
+    githubConnected: ghConn.state === 'connected',
+    hasStaging: hasStage,
+    hasProduction: hasProd,
+  });
   const hasAnyCloud = hasStage || hasProd;
   const dirtyOrUnpushed = g.isRepo && (g.dirtyCount > 0 || g.aheadCount > 0);
   const isRepublish = doesWorkspaceNeedRepublish(snapshot);
@@ -2161,452 +2200,6 @@ function renderPublishPopover() {
     Boolean(run) &&
     publishSteps.has(run?.step || '') &&
     (run?.status === 'running' || run?.runId !== dismissedRunConsoleId);
-
-  const pipeline = resolvePublishPipeline(snapshot, { useFastStageDeploy });
-  const { preflight, staging, production, preReleaseSteps, preReleaseLabel } = pipeline;
-
-  const isStageOpen = (id: PublishStepCardId): boolean => {
-    if (id === 'deploy_prod' && pendingProdAction) return true;
-    return Boolean(publishStageOverrides[id]);
-  };
-
-  const renderStageStatusBadge = (status: string): string => {
-    if (status === 'passed') return '<span class="pg-badge success">Passed</span>';
-    if (status === 'stale') return '<span class="pg-badge warning">Stale</span>';
-    if (status === 'failed') return '<span class="pg-badge danger">Failed</span>';
-    if (status === 'running') return '<span class="pg-badge warning">Running</span>';
-    if (status === 'cancelled') return '<span class="pg-badge">Stopped</span>';
-    if (status === 'pending') return '<span class="pg-badge">Pending</span>';
-    return '<span class="pg-badge">Optional</span>';
-  };
-
-  const renderStageCmdBar = (cmd: string): string => {
-    const safe = sanitizeCommandOrLog(cmd || '');
-    if (!safe) return '';
-    return `<div class="pg-cmd-bar">
-      <code class="pg-cmd-text" title="${escapeHtml(safe)}">$ ${escapeHtml(safe)}</code>
-      <button class="pg-header-icon-btn" data-copy-cmd="${escapeHtml(safe)}" type="button" title="Copy command" aria-label="Copy command">${ICONS.copy}</button>
-    </div>`;
-  };
-
-  const normalizeCardStatus = (
-    rec?: StepRecord,
-    isRequired = true,
-    stepId?: PublishStepCardId,
-  ): string => {
-    if (guidedInFlight && stepId) {
-      if (stepId === guidedActiveStep) return 'running';
-      if (
-        guidedQueue.includes(stepId) ||
-        (stepId === 'deploy_stage_fast' && guidedQueue.includes('deploy_stage'))
-      ) {
-        return 'pending';
-      }
-    }
-    if (!rec || rec.status === 'idle') return isRequired ? 'pending' : 'optional';
-    return rec.status;
-  };
-
-  const renderStepInfoPopover = (
-    items: {
-      why: string;
-      lastRel?: string;
-      commands?: string[];
-    },
-  ): string => {
-    const cmds = (items.commands || []).filter(Boolean).map((c) => renderStageCmdBar(c)).join('');
-    return `<div style="display:flex;flex-direction:column;gap:6px;">
-      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;">
-        <span class="pg-subtitle" style="font-size:11px;flex:1;min-width:0;">${escapeHtml(items.why)}</span>
-        ${items.lastRel ? `<span class="pg-subtitle" style="font-size:10px;white-space:nowrap;flex-shrink:0;">${escapeHtml(items.lastRel)}</span>` : ''}
-      </div>
-      ${cmds}
-    </div>`;
-  };
-
-  const renderCollapsibleStep = (
-    num: number,
-    id: PublishStepCardId,
-    iconHtml: string,
-    titleText: string,
-    status: string,
-    bodyHtml: string,
-    runAction?: { label: string; disabled: boolean; title?: string },
-    infoHtml?: string,
-    isCurrent = false,
-  ): string => {
-    const open = isStageOpen(id);
-    const bodyId = `pub-stage-body-${id}`;
-    return `
-      <div class="pg-pub-stage ${open ? '' : 'is-collapsed'} ${isCurrent ? 'is-current' : ''}" data-stage-id="${id}"${isCurrent ? ' aria-current="step"' : ''}>
-        <div class="pg-pub-stage-header-row">
-          <button
-            type="button"
-            class="pg-pub-stage-toggle"
-            data-toggle-stage="${id}"
-            aria-expanded="${open ? 'true' : 'false'}"
-            aria-controls="${bodyId}"
-          >
-            <span class="pg-pub-stage-title">
-              <span class="pg-pub-stage-chevron" aria-hidden="true">▸</span>
-              ${iconHtml}
-              <span>${num} · ${titleText}</span>
-            </span>
-            <span class="pg-actions-row" style="gap:4px;flex-shrink:0;">
-              ${renderStageStatusBadge(status)}
-            </span>
-          </button>
-          ${
-            runAction
-              ? `<button
-                   type="button"
-                   class="pg-pub-stage-run-btn"
-                   data-run-stage="${id}"
-                   ${runAction.disabled ? 'disabled' : ''}
-                   ${runAction.title ? `title="${escapeHtml(runAction.title)}" aria-label="${escapeHtml(runAction.title)}"` : `aria-label="${escapeHtml(runAction.label)} step ${num}"`}
-                 >${status === 'running' ? '◌' : ICONS.play}<span>${escapeHtml(runAction.label)}</span></button>`
-              : ''
-          }
-        </div>
-        <div id="${bodyId}" class="pg-pub-stage-body" ${open ? '' : 'hidden'}>
-          ${bodyHtml}
-          ${infoHtml || ''}
-        </div>
-      </div>`;
-  };
-
-  interface FlatStepDef {
-    id: PublishStepCardId;
-    title: string;
-    icon: string;
-    status: string;
-    required: boolean;
-    hasRunBtn: boolean;
-    lastFinishedAt?: string;
-    infoHtml: string;
-    bodyHtml: string;
-  }
-
-  const guidedInFlight = Boolean(guidedActiveStep);
-  const flatSteps: FlatStepDef[] = [];
-
-  if (primaryCheckStep) {
-    const rec = snapshot.steps[primaryCheckStep];
-    const cmd = primaryCheckStep === 'full_verify' ? gates.fullVerify : gates.fastCheck;
-    flatSteps.push({
-      id: primaryCheckStep,
-      title: primaryCheckStep === 'full_verify' ? 'Verify &amp; Build' : 'Lint &amp; Typecheck',
-      icon: ICONS.check,
-      status: normalizeCardStatus(rec, true, primaryCheckStep),
-      required: true,
-      hasRunBtn: true,
-      lastFinishedAt: rec?.finishedAt,
-      infoHtml: renderStepInfoPopover({
-        why: getStepWhyText(primaryCheckStep),
-        lastRel: rec?.finishedAt ? formatRelativeTime(rec.finishedAt) : '',
-        commands: cmd ? [cmd] : [],
-      }),
-      bodyHtml: `
-        ${
-          preflight.badges.envMissingCount > 0
-            ? `<div class="pg-actions-row" style="gap:5px;">
-                 <span class="pg-badge warning">${preflight.badges.envMissingCount} missing .env key${preflight.badges.envMissingCount === 1 ? '' : 's'}</span>
-               </div>`
-            : ''
-        }`,
-    });
-  }
-
-  if (gates.e2eTest && !releaseBlocked) {
-    const rec = snapshot.steps.e2e_test;
-    flatSteps.push({
-      id: 'e2e_test',
-      title: 'Playwright E2E',
-      icon: ICONS.play,
-      status: normalizeCardStatus(rec, true, 'e2e_test'),
-      required: true,
-      hasRunBtn: true,
-      lastFinishedAt: rec?.finishedAt,
-      infoHtml: renderStepInfoPopover({
-        why: getStepWhyText('e2e_test'),
-        lastRel: rec?.finishedAt ? formatRelativeTime(rec.finishedAt) : '',
-        commands: gates.e2eTest ? [gates.e2eTest] : [],
-      }),
-      bodyHtml: '',
-    });
-  }
-
-  if (staging.visible && !releaseBlocked && staging.activeDeployStep) {
-    const deployStepId = staging.activeDeployStep as 'deploy_stage' | 'deploy_stage_fast';
-    const rec = snapshot.steps[deployStepId] || snapshot.steps.deploy_stage;
-    const cmd = deployStepId === 'deploy_stage_fast' ? gates.deployStageFast : gates.deployStage;
-    const localE2eFailed = snapshot.steps.e2e_test?.status === 'failed';
-    const ghBlocksStage =
-      snapshot.stack.githubGate === 'before_stage' &&
-      Boolean(g.isRepo && g.remoteUrl && production.dirtyOrUnpushed);
-    flatSteps.push({
-      id: deployStepId,
-      title: deployStepId === 'deploy_stage_fast' ? 'Fast Deploy Stage' : 'Deploy to Stage',
-      icon: ICONS.cloud,
-      status: normalizeCardStatus(rec, true, deployStepId),
-      required: true,
-      hasRunBtn: true,
-      lastFinishedAt: rec?.finishedAt,
-      infoHtml: renderStepInfoPopover({
-        why: getStepWhyText(deployStepId),
-        lastRel: rec?.finishedAt ? formatRelativeTime(rec.finishedAt) : '',
-        commands: cmd ? [cmd] : [],
-      }),
-      bodyHtml: `
-        ${
-          ghBlocksStage
-            ? `<div class="pg-diag-banner" role="status" style="border-color:var(--pg-warning,#f59e0b);">
-                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                   <span style="font-size:11px;font-weight:600;color:var(--pg-warning,#f59e0b);">${ICONS.github} Required: sync GitHub before Stage</span>
-                   <button class="pg-pub-link-btn" type="button" data-open-github-prod="1" style="font-size:11px;">Sync to GitHub →</button>
-                 </div>
-               </div>`
-            : ''
-        }
-        ${
-          localE2eFailed
-            ? `<div class="pg-diag-banner" role="status" style="border-color:var(--pg-warning,#f59e0b);">
-                 <div style="font-weight:600;font-size:11px;color:var(--pg-warning,#f59e0b);">${ICONS.alert} Local E2E failed — Deploy Preview is still available</div>
-                 <div class="pg-subtitle" style="font-size:11px;">You can deploy a fix to Staging right away if local tests hit your remote Preview API.</div>
-               </div>`
-            : ''
-        }
-        ${
-          rec?.health
-            ? `<div class="pg-actions-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
-                 <span class="pg-badge ${rec.health.ok ? 'success' : 'warning'}">${rec.health.ok ? 'Live &amp; Healthy' : 'Deployed, health check failed'}</span>
-                 <button class="pg-pub-link-btn" type="button" data-view-deploy-logs="1" style="font-size:10.5px;">View Logs</button>
-               </div>`
-            : ''
-        }
-        ${
-          stageUrl
-            ? `<div class="pg-pub-url-group">
-                 <div class="pg-pub-url-row" style="padding:7px 10px;">
-                   <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
-                     <span class="pg-icon-inline">${ICONS.globe}</span>
-                     <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(stageUrl)}">${escapeHtml(formatDisplayHost(stageUrl))}</strong>
-                   </div>
-                   <div class="pg-actions-row" style="flex-shrink:0;">
-                     <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(stageUrl)}" type="button" title="Copy Staging URL" aria-label="Copy Staging URL">${ICONS.copy}</button>
-                     <button class="pg-header-icon-btn" data-open-url="${escapeHtml(stageUrl)}" type="button" title="Open Staging" aria-label="Open Staging">${ICONS.external}</button>
-                   </div>
-                 </div>
-               </div>`
-            : ''
-        }
-        ${
-          staging.hasFastToggle
-            ? `<label style="display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--pg-text-secondary);cursor:pointer;">
-                 <input id="pub-fast-stage-toggle" type="checkbox" ${useFastStageDeploy ? 'checked' : ''} />
-                 <span>Use fast incremental staging deploy</span>
-               </label>`
-            : ''
-        }`,
-    });
-  }
-
-  if (staging.visible && !releaseBlocked && gates.stageE2e) {
-    const rec = snapshot.steps.stage_e2e;
-    flatSteps.push({
-      id: 'stage_e2e',
-      title: 'Verify Staging (E2E)',
-      icon: ICONS.shield,
-      status: normalizeCardStatus(rec, true, 'stage_e2e'),
-      required: true,
-      hasRunBtn: true,
-      lastFinishedAt: rec?.finishedAt,
-      infoHtml: renderStepInfoPopover({
-        why: getStepWhyText('stage_e2e'),
-        lastRel: rec?.finishedAt ? formatRelativeTime(rec.finishedAt) : '',
-        commands: gates.stageE2e ? [gates.stageE2e] : [],
-      }),
-      bodyHtml: '',
-    });
-  }
-
-  const checksPassed = production.checksPassed;
-  const stagePassed = production.stagePassed;
-  const stageE2ePassed = production.stageE2ePassed;
-
-  // Sequential lock: keep Deploy Preview (`deploy_stage` / `deploy_stage_fast`) always
-  // visible and clickable even when local `e2e_test` fails so users can push fixes to a
-  // remote Staging backend. Production stays strictly gated on stage_e2e + confirmProd.
-  let firstIncompleteLabel = '';
-  let firstIncompleteId: PublishStepCardId | '' = '';
-  const ghGateEarly = snapshot.stack.githubGate || 'off';
-  const ghUnsyncedEarly = Boolean(g.isRepo && g.remoteUrl && production.dirtyOrUnpushed);
-  const stepLockReasons = new Map<PublishStepCardId, string>();
-  flatSteps.forEach((step, idx) => {
-    const isStageDeployStep = step.id === 'deploy_stage' || step.id === 'deploy_stage_fast';
-    const lockMsg =
-      isStageDeployStep && ghGateEarly === 'before_stage' && ghUnsyncedEarly
-        ? 'Sync to GitHub first'
-        : isStageDeployStep && firstIncompleteId === 'e2e_test'
-          ? ''
-          : firstIncompleteLabel
-            ? `Pass ${firstIncompleteLabel} first`
-            : '';
-    stepLockReasons.set(step.id, lockMsg);
-    if (!firstIncompleteLabel && step.required && step.status !== 'passed') {
-      firstIncompleteLabel = `${idx + 1} · ${step.title.replace(/&amp;/g, '&')}`;
-      firstIncompleteId = step.id;
-    }
-  });
-  const stageE2eStepDef = flatSteps.find((s) => s.id === 'stage_e2e');
-  const productionLockedReason =
-    stageE2eStepDef && stageE2eStepDef.status !== 'passed'
-      ? `Pass ${flatSteps.indexOf(stageE2eStepDef) + 1} · ${stageE2eStepDef.title.replace(/&amp;/g, '&')} first`
-      : firstIncompleteLabel
-        ? `Pass ${firstIncompleteLabel} first`
-        : ghGateEarly === 'before_prod' && ghUnsyncedEarly
-          ? 'Sync to GitHub first'
-          : '';
-
-  if (production.visible && !releaseBlocked) {
-    flatSteps.push({
-      id: 'deploy_prod',
-      title: 'Production',
-      icon: ICONS.globe,
-      status: production.status,
-      required: false,
-      hasRunBtn: Boolean(gates.deployProd),
-      lastFinishedAt: production.lastFinishedAt,
-      infoHtml: renderStepInfoPopover({
-        why: production.subtitle,
-        lastRel: production.lastFinishedAt ? formatRelativeTime(production.lastFinishedAt) : '',
-        commands: [production.deployCommand, production.rollbackCommand].filter(Boolean),
-      }),
-      bodyHtml: `
-        ${
-          Array.isArray(snapshot.cloudConflicts) && snapshot.cloudConflicts.length > 0
-            ? `<div class="pg-diag-banner" role="alert">
-                 <div style="font-size:11.5px;font-weight:600;color:var(--pg-danger);">${ICONS.alert} Cross-Workspace Cloud Conflict</div>
-                 ${snapshot.cloudConflicts
-                   .slice(0, 2)
-                   .map(
-                     (c) =>
-                       `<div class="pg-subtitle" style="font-size:11px;"><code>${escapeHtml(c.resource)}</code> is already linked to <strong>${escapeHtml(c.otherProjectName)}</strong> — deploying here could overwrite another app!</div>`,
-                   )
-                   .join('')}
-               </div>`
-            : ''
-        }
-        ${
-          snapshot.steps.deploy_prod?.health
-            ? `<div class="pg-actions-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
-                 <span class="pg-badge ${snapshot.steps.deploy_prod.health.ok ? 'success' : 'warning'}">${snapshot.steps.deploy_prod.health.ok ? 'Live &amp; Healthy' : 'Deployed, health check failed'}</span>
-                 <button class="pg-pub-link-btn" type="button" data-view-deploy-logs="1" style="font-size:10.5px;">View Logs</button>
-               </div>`
-            : ''
-        }
-        ${
-          g.isRepo && g.remoteUrl && production.dirtyOrUnpushed
-            ? `<div class="pg-diag-banner" role="status" style="border-color:var(--pg-warning,#f59e0b);">
-                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                   <span style="font-size:11px;font-weight:600;color:var(--pg-warning,#f59e0b);">${ICONS.github} ${snapshot.stack.githubGate === 'before_prod' ? 'Required: ' : ''}Unsynced changes on ${escapeHtml(g.branch)}</span>
-                   <button class="pg-pub-link-btn" type="button" data-open-github-prod="1" style="font-size:11px;">Sync to GitHub →</button>
-                 </div>
-                 <div class="pg-subtitle" style="font-size:10.5px;">${snapshot.stack.githubGate === 'before_prod' ? 'Push or open a PR before promoting to Production (configurable in Settings → GitHub).' : 'Optional: push or open a PR so live Production matches a committed branch.'}</div>
-               </div>`
-            : ''
-        }
-        ${
-          prodUrl
-            ? `<div class="pg-pub-url-group">
-                 <div class="pg-pub-url-row" style="padding:7px 10px;">
-                   <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
-                     <span class="pg-icon-inline">${ICONS.globe}</span>
-                     <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(prodUrl)}">${escapeHtml(formatDisplayHost(prodUrl))}</strong>
-                   </div>
-                   <div class="pg-actions-row" style="flex-shrink:0;">
-                     <button class="pg-header-icon-btn" data-copy-url="${escapeHtml(prodUrl)}" type="button" title="Copy Production URL" aria-label="Copy Production URL">${ICONS.copy}</button>
-                     <button class="pg-header-icon-btn" data-open-url="${escapeHtml(prodUrl)}" type="button" title="Open Production" aria-label="Open Production">${ICONS.external}</button>
-                   </div>
-                 </div>
-               </div>`
-            : ''
-        }
-        ${
-          pendingProdAction
-            ? `<div class="pg-confirm-box" role="alertdialog" aria-label="Confirm Production Action">
-                 <span>Confirm <strong>${pendingProdAction === 'deploy_prod' ? 'Promote to Production' : 'Rollback Production'}</strong>?</span>
-                 <div class="pg-prod-summary">
-                   ${prodUrl ? `<div><strong>Target:</strong> <span class="mono">${escapeHtml(formatDisplayHost(prodUrl))}</span></div>` : ''}
-                   ${production.cloudIdentityLabel ? `<div><strong>Identity:</strong> <span class="mono">${escapeHtml(production.cloudIdentityLabel)}</span></div>` : ''}
-                   ${
-                     (pendingProdAction === 'deploy_prod' ? production.deployCommand : production.rollbackCommand)
-                       ? `<div><strong>Command:</strong> <code style="word-break:break-all;">${escapeHtml(pendingProdAction === 'deploy_prod' ? production.deployCommand : production.rollbackCommand)}</code></div>`
-                       : ''
-                   }
-                   ${
-                     pendingProdAction === 'deploy_prod'
-                       ? `<div class="pg-subtitle" style="margin-top:2px;">
-                            Preview ${snapshot.preview.running ? '✓' : '○'}
-                            ${hasChecks ? ` · Checks ${checksPassed ? '✓' : '○'}` : ''}
-                            ${hasStage ? ` · Stage ${stagePassed ? '✓' : '○'}` : ''}
-                            ${gates.stageE2e ? ` · Stage E2E ${stageE2ePassed ? '✓' : '○'}` : ''}
-                            ${g.isRepo ? ` · GitHub ${production.dirtyOrUnpushed ? '⚠ unsynced' : '✓'}` : ''}
-                          </div>`
-                       : ''
-                   }
-                 </div>
-                 <div class="pg-actions-row">
-                   <button id="btn-confirm-prod" class="pg-btn danger" type="button">Confirm</button>
-                   <button id="btn-cancel-prod" class="pg-btn" type="button">Cancel</button>
-                 </div>
-               </div>`
-            : `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                 ${
-                   gates.deployProd
-                     ? `<button id="btn-req-prod" class="pg-pub-cta-pill" style="height:34px;padding:0 14px;" ${isRunning || Boolean(productionLockedReason) ? 'disabled' : ''} ${productionLockedReason ? `title="${escapeHtml(productionLockedReason)}"` : ''} type="button">Promote to Production</button>`
-                     : `<button id="pub-set-url-link" class="pg-pub-link-btn" type="button">Configure deploy command →</button>`
-                 }
-                 ${
-                   gates.rollbackProd
-                     ? `<button id="btn-req-rollback" class="pg-pub-link-btn" style="color:var(--pg-danger);" ${isRunning ? 'disabled' : ''} type="button">Rollback Production</button>`
-                     : ''
-                 }
-               </div>`
-        }`,
-    });
-  }
-
-  const currentStepDef =
-    flatSteps.find((s) => s.status === 'running') ||
-    flatSteps.find((s) => s.status === 'failed') ||
-    flatSteps.find((s) => s.required && s.status !== 'passed') ||
-    flatSteps.find((s) => s.id === 'deploy_prod' && s.status !== 'passed');
-  const currentStepId = currentStepDef?.id || '';
-
-  const flatStepsHtml = flatSteps
-    .map((step, idx) => {
-      const lockReason =
-        step.id === 'deploy_prod' ? productionLockedReason : stepLockReasons.get(step.id) || '';
-      return renderCollapsibleStep(
-        idx + 1,
-        step.id,
-        step.icon,
-        step.title,
-        step.status,
-        step.bodyHtml,
-        step.hasRunBtn
-          ? {
-              label: step.status === 'passed' ? 'Re-run' : 'Run',
-              disabled: isRunning || guidedInFlight || Boolean(lockReason),
-              title: lockReason || (step.status === 'passed' ? `Re-run ${step.title.replace(/&amp;/g, '&')}` : `Run ${idx + 1} · ${step.title.replace(/&amp;/g, '&')}`),
-            }
-          : undefined,
-        step.infoHtml,
-        step.id === currentStepId,
-      );
-    })
-    .join('');
 
   const statusLine = hasPreviewErrors
     ? `Fix ${capturedErrors.length} preview error${capturedErrors.length === 1 ? '' : 's'} before releasing`
@@ -2659,36 +2252,206 @@ function renderPublishPopover() {
           <button id="pub-start-preview" class="pg-btn primary" type="button">${ICONS.play} Start Live Preview</button>
         </div>
       </div>`
-          : `
-      ${
-        preReleaseSteps.length >= 1
-          ? (() => {
-              const hasProdCard = production.visible && !releaseBlocked;
-              const rangeLabel =
-                preReleaseSteps.length === 1 ? 'Step 1' : `Steps 1–${preReleaseSteps.length}`;
-              const barTitle = hasProdCard ? `Run ${rangeLabel}` : `Run All (${preReleaseSteps.length})`;
-              const btnLabel = hasProdCard
-                ? `Run ${preReleaseSteps.length === 1 ? '1' : `1–${preReleaseSteps.length}`}`
-                : 'Run All';
-              return `<div class="pg-prerelease-bar" style="gap:6px;padding:6px 8px;">
-                <div style="font-weight:600;font-size:12px;min-width:0;flex:1;">${guidedInFlight ? `Running ${guidedCompletedSteps + 1}/${guidedTotalSteps}…` : barTitle}</div>
-                <button id="pub-run-prerelease" class="pg-btn primary" style="padding:4px 10px;font-size:11.5px;" ${isRunning || guidedInFlight ? 'disabled' : ''} type="button" title="${escapeHtml(preReleaseLabel)}">
-                  ${ICONS.play} ${guidedInFlight ? `${guidedCompletedSteps + 1}/${guidedTotalSteps}…` : btnLabel}
-                </button>
-              </div>`;
-            })()
           : ''
-      }
-      ${
-        guidedCompletedMsg
-          ? `<div class="pg-pub-health-strip" role="status" aria-live="polite" style="border-color:var(--pg-success,#22c55e);">
-               <span>✓ ${escapeHtml(guidedCompletedMsg)}</span>
-             </div>`
-          : ''
-      }`
     }
 
-    ${flatStepsHtml}
+    ${
+      !releaseBlocked
+        ? (() => {
+            const ciForWs = ciStatusCache && ciStatusCache.workspace === snapshot.workspace ? ciStatusCache : null;
+            const ciPassed = Boolean(ciForWs?.ci.ciPassed);
+            const stageValid = Boolean(ciForWs?.stageValidForHead);
+            const stageWf = snapshot.stack.workflows?.stage?.file || '';
+            const prodWf = snapshot.stack.workflows?.prod?.file || '';
+            const ciBadge = ciStatusLoading
+              ? '<span class="pg-badge warning">Checking…</span>'
+              : ciPassed
+                ? '<span class="pg-badge success">Passing</span>'
+                : ciForWs && ciForWs.ci.failed > 0
+                  ? '<span class="pg-badge danger">Failed</span>'
+                  : ciForWs && ciForWs.ci.pending > 0
+                    ? '<span class="pg-badge warning">Pending</span>'
+                    : '<span class="pg-badge">Unchecked</span>';
+            const failingChecks = ciForWs?.ci.failingChecks || [];
+            const failingHtml = failingChecks.length > 0
+              ? `<div style="display:flex;flex-direction:column;gap:4px;padding:4px 4px 6px;">
+                  ${failingChecks
+                    .map(
+                      (c) => `<div style="display:flex;align-items:center;gap:6px;font-size:10.5px;">
+                        <span class="pg-badge ${c.kind === 'aggregator' ? 'warning' : 'danger'}">${escapeHtml(c.kind === 'baseline' ? 'Baseline' : c.kind === 'aggregator' ? 'Gate' : 'Fail')}</span>
+                        <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(c.hint || c.name)}">${escapeHtml(c.name)}</span>
+                        ${c.link ? `<button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(c.link)}">Log ↗</button>` : ''}
+                        ${allowMsg ? `<button class="pg-pub-link-btn" type="button" data-inspect-ci-check="${escapeHtml(c.name)}" data-inspect-ci-link="${escapeHtml(c.link || '')}">Inspect in Chat</button>` : ''}
+                      </div>`,
+                    )
+                    .join('')}
+                </div>`
+              : '';
+            const prePushHtml = prePushHookError
+              ? `<div class="pg-diag-banner" role="alert" style="margin:4px 0;">
+                  <div style="font-size:11px;font-weight:600;color:var(--pg-danger);">Push blocked by local pre-push hook</div>
+                  <pre class="pg-subtitle" style="font-size:10px;white-space:pre-wrap;margin:2px 0 4px;">${escapeHtml(prePushHookError)}</pre>
+                  <button id="btn-open-push-env-settings" class="pg-btn" type="button" style="height:24px;font-size:11px;">Configure pushEnv in Settings →</button>
+                </div>`
+              : '';
+            const preflightHtml =
+              workflowPreflightCache && !workflowPreflightCache.ok
+                ? `<div class="pg-diag-banner" role="alert" style="margin:4px 0;">
+                    <div style="font-size:11px;font-weight:600;color:var(--pg-warning);">Missing GitHub Actions config (${escapeHtml(workflowPreflightCache.target)})</div>
+                    <div class="pg-subtitle" style="font-size:10.5px;">Names only — add these in GitHub Settings → Secrets and variables → Actions:</div>
+                    <div style="font-size:10.5px;margin:2px 0 4px;">
+                      ${workflowPreflightCache.missingVars.map((v) => `<span class="pg-badge warning">var: ${escapeHtml(v)}</span>`).join(' ')}
+                      ${workflowPreflightCache.missingSecrets.map((s) => `<span class="pg-badge danger">secret: ${escapeHtml(s)}</span>`).join(' ')}
+                    </div>
+                    ${workflowPreflightCache.settingsUrl ? `<button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(workflowPreflightCache.settingsUrl)}">Open GitHub Secrets &amp; Variables ↗</button>` : ''}
+                  </div>`
+                : '';
+            const deployRows = resolveDeployRows({
+              stageWf,
+              prodWf,
+              gates,
+              steps: snapshot.steps,
+              gateResult: ciForWs?.gates || null,
+            });
+            const renderDeployRowsHtml = () => {
+              const stageHtml = deployRows.stageRow
+                ? deployRows.stageRow.mode === 'workflow'
+                  ? `<div class="pg-pub-stage ${ciPassed && !stageValid ? 'is-current' : ''}">
+                      <div class="pg-pub-stage-header-row">
+                        <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.cloud}<span>2 · Deploy to Staging</span></span>
+                        <span class="pg-badge ${deployRows.stageRow.allowed ? 'success' : 'warning'}">${deployRows.stageRow.allowed ? 'Ready' : 'Locked'}</span>
+                        <button id="btn-ci-deploy-stage" class="pg-pub-stage-run-btn" type="button" ${!deployRows.stageRow.allowed ? 'disabled' : ''} title="${escapeHtml(deployRows.stageRow.reason || `Dispatch ${deployRows.stageRow.workflowFile}`)}">${ICONS.play}<span>Run</span></button>
+                      </div>
+                      ${!deployRows.stageRow.allowed ? `<div class="pg-subtitle" style="font-size:10px;padding:0 4px 4px;">${escapeHtml(deployRows.stageRow.reason)}</div>` : ''}
+                      ${ciForWs?.stageRun?.url ? `<div class="pg-subtitle" style="font-size:10.5px;padding:0 4px 4px;"><button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(ciForWs.stageRun.url)}">Latest run ↗</button></div>` : ''}
+                    </div>`
+                  : `<div class="pg-pub-stage">
+                      <div class="pg-pub-stage-header-row">
+                        <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.cloud}<span>Deploy to Staging (local)</span></span>
+                        <button class="pg-pub-stage-run-btn" type="button" data-run-local-step="${deployRows.stageRow.step}" ${isRunning ? 'disabled' : ''}>${ICONS.play}<span>Run</span></button>
+                      </div>
+                    </div>`
+                : '';
+              const prodHtml = deployRows.prodRow
+                ? deployRows.prodRow.mode === 'workflow'
+                  ? `<div class="pg-pub-stage ${stageValid ? 'is-current' : ''}">
+                      <div class="pg-pub-stage-header-row">
+                        <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.globe}<span>3 · Promote to Production</span></span>
+                        <span class="pg-badge ${deployRows.prodRow.allowed ? '' : 'warning'}">${deployRows.prodRow.allowed ? 'Ready' : 'Locked'}</span>
+                        <button id="btn-ci-promote-prod" class="pg-pub-stage-run-btn" type="button" ${!deployRows.prodRow.allowed ? 'disabled' : ''} title="${escapeHtml(deployRows.prodRow.reason || `Dispatch ${deployRows.prodRow.workflowFile}`)}">${ICONS.play}<span>Run</span></button>
+                      </div>
+                      ${!deployRows.prodRow.allowed ? `<div class="pg-subtitle" style="font-size:10px;padding:0 4px 4px;">${escapeHtml(deployRows.prodRow.reason)}</div>` : ''}
+                    </div>`
+                  : `<div class="pg-pub-stage">
+                      <div class="pg-pub-stage-header-row">
+                        <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.globe}<span>Production (local)</span></span>
+                        ${!deployRows.prodRow.allowed ? `<span class="pg-badge warning">Locked</span>` : ''}
+                        <button class="pg-pub-stage-run-btn" type="button" data-req-local-confirm="deploy_prod" ${isRunning || !deployRows.prodRow.allowed ? 'disabled' : ''} title="${escapeHtml(deployRows.prodRow.reason || 'Promote to Production')}">${ICONS.play}<span>Promote</span></button>
+                      </div>
+                      ${!deployRows.prodRow.allowed ? `<div class="pg-subtitle" style="font-size:10px;padding:0 4px 4px;">${escapeHtml(deployRows.prodRow.reason)}</div>` : ''}
+                    </div>`
+                : '';
+              const rollbackHtml = deployRows.rollbackRow
+                ? `<div class="pg-pub-stage">
+                    <div class="pg-pub-stage-header-row">
+                      <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.reload}<span>Rollback Production</span></span>
+                      <button class="pg-pub-stage-run-btn" type="button" data-req-local-confirm="rollback_prod" ${isRunning ? 'disabled' : ''}><span>Rollback</span></button>
+                    </div>
+                  </div>`
+                : '';
+              const confirmProjectLabel = formatDisplayProjectName(snapshot?.stack?.projectName || '');
+              const confirmHtml = pendingProdAction
+                ? `<div class="pg-confirm-box" role="alertdialog" aria-label="Confirm Production Action">
+                    <span>Confirm <strong>${pendingProdAction === 'deploy_prod' ? 'Promote to Production' : 'Rollback Production'}</strong> for <strong>${escapeHtml(confirmProjectLabel)}</strong>?</span>
+                    <div class="pg-actions-row">
+                      <button id="btn-confirm-prod" class="pg-btn danger" type="button">Confirm</button>
+                      <button id="btn-cancel-prod" class="pg-btn" type="button">Cancel</button>
+                    </div>
+                  </div>`
+                : '';
+              const pendingWfProd = wfProdConfirm.getPending();
+              const wfProdConfirmHtml = pendingWfProd
+                ? `<div class="pg-confirm-box" role="alertdialog" aria-label="Confirm Production Workflow Dispatch">
+                    <span>Confirm <strong>Promote to Production</strong> for <strong>${escapeHtml(confirmProjectLabel)}</strong>?<br /><span class="pg-subtitle mono">${escapeHtml(pendingWfProd.workflowFile)} · ${escapeHtml(pendingWfProd.ref)} · ${escapeHtml(pendingWfProd.remoteSha.slice(0, 7))}</span></span>
+                    <div class="pg-actions-row">
+                      <button id="btn-confirm-wf-prod" class="pg-btn danger" type="button">Confirm</button>
+                      <button id="btn-cancel-wf-prod" class="pg-btn" type="button">Cancel</button>
+                    </div>
+                  </div>`
+                : '';
+              const prConfirmHtml =
+                pendingPrAction === 'merge'
+                  ? `<div class="pg-confirm-box" role="alertdialog" aria-label="Confirm Merge and Cleanup">
+                      <span>Squash-merge this PR, delete the remote branch, switch to <code>${escapeHtml(snapshot?.stack.baseBranch || 'base')}</code>, and delete only fully merged local branches?</span>
+                      <div class="pg-actions-row">
+                        <button id="btn-confirm-merge-pr" class="pg-btn primary" type="button">Confirm Merge</button>
+                        <button id="btn-cancel-pr-action" class="pg-btn" type="button">Cancel</button>
+                      </div>
+                    </div>`
+                  : pendingPrAction === 'send_pr'
+                    ? `<div class="pg-confirm-box" role="alertdialog" aria-label="Confirm Push and Open PR">
+                        <span>Push <code>${escapeHtml(snapshot?.git.branch || 'branch')}</code> and open/update Draft PR on GitHub?${Object.keys(snapshot?.stack.github?.pushEnv || {}).length > 0 ? `<br /><span class="pg-subtitle">Push env keys: ${escapeHtml(Object.keys(snapshot?.stack.github?.pushEnv || {}).join(', '))}</span>` : ''}</span>
+                        ${
+                          snapshot?.stack.github?.requireConventionalTitle
+                            ? `<label class="pg-field-label" style="margin-top:4px;">PR Title (lowercase Conventional Commit)
+                                 <input id="input-pr-title" class="pg-input mono" type="text" placeholder="feat: add preview flow" value="${escapeHtml(pendingPrTitleDraft)}" />
+                               </label>`
+                            : ''
+                        }
+                        <div class="pg-actions-row">
+                          <button id="btn-confirm-send-pr" class="pg-btn primary" type="button">Confirm Push &amp; PR</button>
+                          <button id="btn-cancel-pr-action" class="pg-btn" type="button">Cancel</button>
+                        </div>
+                      </div>`
+                    : '';
+              return `${stageHtml}${prodHtml}${rollbackHtml}${confirmHtml}${wfProdConfirmHtml}${prConfirmHtml}`;
+            };
+            if (adaptive.mode === 'none') {
+              return `<div style="display:flex;flex-direction:column;gap:8px;">
+                <div class="pg-subcard" style="gap:6px;">
+                  <strong style="font-size:12.5px;">Connect a provider to publish</strong>
+                  <div class="pg-subtitle" style="font-size:11px;">Both GitHub and Google Cloud are optional. Connect only what this workspace needs.</div>
+                  <div class="pg-actions-row" style="gap:6px;flex-wrap:wrap;">
+                    <button id="btn-pub-connect-github" class="pg-btn primary" type="button">${ICONS.github} Connect Provider (GitHub)</button>
+                    <button id="btn-pub-connect-cloud" class="pg-btn" type="button">${ICONS.cloud} Connect Google Cloud</button>
+                  </div>
+                </div>
+                ${renderDeployRowsHtml()}
+              </div>`;
+            }
+            return `<div style="display:flex;flex-direction:column;gap:6px;">
+              ${prePushHtml}
+              <div class="pg-pub-stage ${!ciPassed ? 'is-current' : ''}">
+                <div class="pg-pub-stage-header-row">
+                  <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.github}<span>1 · Send to GitHub (PR)</span></span>
+                  ${ciBadge}
+                  <button id="btn-ci-refresh" class="pg-header-icon-btn" type="button" title="Refresh CI check status" aria-label="Refresh CI check status">${ICONS.reload}</button>
+                  <button id="btn-ci-send-pr" class="pg-pub-stage-run-btn" type="button">${ICONS.play}<span>Run</span></button>
+                </div>
+                ${
+                  ciForWs?.prUrl || (ciForWs && ciForWs.ci.total > 0)
+                    ? `<div class="pg-subtitle" style="font-size:10.5px;padding:0 4px 4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        ${ciForWs?.prUrl ? `<button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(ciForWs.prUrl)}">Open PR ↗</button>` : ''}
+                        <span>✓ ${ciForWs.ci.passed} passed · ⏳ ${ciForWs.ci.pending} pending · ✗ ${ciForWs.ci.failed} failed</span>
+                        ${ciPassed && ciForWs?.prUrl ? `<button id="btn-ci-merge-cleanup" class="pg-pub-link-btn" type="button" style="color:var(--pg-success);">Merge &amp; Clean Branch</button>` : ''}
+                      </div>`
+                    : ''
+                }
+                ${failingHtml}
+              </div>
+              ${
+                adaptive.showOptionalCloudLink
+                  ? `<div style="display:flex;justify-content:flex-end;">
+                      <button id="btn-pub-connect-cloud" class="pg-pub-link-btn" type="button" style="font-size:11px;">+ Optional: Connect Google Cloud →</button>
+                    </div>`
+                  : ''
+              }
+              ${preflightHtml}
+              ${renderDeployRowsHtml()}
+            </div>`;
+          })()
+        : ''
+    }
 
     ${
       !hasAnyCloud
@@ -2735,93 +2498,273 @@ function renderPublishPopover() {
     });
   }
 
-  const stageToggleBtns = Array.from(pop.querySelectorAll<HTMLButtonElement>('[data-toggle-stage]'));
-  stageToggleBtns.forEach((btn, idx) => {
-    btn.addEventListener('click', () => {
-      const id = btn.dataset.toggleStage as PublishStepCardId | undefined;
-      if (!id) return;
-      publishStageOverrides[id] = !isStageOpen(id);
-      renderPublishPopover();
-      const refreshed = pop.querySelector<HTMLButtonElement>(`[data-toggle-stage="${id}"]`);
-      refreshed?.focus();
-    });
-    btn.addEventListener('keydown', (e) => {
-      if (e.key === 'ArrowDown' && stageToggleBtns.length > 1) {
-        e.preventDefault();
-        stageToggleBtns[(idx + 1) % stageToggleBtns.length]?.focus();
-      } else if (e.key === 'ArrowUp' && stageToggleBtns.length > 1) {
-        e.preventDefault();
-        stageToggleBtns[(idx - 1 + stageToggleBtns.length) % stageToggleBtns.length]?.focus();
-      }
-    });
-  });
-
-  const startGuidedQueue = (steps: string[]) => {
-    if (!snapshot || isRunning || guidedInFlight || steps.length === 0) return;
-    guidedCompletedMsg = '';
-    guidedTotalSteps = steps.length;
-    guidedCompletedSteps = 0;
-    guidedQueue = steps.slice(1);
-    guidedActiveStep = steps[0];
-    guidedLastRunId = snapshot.currentRun?.runId || '';
-    void triggerStep(guidedActiveStep, false);
-  };
-
-  pop.querySelectorAll<HTMLButtonElement>('[data-run-stage]').forEach((btn) => {
-    btn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      const stepId = btn.dataset.runStage as PublishStepCardId | undefined;
-      if (!stepId || isRunning || guidedInFlight) return;
-      if (stepId === 'deploy_prod') {
-        if (productionLockedReason) return;
-        pendingProdAction = 'deploy_prod';
-        publishStageOverrides.deploy_prod = true;
-        renderPublishPopover();
-        return;
-      }
-      const lock = stepLockReasons.get(stepId) || '';
-      if (lock) return;
-      void triggerStep(stepId, false);
-    });
-  });
-
-  pop.querySelectorAll<HTMLButtonElement>('[data-open-github-prod]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      setPublishPopoverOpen(false);
-      openDrawer('settings', 'github');
-    });
-  });
-
-  pop.querySelectorAll<HTMLButtonElement>('[data-view-deploy-logs]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      dismissedRunConsoleId = '';
-      forceExpandConsole = true;
-      renderPublishPopover();
-      pop.querySelector('.pg-console')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    });
-  });
-
-  pop.querySelectorAll<HTMLButtonElement>('[data-flow-target]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const target = btn.dataset.flowTarget as PublishStepCardId | undefined;
-      if (!target) return;
-      publishStageOverrides[target] = true;
-      renderPublishPopover();
-      pop.querySelector(`[data-stage-id="${target}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    });
-  });
-
-  pop.querySelector('#pub-run-prerelease')?.addEventListener('click', () => {
-    startGuidedQueue(preReleaseSteps);
-  });
-  const fastToggle = pop.querySelector('#pub-fast-stage-toggle') as HTMLInputElement | null;
-  fastToggle?.addEventListener('change', () => {
-    useFastStageDeploy = Boolean(fastToggle.checked);
+  pop.querySelector('#btn-ci-refresh')?.addEventListener('click', async () => {
+    if (!snapshot) return;
+    ciStatusLoading = true;
+    renderPublishPopover();
+    const res = await callAppTool('app_get_ci_status', {});
+    ciStatusLoading = false;
+    const data = res.structuredContent as Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'> | undefined;
+    if (data) {
+      ciStatusCache = { workspace: snapshot.workspace, checkedAt: Date.now(), ...data };
+    }
     renderPublishPopover();
   });
-  pop.querySelector('#pub-add-staging-link')?.addEventListener('click', () => {
-    setPublishPopoverOpen(false);
-    openDrawer('settings', 'hosting');
+
+  pop.querySelector('#btn-pub-connect-github')?.addEventListener('click', () => {
+    publishPopoverOpen = false;
+    settingsScope = 'github';
+    openDrawer('settings');
+    renderPublishPopover();
+    renderSettingsDrawer();
+  });
+  pop.querySelector('#btn-pub-connect-cloud')?.addEventListener('click', () => {
+    publishPopoverOpen = false;
+    settingsScope = 'hosting';
+    openDrawer('settings');
+    renderPublishPopover();
+    renderSettingsDrawer();
+  });
+  pop.querySelector('#btn-open-push-env-settings')?.addEventListener('click', () => {
+    publishPopoverOpen = false;
+    settingsScope = 'github';
+    openDrawer('settings');
+    renderPublishPopover();
+    renderSettingsDrawer();
+  });
+
+  pop.querySelectorAll('[data-inspect-ci-check]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const checkName = (btn as HTMLElement).dataset.inspectCiCheck || '';
+      const checkLink = (btn as HTMLElement).dataset.inspectCiLink || '';
+      void sendPromptToAgent(
+        `GitHub CI check \`${checkName}\` failed${checkLink ? ` (${checkLink})` : ''} in \`${snapshot?.workspace || ''}\`. Inspect the failing check and fix the root cause.`,
+        `Sent ${checkName} to chat.`,
+      );
+    });
+  });
+
+  pop.querySelector('#btn-ci-merge-cleanup')?.addEventListener('click', () => {
+    if (!snapshot) return;
+    pendingPrAction = 'merge';
+    pendingPrWorkspace = snapshot.workspace;
+    wfProdConfirm.cancel();
+    renderPublishPopover();
+  });
+
+  pop.querySelector('#btn-cancel-pr-action')?.addEventListener('click', () => {
+    pendingPrAction = null;
+    pendingPrWorkspace = '';
+    pendingPrTitleDraft = '';
+    renderPublishPopover();
+  });
+
+  pop.querySelector('#btn-confirm-merge-pr')?.addEventListener('click', async () => {
+    if (!snapshot || pendingPrWorkspace !== snapshot.workspace) {
+      pendingPrAction = null;
+      pendingPrWorkspace = '';
+      renderPublishPopover();
+      return;
+    }
+    pendingPrAction = null;
+    pendingPrWorkspace = '';
+    renderPublishPopover();
+    showToast('Merging PR and cleaning up merged branches…');
+    const res = await callAppTool('app_merge_and_cleanup_pr', {});
+    const data = res.structuredContent as (PipeGravitySnapshot & { mergeResult?: { ok: boolean; deletedBranches?: string[]; unmergedBranches?: string[]; error?: string } }) | undefined;
+    if (data) applySnapshot(data);
+    const mr = data?.mergeResult;
+    if (mr?.ok) {
+      const unmergedNote = mr.unmergedBranches?.length
+        ? ` Kept unmerged: ${mr.unmergedBranches.join(', ')}.`
+        : '';
+      showToast(`Merged! Deleted: ${mr.deletedBranches?.join(', ') || 'none'}.${unmergedNote}`);
+    } else {
+      showToast(mr?.error || 'Merge/cleanup failed.');
+    }
+  });
+
+  pop.querySelectorAll('[data-run-local-step]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const step = (btn as HTMLElement).dataset.runLocalStep || '';
+      if (step) void triggerStep(step, false);
+    });
+  });
+
+  pop.querySelectorAll('[data-req-local-confirm]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!snapshot) return;
+      const act = (btn as HTMLElement).dataset.reqLocalConfirm as 'deploy_prod' | 'rollback_prod' | undefined;
+      if (act === 'deploy_prod' || act === 'rollback_prod') {
+        pendingProdAction = act;
+        pendingProdWorkspace = snapshot.workspace;
+        renderPublishPopover();
+      }
+    });
+  });
+
+  pop.querySelector('#btn-ci-send-pr')?.addEventListener('click', async () => {
+    if (!snapshot) return;
+    prePushHookError = '';
+    // 1. Run optional gates.fastCheck first and WAIT for final result via shared pure helper
+    if (snapshot.stack.gates.fastCheck && snapshot.steps.fast_check?.status !== 'passed') {
+      showToast('Running fast check before opening PR…');
+      await triggerStep('fast_check', false);
+      const finalStatus = await waitForStepStatus({
+        step: 'fast_check',
+        timeoutMs: 120000,
+        poll: async () => {
+          const stRes = await callAppTool('app_get_status', { passive: true });
+          const stSnap = stRes.structuredContent as unknown as PipeGravitySnapshot | undefined;
+          if (stSnap) applySnapshot(stSnap, { fromPoll: true });
+          return stSnap || null;
+        },
+      });
+      if (finalStatus !== 'passed') {
+        showToast(
+          finalStatus === 'timeout'
+            ? 'Fast check timed out — push blocked.'
+            : 'Fast check failed — fix issues before pushing to GitHub.',
+        );
+        return;
+      }
+    }
+    // 2. Open in-panel confirmation (with inline PR title input when Conventional Title is required)
+    wfProdConfirm.cancel();
+    pendingPrAction = 'send_pr';
+    pendingPrWorkspace = snapshot.workspace;
+    renderPublishPopover();
+  });
+
+  pop.querySelector('#input-pr-title')?.addEventListener('input', (ev) => {
+    pendingPrTitleDraft = (ev.currentTarget as HTMLInputElement).value;
+  });
+
+  pop.querySelector('#btn-confirm-send-pr')?.addEventListener('click', async () => {
+    if (!snapshot || pendingPrWorkspace !== snapshot.workspace) {
+      pendingPrAction = null;
+      pendingPrWorkspace = '';
+      renderPublishPopover();
+      return;
+    }
+    let prTitle: string | undefined;
+    if (snapshot.stack.github?.requireConventionalTitle) {
+      const inp = pop.querySelector('#input-pr-title') as HTMLInputElement | null;
+      const trimmed = (inp?.value || pendingPrTitleDraft || '').trim();
+      const convRe = /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._-]+\))?!?: [a-z0-9].*/;
+      if (!convRe.test(trimmed)) {
+        showToast('Title must match strict lowercase Conventional Commits (e.g. feat: add flow).');
+        return;
+      }
+      prTitle = trimmed;
+    }
+    pendingPrAction = null;
+    pendingPrTitleDraft = '';
+    renderPublishPopover();
+    showToast('Opening Draft PR on GitHub…');
+    const res = await callAppTool('app_create_pr', {
+      draft: true,
+      applyPushEnv: true,
+      targetRepo: g.isFork ? 'upstream' : 'origin',
+      ...(prTitle ? { prTitle } : {}),
+      ...(prAssigneeDraft ? { assignee: prAssigneeDraft } : {}),
+      ...(prMilestoneDraft ? { milestone: prMilestoneDraft } : {}),
+    });
+    const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
+    const prRes = nextSnap?.draftPrResult as (PipeGravitySnapshot['draftPrResult'] & { prePushHookBlocked?: boolean }) | undefined;
+    if (nextSnap) applySnapshot(nextSnap);
+    if (prRes?.ok && prRes.prUrl) {
+      showToast(prRes.existing ? `Updated PR: ${prRes.prUrl}` : `Draft PR opened: ${prRes.prUrl}`);
+      const ciRes = await callAppTool('app_get_ci_status', {});
+      const ciData = ciRes.structuredContent as Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'> | undefined;
+      if (ciData && snapshot) {
+        ciStatusCache = { workspace: snapshot.workspace, checkedAt: Date.now(), ...ciData };
+        renderPublishPopover();
+      }
+    } else if (prRes?.prePushHookBlocked) {
+      prePushHookError = prRes.error || 'Push blocked by local pre-push hook.';
+      renderPublishPopover();
+      showToast('Push blocked by local pre-push hook — configure pushEnv in Settings.');
+    } else {
+      showToast(prRes?.error || 'Could not open PR.');
+    }
+  });
+
+  pop.querySelector('#btn-ci-deploy-stage')?.addEventListener('click', async () => {
+    const preRes = await callAppTool('app_check_workflow_preflight', { target: 'stage' });
+    const pre = evaluatePreflightOutcome(preRes as { isError?: boolean; structuredContent?: { ok?: boolean; error?: string; missingVars?: string[]; missingSecrets?: string[]; settingsUrl?: string } });
+    if (!pre.ok) {
+      workflowPreflightCache = {
+        target: 'stage',
+        ok: false,
+        missingVars: pre.missingVars,
+        missingSecrets: pre.missingSecrets,
+        settingsUrl: pre.settingsUrl,
+      };
+      renderPublishPopover();
+      showToast(pre.error);
+      return;
+    }
+    workflowPreflightCache = null;
+    const res = await callAppTool('app_dispatch_workflow', { target: 'stage' });
+    showToast(res.isError ? 'Stage workflow dispatch failed.' : 'Dispatched Staging workflow.');
+  });
+
+  pop.querySelector('#btn-ci-promote-prod')?.addEventListener('click', () => {
+    if (!snapshot) return;
+    const wfFile = snapshot.stack.workflows?.prod?.file || '';
+    const ref = ciStatusCache?.prodRef || snapshot.stack.workflows?.prod?.ref || snapshot.stack.baseBranch || '';
+    const remoteSha = ciStatusCache?.prodRemoteSha || ciStatusCache?.remoteSha || '';
+    if (!remoteSha) {
+      showToast('Refresh CI status first to confirm the exact remote commit SHA.');
+      return;
+    }
+    pendingPrAction = null;
+    pendingPrWorkspace = '';
+    wfProdConfirm.request({ workflowFile: wfFile, ref, remoteSha, workspace: snapshot.workspace });
+    renderPublishPopover();
+  });
+
+  pop.querySelector('#btn-cancel-wf-prod')?.addEventListener('click', () => {
+    wfProdConfirm.cancel();
+    renderPublishPopover();
+  });
+
+  pop.querySelector('#btn-confirm-wf-prod')?.addEventListener('click', async () => {
+    if (!snapshot) return;
+    const currentSha = ciStatusCache?.prodRemoteSha || ciStatusCache?.remoteSha || '';
+    const gate = wfProdConfirm.confirm(currentSha, snapshot.workspace);
+    if (!gate.allowed) {
+      renderPublishPopover();
+      showToast(gate.reason || 'Production confirmation cleared.');
+      return;
+    }
+    try {
+      const preRes = await callAppTool('app_check_workflow_preflight', { target: 'prod' });
+      const pre = evaluatePreflightOutcome(preRes as { isError?: boolean; structuredContent?: { ok?: boolean; error?: string; missingVars?: string[]; missingSecrets?: string[]; settingsUrl?: string } });
+      if (!pre.ok) {
+        workflowPreflightCache = {
+          target: 'prod',
+          ok: false,
+          missingVars: pre.missingVars,
+          missingSecrets: pre.missingSecrets,
+          settingsUrl: pre.settingsUrl,
+        };
+        renderPublishPopover();
+        showToast(pre.error);
+        return;
+      }
+      workflowPreflightCache = null;
+      const res = await callAppTool('app_dispatch_workflow', {
+        target: 'prod',
+        confirmProd: true,
+        expectedSha: gate.expectedSha,
+      });
+      renderPublishPopover();
+      showToast(res.isError ? 'Production workflow dispatch failed.' : 'Dispatched Production workflow.');
+    } finally {
+      wfProdConfirm.finish();
+    }
   });
 
   pop.querySelector('#pub-start-preview')?.addEventListener('click', () => {
@@ -2911,25 +2854,32 @@ function renderPublishPopover() {
   });
 
   pop.querySelector('#btn-req-prod')?.addEventListener('click', () => {
-    if (productionLockedReason) {
-      showToast(productionLockedReason);
-      return;
-    }
+    if (!snapshot) return;
     pendingProdAction = 'deploy_prod';
+    pendingProdWorkspace = snapshot.workspace;
     renderPublishPopover();
   });
   pop.querySelector('#btn-req-rollback')?.addEventListener('click', () => {
+    if (!snapshot) return;
     pendingProdAction = 'rollback_prod';
+    pendingProdWorkspace = snapshot.workspace;
     renderPublishPopover();
   });
   pop.querySelector('#btn-cancel-prod')?.addEventListener('click', () => {
     pendingProdAction = null;
+    pendingProdWorkspace = '';
     renderPublishPopover();
   });
   pop.querySelector('#btn-confirm-prod')?.addEventListener('click', () => {
     const act = pendingProdAction;
+    const boundWs = pendingProdWorkspace;
     pendingProdAction = null;
-    if (act) void triggerStep(act, true);
+    pendingProdWorkspace = '';
+    if (!act || !snapshot || boundWs !== snapshot.workspace) {
+      renderPublishPopover();
+      return;
+    }
+    void triggerStep(act, true);
   });
 }
 
@@ -4104,13 +4054,12 @@ function captureCurrentSettingsInputs() {
   if (rbCmd !== null) settingsDraft.rollbackProd = rbCmd;
 }
 
-/* Streamlined 5-Scope Settings Sidebar (General · GitHub · Hosting · Quality · Help) */
+/* Streamlined 3-Scope Settings Sidebar (Preview · GitHub · Cloud / Keyless WIF) */
 function renderSettingsDrawer() {
   if (!snapshot) return;
   const s = snapshot.stack;
   const g = snapshot.git;
   const ed = snapshot.envDoctor;
-  const agentCtx = snapshot.agentContext;
   const run = snapshot.currentRun;
   const isRunning = run?.status === 'running';
   const allowMsg = canSendMessage();
@@ -4254,6 +4203,9 @@ function renderSettingsDrawer() {
             </label>
             <label class="pg-field-label">Preview Port
               <input id="set-dev-port" class="pg-input mono" type="number" value="${draft.devPort}" />
+            </label>
+            <label class="pg-field-label">Fast Check Command (optional)
+              <input id="set-g-fast" class="pg-input mono" type="text" placeholder="npm run lint" value="${escapeHtml(draft.fastCheck)}" />
             </label>
           </div>
           <div class="pg-actions-row" style="margin-top:8px;">
@@ -4499,32 +4451,87 @@ function renderSettingsDrawer() {
             </div>
           </div>
           ${
-            !isNonGithubWebHost && g.ghAuthenticated && ((g.ghAccounts && g.ghAccounts.length > 0) || draft.githubAccount)
-              ? `<label class="pg-field-label" style="margin-bottom:4px;">Workspace GitHub Account
-                  <select id="set-gh-account" class="pg-input mono" style="height:28px;font-size:11.5px;" title="Auto-saves for this workspace only — never changes global gh auth">
-                    <option value="">Default active gh (@${escapeHtml(g.ghLogin || 'auto')})</option>
-                    ${Array.from(
-                      new Set([
-                        ...(g.ghAccounts || []).map((a) => a.login),
-                        ...(draft.githubAccount ? [draft.githubAccount] : []),
-                      ]),
-                    )
-                      .map(
-                        (login) =>
-                          `<option value="${escapeHtml(login)}" ${login === draft.githubAccount ? 'selected' : ''}>@${escapeHtml(login)}</option>`,
+            !isNonGithubWebHost
+              ? `<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:6px;padding-bottom:8px;border-bottom:1px solid var(--pg-border);">
+                  <div class="pg-card-head">
+                    <strong style="font-size:12px;">GitHub Account</strong>
+                    <span class="pg-badge ${draft.githubAccount ? 'success' : g.ghAuthenticated ? 'success' : 'warning'}">${draft.githubAccount ? 'Isolated ✓' : g.ghAuthenticated ? `@${escapeHtml(g.ghLogin || 'signed in')}` : 'Sign in needed'}</span>
+                  </div>
+                  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                    <select id="set-gh-account" class="pg-input mono" style="flex:1;min-width:120px;height:28px;font-size:11.5px;" title="Auto-saves for this workspace only — never changes global gh auth">
+                      <option value="">${g.ghAuthenticated ? `Default active gh (@${escapeHtml(g.ghLogin || 'auto')})` : 'No GitHub account signed in'}</option>
+                      ${Array.from(
+                        new Set([
+                          ...(g.ghAccounts || []).map((a) => a.login),
+                          ...(draft.githubAccount ? [draft.githubAccount] : []),
+                        ]),
                       )
-                      .join('')}
-                  </select>
-                </label>`
+                        .map(
+                          (login) =>
+                            `<option value="${escapeHtml(login)}" ${login === draft.githubAccount ? 'selected' : ''}>@${escapeHtml(login)}</option>`,
+                        )
+                        .join('')}
+                    </select>
+                    <button id="btn-gh-login-web" class="pg-btn" ${ghLoginInFlight ? 'disabled' : ''} type="button" title="Run gh auth login --web">${ghLoginInFlight ? 'Opening…' : '+ Add'}</button>
+                    ${
+                      draft.githubAccount
+                        ? `<button id="btn-gh-req-disconnect" class="pg-btn" type="button" title="Unpin from this workspace only — keeps gh login on your Mac">Disconnect (App)</button>`
+                        : ''
+                    }
+                    ${
+                      draft.githubAccount || g.ghLogin
+                        ? `<button id="btn-gh-req-remove" class="pg-btn" ${ghLogoutInFlight ? 'disabled' : ''} type="button" title="Sign this account out of gh on your machine">Remove (Mac)</button>`
+                        : ''
+                    }
+                    <button id="btn-gh-refresh-accounts" class="pg-btn" type="button" title="Refresh GitHub accounts">↻</button>
+                  </div>
+                  ${
+                    confirmDisconnectGhApp && draft.githubAccount
+                      ? `<div class="pg-confirm-box">
+                           <span>Unpin <strong>@${escapeHtml(draft.githubAccount)}</strong> from this workspace only? Your <code>gh</code> login stays signed in for other apps.</span>
+                           <div class="pg-actions-row">
+                             <button id="btn-gh-confirm-disconnect" class="pg-btn primary" type="button">Disconnect (App)</button>
+                             <button id="btn-gh-cancel-disconnect" class="pg-btn" type="button">Cancel</button>
+                           </div>
+                         </div>`
+                      : ''
+                  }
+                  ${
+                    confirmRemoveGhAccount && (draft.githubAccount || g.ghLogin)
+                      ? `<div class="pg-confirm-box">
+                           <span>Sign <strong>@${escapeHtml(draft.githubAccount || g.ghLogin)}</strong> out of <code>gh</code> on this machine? Other accounts stay signed in.</span>
+                           <div class="pg-actions-row">
+                             <button id="btn-gh-confirm-remove" class="pg-btn danger" type="button">Remove (Mac)</button>
+                             <button id="btn-gh-cancel-remove" class="pg-btn" type="button">Cancel</button>
+                           </div>
+                         </div>`
+                      : ''
+                  }
+                </div>`
               : ''
           }
-          <label class="pg-field-label" style="margin-bottom:4px;">Require GitHub Sync on Publish
-            <select id="set-gh-gate" class="pg-input" style="height:28px;font-size:11.5px;" title="Choose whether and when to require a clean, pushed GitHub branch while publishing">
-              <option value="off" ${(s.githubGate || 'off') === 'off' ? 'selected' : ''}>Optional (default)</option>
-              <option value="before_stage" ${s.githubGate === 'before_stage' ? 'selected' : ''}>Required before Deploy to Stage</option>
-              <option value="before_prod" ${s.githubGate === 'before_prod' ? 'selected' : ''}>Required before Production</option>
-            </select>
-          </label>
+          <details class="pg-details" style="margin-bottom:4px;">
+            <summary>PR Rules &amp; Sync Gate</summary>
+            <div class="pg-field-grid" style="padding-top:6px;">
+              <label class="pg-field-label">PR Template Path
+                <input id="set-pr-template" class="pg-input mono" type="text" style="height:28px;font-size:11.5px;" placeholder=".github/pull_request_template.md" value="${escapeHtml(s.github?.prTemplate || '')}" />
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--pg-text-secondary);cursor:pointer;">
+                <input id="set-conv-title" type="checkbox" ${s.github?.requireConventionalTitle ? 'checked' : ''} />
+                <span>Require strict lowercase Conventional Commit PR title</span>
+              </label>
+              <label class="pg-field-label">Push Env Flags (opt-in, KEY=VALUE)
+                <input id="set-gh-push-env" class="pg-input mono" type="text" style="height:28px;font-size:11.5px;" placeholder="MY_FLAG=1 OTHER=true" value="${escapeHtml(Object.entries(s.github?.pushEnv || {}).map(([k, v]) => `${k}=${v}`).join(' '))}" />
+              </label>
+              <label class="pg-field-label">Require GitHub Sync on Publish
+                <select id="set-gh-gate" class="pg-input" style="height:28px;font-size:11.5px;" title="Choose whether and when to require a clean, pushed GitHub branch while publishing">
+                  <option value="off" ${(s.githubGate || 'off') === 'off' ? 'selected' : ''}>Optional (default)</option>
+                  <option value="before_stage" ${s.githubGate === 'before_stage' ? 'selected' : ''}>Required before Deploy to Stage</option>
+                  <option value="before_prod" ${s.githubGate === 'before_prod' ? 'selected' : ''}>Required before Production</option>
+                </select>
+              </label>
+            </div>
+          </details>
           ${
             g.remoteUrl
               ? `
@@ -4679,6 +4686,7 @@ function renderSettingsDrawer() {
                 <button id="btn-gh-rebase-latest" class="pg-btn ${totalBehind > 0 ? 'primary' : ''}" ${isRunning || rebasingLatest ? 'disabled' : ''} type="button" title="Fetch and rebase onto latest remote commits (autostashes local edits)">
                   ${rebasingLatest ? 'Rebasing…' : totalBehind > 0 ? `↓ Pull & Rebase (${totalBehind})` : '↓ Pull / Rebase'}
                 </button>
+                <button id="btn-gh-clean-merged" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button" title="Safely delete only fully merged local branches (git branch -d)">Clean Merged</button>
                 ${
                   pendingSyncCount > 0
                     ? `<button id="btn-git-sync" class="pg-btn ${totalBehind === 0 ? 'primary' : ''}" ${isRunning ? 'disabled' : ''} type="button">${onDefaultBranchGh ? `↑ Push to ${escapeHtml(g.branch)}` : `↑ Push (${pendingSyncCount})`}</button>`
@@ -4743,6 +4751,26 @@ function renderSettingsDrawer() {
                     })()
                   : ''
               }
+              <div style="border-top:1px solid var(--pg-border);padding-top:10px;margin-top:4px;display:flex;flex-direction:column;gap:6px;">
+                <strong style="font-size:11.5px;">CI &amp; Keyless Cloud Setup</strong>
+                <div class="pg-actions-row" style="flex-wrap:wrap;gap:5px;">
+                  <button id="btn-scaffold-gh-kit" class="pg-btn" type="button">Add GitHub Metadata Kit</button>
+                  <button id="btn-scaffold-verify-skill" class="pg-btn" type="button">Create CI-Ready Skill</button>
+                  <button id="btn-preview-wif" class="pg-btn" type="button">Preview Keyless WIF Setup</button>
+                </div>
+                ${
+                  wifPlanPreview
+                    ? wifPlanPreview.ok
+                      ? `<div class="pg-pub-health-strip" style="flex-direction:column;align-items:flex-start;gap:5px;">
+                           <div style="font-size:11px;font-weight:600;">WIF Plan · ${escapeHtml(wifPlanPreview.repoSlug || '')} → ${escapeHtml(wifPlanPreview.projectId || '')}</div>
+                           <div class="pg-subtitle" style="font-size:10.5px;">Variables only: <code>${escapeHtml((wifPlanPreview.variablesOnly || []).join(', '))}</code></div>
+                           <pre class="pg-console-pre" style="max-height:140px;font-size:10px;width:100%;">${escapeHtml((wifPlanPreview.commands || []).join('\n'))}</pre>
+                           <div class="pg-subtitle" style="font-size:10.5px;">Optional app secrets (add names manually in GitHub Settings — never paste values in chat): ${(wifPlanPreview.optionalSecretNamesChecklist || []).map((x) => `<code>${escapeHtml(x.split(' ')[0])}</code>`).join(', ')}</div>
+                         </div>`
+                      : `<div class="pg-subtitle" style="color:var(--pg-warning,#f59e0b);font-size:11px;">${escapeHtml(wifPlanPreview.error || 'Provide repository & GCP Project ID first.')}</div>`
+                    : ''
+                }
+              </div>
               ${
                 confirmPushMainSettings && onDefaultBranchGh
                   ? `<div class="pg-confirm-box" role="alertdialog" aria-label="Confirm direct push to protected branch">
@@ -4867,6 +4895,30 @@ function renderSettingsDrawer() {
       }
       void triggerStep('git_sync', false, '');
     });
+    document.getElementById('btn-scaffold-gh-kit')?.addEventListener('click', async () => {
+      const res = await callAppTool('app_scaffold_github_kit', {});
+      const out = res.structuredContent as { created?: string[]; skipped?: string[] } | undefined;
+      showToast(
+        out
+          ? `Metadata Kit: created ${out.created?.length || 0}, skipped ${out.skipped?.length || 0} existing.`
+          : 'GitHub Metadata Kit checked.',
+      );
+    });
+    document.getElementById('btn-scaffold-verify-skill')?.addEventListener('click', async () => {
+      const res = await callAppTool('app_scaffold_verify_skill', {});
+      const out = res.structuredContent as { status?: string; path?: string } | undefined;
+      showToast(
+        out?.status === 'created'
+          ? `Created ${out.path}`
+          : 'verify-ready skill already exists (never overwritten).',
+      );
+    });
+    document.getElementById('btn-preview-wif')?.addEventListener('click', async () => {
+      const res = await callAppTool('app_preview_wif_setup', {});
+      wifPlanPreview = (res.structuredContent || { ok: false, error: 'Could not build WIF plan.' }) as typeof wifPlanPreview;
+      renderSettingsDrawer();
+    });
+
     document.getElementById('gh-pr-options-details')?.addEventListener('toggle', async (ev) => {
       const det = ev.currentTarget as HTMLDetailsElement | null;
       const wsKey = snapshot?.workspace || '';
@@ -4947,6 +4999,39 @@ function renderSettingsDrawer() {
         showToast(prRes?.error || 'Could not create Pull Request.');
       }
     });
+    document.getElementById('set-pr-template')?.addEventListener('change', async (ev) => {
+      const prTemplate = (ev.currentTarget as HTMLInputElement).value.trim();
+      const res = await callAppTool('app_save_settings', { github: { prTemplate } });
+      if (res.structuredContent) applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+      showToast('Saved PR template path.');
+    });
+    document.getElementById('set-conv-title')?.addEventListener('change', async (ev) => {
+      const requireConventionalTitle = Boolean((ev.currentTarget as HTMLInputElement).checked);
+      const res = await callAppTool('app_save_settings', { github: { requireConventionalTitle } });
+      if (res.structuredContent) applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+      showToast(
+        requireConventionalTitle
+          ? 'Conventional Commit PR titles required.'
+          : 'Conventional Commit PR title check optional.',
+      );
+    });
+    document.getElementById('set-gh-push-env')?.addEventListener('change', async (ev) => {
+      const raw = (ev.currentTarget as HTMLInputElement).value.trim();
+      const pushEnv: Record<string, string> = {};
+      if (raw) {
+        for (const token of raw.split(/[\s,]+/)) {
+          const eq = token.indexOf('=');
+          if (eq <= 0) continue;
+          const k = token.slice(0, eq).trim();
+          const v = token.slice(eq + 1);
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) pushEnv[k] = v;
+        }
+      }
+      const res = await callAppTool('app_save_settings', { github: { pushEnv } });
+      if (res.structuredContent) applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+      const count = Object.keys(pushEnv).length;
+      showToast(count > 0 ? `Saved ${count} push env flag(s) (child process only).` : 'Cleared push env flags.');
+    });
     const ghGateSel = document.getElementById('set-gh-gate') as HTMLSelectElement | null;
     ghGateSel?.addEventListener('change', async () => {
       const targetGate = ghGateSel.value as 'off' | 'before_stage' | 'before_prod';
@@ -4962,6 +5047,75 @@ function renderSettingsDrawer() {
             ? 'GitHub sync is now required before Production.'
             : 'GitHub sync is now optional during Publish.',
       );
+    });
+
+    document.getElementById('btn-gh-clean-merged')?.addEventListener('click', async () => {
+      const res = await callAppTool('app_clean_merged_branches', {});
+      const data = res.structuredContent as (PipeGravitySnapshot & { cleanupResult?: { deletedBranches: string[]; unmergedBranches: string[] } }) | undefined;
+      if (data) applySnapshot(data);
+      const cr = data?.cleanupResult;
+      const unmerged = cr?.unmergedBranches?.length ? ` Kept unmerged: ${cr.unmergedBranches.join(', ')}.` : '';
+      showToast(`Deleted merged: ${cr?.deletedBranches?.join(', ') || 'none'}.${unmerged}`);
+    });
+    document.getElementById('btn-gh-login-web')?.addEventListener('click', async () => {
+      ghLoginInFlight = true;
+      renderSettingsDrawer();
+      const res = await callAppTool('app_github_login_web', {});
+      ghLoginInFlight = false;
+      renderSettingsDrawer();
+      showToast(res.isError ? 'Could not launch gh auth login --web.' : 'Opened browser login — click ↻ when finished.');
+    });
+    document.getElementById('btn-gh-req-disconnect')?.addEventListener('click', () => {
+      confirmDisconnectGhApp = true;
+      confirmRemoveGhAccount = false;
+      renderSettingsDrawer();
+    });
+    document.getElementById('btn-gh-cancel-disconnect')?.addEventListener('click', () => {
+      confirmDisconnectGhApp = false;
+      renderSettingsDrawer();
+    });
+    document.getElementById('btn-gh-confirm-disconnect')?.addEventListener('click', async () => {
+      confirmDisconnectGhApp = false;
+      const res = await callAppTool('app_save_settings', { githubAccount: '', github: { account: '' } });
+      if (res.structuredContent) {
+        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+        ensureSettingsDraft(true);
+      }
+      renderSettingsDrawer();
+      showToast('Unpinned GitHub account from this workspace (Mac login untouched).');
+    });
+    document.getElementById('btn-gh-req-remove')?.addEventListener('click', () => {
+      confirmRemoveGhAccount = true;
+      confirmDisconnectGhApp = false;
+      renderSettingsDrawer();
+    });
+    document.getElementById('btn-gh-cancel-remove')?.addEventListener('click', () => {
+      confirmRemoveGhAccount = false;
+      renderSettingsDrawer();
+    });
+    document.getElementById('btn-gh-confirm-remove')?.addEventListener('click', async () => {
+      const target = (draft.githubAccount || g.ghLogin || '').trim();
+      confirmRemoveGhAccount = false;
+      if (!target) return;
+      ghLogoutInFlight = true;
+      renderSettingsDrawer();
+      const res = await callAppTool('app_logout_github_account', { login: target });
+      ghLogoutInFlight = false;
+      if (res.structuredContent) {
+        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+        ensureSettingsDraft(true);
+      }
+      renderSettingsDrawer();
+      showToast(res.isError ? `Could not remove @${target}.` : `Removed @${target} from gh on this Mac.`);
+    });
+    document.getElementById('btn-gh-refresh-accounts')?.addEventListener('click', async () => {
+      const res = await callAppTool('app_get_status', {});
+      if (res.structuredContent) {
+        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+        ensureSettingsDraft(true);
+      }
+      renderSettingsDrawer();
+      showToast('Refreshed GitHub accounts.');
     });
 
     const ghAcctSel = document.getElementById('set-gh-account') as HTMLSelectElement | null;
@@ -5108,198 +5262,7 @@ function renderSettingsDrawer() {
   }
 
   /* ---------------- SCOPE 3: QUALITY (Feature Roadmap & Automated App Health Checks) ---------------- */
-  if (settingsScope === 'quality') {
-    const { gates, ecosystem } = s;
-    const primaryVerifyStep = gates.fullVerify ? 'full_verify' : gates.fastCheck ? 'fast_check' : '';
-    const showSeparateLint = Boolean(gates.fastCheck && gates.fullVerify && gates.fastCheck !== gates.fullVerify);
-    const showCheckRun =
-      Boolean(run) &&
-      (run?.step === 'fast_check' ||
-        run?.step === 'full_verify' ||
-        run?.step === 'e2e_test' ||
-        run?.step === 'stage_e2e') &&
-      (run.status === 'running' || run.runId !== dismissedRunConsoleId);
-
-    body.innerHTML = `
-      ${
-        s.prettier?.hasPrettier && !s.prettier.hasFormatOnSave
-          ? `<div class="pg-pub-preview-gate" role="status" style="padding:8px 10px;gap:5px;">
-               <div style="font-size:11.5px;font-weight:600;color:var(--pg-warning);">Tip: Enable Format on Save (Prettier)</div>
-               <div class="pg-subtitle" style="font-size:11px;">Saves time by auto-formatting files in VS Code / Antigravity so <code>format:check</code> never fails unexpectedly.</div>
-               <button id="btn-enable-format-save" class="pg-btn" style="align-self:flex-start;height:24px;padding:0 8px;font-size:11px;" type="button">Enable Format on Save</button>
-             </div>`
-          : ''
-      }
-      <div class="pg-subcard">
-        <div class="pg-card-head">
-          <strong style="font-size:12.5px;">Project Instructions (Antigravity)</strong>
-          <span class="pg-badge ${agentCtx.initialized ? 'success' : ''}">
-            ${
-              agentCtx.initialized
-                ? `${agentCtx.totalFiles} file${agentCtx.totalFiles === 1 ? '' : 's'}`
-                : 'Not set'
-            }
-          </span>
-        </div>
-        ${
-          agentCtx.initialized
-            ? `<div class="pg-subtitle">Antigravity automatically reads these workspace rules and skills on every turn.</div>
-               <div class="pg-actions-row" style="gap:6px;flex-wrap:wrap;">
-                 ${
-                   agentCtx.hasAgentsMd && agentCtx.agentsMdUri
-                     ? `<button class="pg-file-chip" data-file-uri="${escapeHtml(agentCtx.agentsMdUri)}" type="button" title="Open AGENTS.md in editor">AGENTS.md ↗</button>`
-                     : ''
-                 }
-                 ${
-                   agentCtx.hasGeminiMd && agentCtx.geminiMdUri
-                     ? `<button class="pg-file-chip" data-file-uri="${escapeHtml(agentCtx.geminiMdUri)}" type="button" title="Open GEMINI.md in editor">GEMINI.md ↗</button>`
-                     : ''
-                 }
-                 ${
-                   agentCtx.hasHooks && agentCtx.hooksUri
-                     ? `<button class="pg-file-chip" data-file-uri="${escapeHtml(agentCtx.hooksUri)}" type="button" title="Open ${escapeHtml(agentCtx.hooksRelPath)} in editor">hooks.json ↗</button>`
-                     : ''
-                 }
-               </div>`
-            : `<div class="pg-subtitle">Add an <code>AGENTS.md</code> file so Antigravity remembers your app's purpose, stack, and conventions automatically.</div>`
-        }
-        ${
-          agentCtx.rules.length > 0
-            ? `<details class="pg-details" open style="margin-top:2px;">
-                 <summary>Workspace Rules (${agentCtx.rules.length})</summary>
-                 <div class="pg-actions-row" style="margin-top:6px;gap:6px;flex-wrap:wrap;">
-                   ${agentCtx.rules
-                     .map(
-                       (r) =>
-                         `<button class="pg-file-chip" data-file-uri="${escapeHtml(r.fileUri)}" type="button" title="${escapeHtml(r.relPath)}">${escapeHtml(r.title)} ↗</button>`,
-                     )
-                     .join('')}
-                 </div>
-               </details>`
-            : ''
-        }
-        ${
-          agentCtx.skills.length > 0
-            ? `<details class="pg-details" style="margin-top:2px;">
-                 <summary>Workspace Skills (${agentCtx.skills.length})</summary>
-                 <div class="pg-actions-row" style="margin-top:6px;gap:6px;flex-wrap:wrap;">
-                   ${agentCtx.skills
-                     .map(
-                       (sk) =>
-                         `<button class="pg-file-chip" data-file-uri="${escapeHtml(sk.fileUri)}" type="button" title="${escapeHtml(sk.relPath)}">${escapeHtml(sk.title)} ↗</button>`,
-                     )
-                     .join('')}
-                 </div>
-               </details>`
-            : ''
-        }
-        <div class="pg-actions-row">
-          ${
-            !agentCtx.hasAgentsMd && allowMsg
-              ? `<button id="btn-create-agents-md" class="pg-btn primary" type="button">${ICONS.sparkles} Create AGENTS.md</button>`
-              : ''
-          }
-          ${allowMsg ? `<button id="btn-plan-feature" class="pg-btn" type="button">${ICONS.sparkles} Plan Next Feature</button>` : ''}
-        </div>
-      </div>
-
-      <div class="pg-subcard">
-        <div class="pg-card-head">
-          <strong style="font-size:12.5px;">App Health &amp; Browser Tests</strong>
-          <div class="pg-actions-row">
-            ${ecosystem.linters.map((l) => `<span class="pg-badge">${escapeHtml(l)}</span>`).join('')}
-            ${ecosystem.playwright.configured ? `<span class="pg-badge">Playwright</span>` : ''}
-          </div>
-        </div>
-        <div class="pg-subtitle">Verify your code builds cleanly and test real user clicks in a headless browser before publishing.</div>
-        <div class="pg-actions-row">
-          ${primaryVerifyStep ? `<button class="pg-btn primary" data-run-step="${primaryVerifyStep}" ${isRunning ? 'disabled' : ''} type="button">${ICONS.check} Check App Health</button>` : ''}
-          ${showSeparateLint ? `<button class="pg-btn" data-run-step="fast_check" ${isRunning ? 'disabled' : ''} type="button">Quick Lint</button>` : ''}
-          ${
-            gates.e2eTest
-              ? `<button class="pg-btn" data-run-step="e2e_test" ${isRunning ? 'disabled' : ''} type="button">${ICONS.play} Browser Test</button>`
-              : allowMsg
-                ? `<button id="btn-add-playwright" class="pg-btn" type="button">${ICONS.sparkles} Add Browser Test</button>`
-                : ''
-          }
-          ${ecosystem.playwright.reportUri ? `<button class="pg-file-chip" data-file-uri="${escapeHtml(ecosystem.playwright.reportUri)}" type="button">Report</button>` : ''}
-        </div>
-        <div class="pg-actions-row">
-          ${renderStepPill('Lint', snapshot.steps.fast_check)}
-          ${renderStepPill('Health', snapshot.steps.full_verify)}
-          ${renderStepPill('Browser', snapshot.steps.e2e_test)}
-        </div>
-        ${showCheckRun && run ? renderRunConsoleBlock(run) : ''}
-      </div>
-
-      <details class="pg-details">
-        <summary>Custom Check Commands (Advanced)</summary>
-        <div class="pg-field-grid">
-          <label class="pg-field-label">Quick Lint &amp; Typecheck
-            <input id="set-g-fast" class="pg-input mono" type="text" placeholder="npm run lint" value="${escapeHtml(draft.fastCheck)}" />
-          </label>
-          <label class="pg-field-label">Full Verify &amp; Build
-            <input id="set-g-verify" class="pg-input mono" type="text" placeholder="npm test && npm run build" value="${escapeHtml(draft.fullVerify)}" />
-          </label>
-          <label class="pg-field-label">Playwright E2E (Local)
-            <input id="set-g-e2e-local" class="pg-input mono" type="text" placeholder="npx playwright test" value="${escapeHtml(draft.e2eTest)}" />
-          </label>
-          <label class="pg-field-label">Playwright E2E (Preview)
-            <input id="set-g-e2e" class="pg-input mono" type="text" placeholder="npx playwright test" value="${escapeHtml(draft.stageE2e)}" />
-          </label>
-        </div>
-        <div class="pg-actions-row" style="margin-top:8px;">
-          <button id="btn-save-settings" class="pg-btn primary" type="button">Save Commands</button>
-        </div>
-      </details>
-    `;
-
-    if (showCheckRun && run) bindRunConsoleListeners(body);
-
-    body.querySelectorAll('[data-file-uri]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const u = (btn as HTMLElement).dataset.fileUri || '';
-        if (u) void openWorkspaceFile(u);
-      });
-    });
-    body.querySelectorAll('[data-run-step]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const st = (btn as HTMLElement).dataset.runStep || '';
-        if (st) void triggerStep(st, false);
-      });
-    });
-    document.getElementById('btn-enable-format-save')?.addEventListener('click', async () => {
-      const res = await callAppTool('app_enable_format_on_save');
-      if (res.structuredContent) {
-        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
-        showToast('Enabled Format on Save in .vscode/settings.json!');
-      }
-    });
-    document.getElementById('btn-create-agents-md')?.addEventListener('click', () => {
-      void sendPromptToAgent(
-        `Please create a clean \`AGENTS.md\` in \`${snapshot?.workspace || ''}\` documenting Purpose, Tech Stack, Live Preview rules, and Engineering Conventions based on the current repository.`,
-        'Asked agent to create AGENTS.md.',
-      );
-    });
-    document.getElementById('btn-plan-feature')?.addEventListener('click', () => {
-      void sendPromptToAgent(
-        `Please help me plan the next feature for \`${snapshot?.workspace || ''}\`. First read \`AGENTS.md\` (if present), ask any clarifying questions, and propose a step-by-step implementation plan before editing code.`,
-        'Started feature planning in chat.',
-      );
-    });
-    document.getElementById('btn-add-playwright')?.addEventListener('click', () => {
-      void sendPromptToAgent(
-        `Please set up Playwright (\`@playwright/test\`) in \`${snapshot?.workspace || ''}\` with a fast smoke test.`,
-        'Asked agent to add Playwright E2E test.',
-      );
-    });
-
-    document.getElementById('btn-save-app-name')?.addEventListener('click', () => void saveSettings(false));
-    document.getElementById('btn-save-settings')?.addEventListener('click', () => void saveSettings(false));
-    return;
-  }
-
-  /* ---------------- SCOPE 4: HOSTING (Provider-First Setup, Live URLs & Workspace Google Cloud) ---------------- */
+  /* ---------------- SCOPE 3: CLOUD / KEYLESS WIF (Provider-First Setup, Live URLs & Workspace Google Cloud) ---------------- */
   if (settingsScope === 'hosting') {
     const activeProvider: 'firebase' | 'cloudrun' | 'custom' =
       selectedHostingProvider !== null
@@ -5407,9 +5370,53 @@ function renderSettingsDrawer() {
       /gcloud\s+run\s+deploy\b[^\n]*--source\b/i.test(`${draft.deployStage || ''}\n${draft.deployProd || ''}`);
     const showGcloudIgnoreHint = usesCloudRunSource && s.hasGcloudIgnore === false;
 
+    const cloudConn = resolveCloudConnectionState({
+      account: draft.gcpAccount || s.cloud?.gcpAccount || '',
+      projectId: draft.gcpProjectId || s.cloud?.gcpProjectId || '',
+      region: draft.gcpRegion || s.cloud?.gcpRegion || '',
+      stageService: draft.stageService || s.cloud?.stageService || '',
+      prodService: draft.prodService || s.cloud?.prodService || '',
+      stageWorkflow: s.workflows?.stage?.file || '',
+      prodWorkflow: s.workflows?.prod?.file || '',
+    });
+
     body.innerHTML = `
       ${
-        showGcloudIgnoreHint
+        cloudConn.state === 'connected'
+          ? `<div class="pg-subcard" data-cloud-readonly="1">
+               <div class="pg-card-head">
+                 <strong style="font-size:12.5px;">Google Cloud (Connected)</strong>
+                 <span class="pg-badge success">Read-Only</span>
+               </div>
+               <div class="pg-subtitle" style="font-size:11px;">Locked so nothing changes by accident. Disconnect to switch account, project, region, or services.</div>
+               <div class="pg-field-grid">
+                 ${cloudConn.account ? `<label class="pg-field-label">Account<input class="pg-input mono" type="text" readonly value="${escapeHtml(cloudConn.account)}" /></label>` : ''}
+                 ${cloudConn.projectId ? `<label class="pg-field-label">Project<input class="pg-input mono" type="text" readonly value="${escapeHtml(cloudConn.projectId)}" /></label>` : ''}
+                 ${cloudConn.region ? `<label class="pg-field-label">Region<input class="pg-input mono" type="text" readonly value="${escapeHtml(cloudConn.region)}" /></label>` : ''}
+                 ${cloudConn.stageService || cloudConn.stageWorkflow ? `<label class="pg-field-label">Staging<input class="pg-input mono" type="text" readonly value="${escapeHtml(cloudConn.stageService || cloudConn.stageWorkflow)}" /></label>` : ''}
+                 ${cloudConn.prodService || cloudConn.prodWorkflow ? `<label class="pg-field-label">Production<input class="pg-input mono" type="text" readonly value="${escapeHtml(cloudConn.prodService || cloudConn.prodWorkflow)}" /></label>` : ''}
+               </div>
+               <div class="pg-actions-row">
+                 <button id="btn-cloud-readonly-disconnect" class="pg-btn" type="button">Disconnect</button>
+                 ${draft.prodUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(draft.prodUrl)}" type="button">Open Production ↗</button>` : ''}
+                 ${draft.stageUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(draft.stageUrl)}" type="button">Open Staging ↗</button>` : ''}
+               </div>
+             </div>`
+          : ''
+      }
+      <details class="pg-details">
+        <summary>Advanced: GitHub Actions Deploy Workflows</summary>
+        <div class="pg-field-grid" style="padding-top:6px;">
+          <label class="pg-field-label">Staging Workflow File
+            <input id="set-wf-stage" class="pg-input mono" type="text" placeholder="deploy-stage.yml" value="${escapeHtml(s.workflows?.stage?.file || '')}" />
+          </label>
+          <label class="pg-field-label">Production Workflow File
+            <input id="set-wf-prod" class="pg-input mono" type="text" placeholder="deploy-prod.yml" value="${escapeHtml(s.workflows?.prod?.file || '')}" />
+          </label>
+        </div>
+      </details>
+      ${
+        cloudConn.state !== 'connected' && showGcloudIgnoreHint
           ? `<div class="pg-pub-preview-gate" role="status" style="padding:8px 10px;gap:5px;">
                <div style="font-size:11.5px;font-weight:600;color:var(--pg-warning);">Tip: Add a <code>.gcloudignore</code> file</div>
                <div class="pg-subtitle" style="font-size:11px;">Cloud Run <code>--source .</code> uploads are faster and smaller when <code>.git</code>, <code>test-results</code>, <code>playwright-report</code>, and caches are excluded.</div>
@@ -5418,7 +5425,7 @@ function renderSettingsDrawer() {
           : ''
       }
       ${
-        draft.prodUrl || draft.stageUrl || draft.prodService || draft.stageService
+        cloudConn.state !== 'connected' && (draft.prodUrl || draft.stageUrl || draft.prodService || draft.stageService)
           ? `
         <div class="pg-subcard">
           <div class="pg-card-head">
@@ -5488,7 +5495,7 @@ function renderSettingsDrawer() {
           : ''
       }
 
-      <div class="pg-subcard">
+      ${cloudConn.state === 'connected' ? '' : `<div class="pg-subcard">
         <div class="pg-card-head">
           <strong style="font-size:12.5px;">Hosting Provider</strong>
           ${
@@ -5583,8 +5590,8 @@ function renderSettingsDrawer() {
                   </button>
                   ${
                     !cloudLoginInFlight && draft.gcpAccount
-                      ? `<button id="btn-cloud-req-disconnect" class="pg-btn" type="button" title="Disconnect Google Cloud from this app only (keeps your gcloud sign-in)">Disconnect</button>
-                         <button id="btn-cloud-req-revoke" class="pg-btn" ${cloudRevokeInFlight ? 'disabled' : ''} type="button" title="Sign this Google account out of gcloud on your entire machine">Revoke</button>`
+                      ? `<button id="btn-cloud-req-disconnect" class="pg-btn" type="button" title="Disconnect Google Cloud from this app only (keeps your gcloud sign-in)">Disconnect (App)</button>
+                         <button id="btn-cloud-req-revoke" class="pg-btn" ${cloudRevokeInFlight ? 'disabled' : ''} type="button" title="Sign this Google account out of gcloud on your entire machine">Remove (Mac)</button>`
                       : ''
                   }
                   <button id="btn-cloud-refresh-accounts" class="pg-btn" ${cloudAccountsLoading ? 'disabled' : ''} type="button" title="Refresh signed-in accounts">↻</button>
@@ -6060,7 +6067,7 @@ function renderSettingsDrawer() {
             }
           </div>`
         }
-      </div>
+      </div>`}
     `;
 
     body.querySelectorAll('[data-hosting-provider]').forEach((btn) => {
@@ -6076,6 +6083,27 @@ function renderSettingsDrawer() {
       });
     });
 
+    document.getElementById('set-wf-stage')?.addEventListener('change', async (ev) => {
+      const file = (ev.currentTarget as HTMLInputElement).value.trim();
+      const res = await callAppTool('app_save_settings', { workflows: { stage: { file } } });
+      if (res.structuredContent) applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+      showToast(file ? `Staging workflow set to ${file}.` : 'Cleared Staging workflow.');
+    });
+    document.getElementById('btn-cloud-readonly-disconnect')?.addEventListener('click', async () => {
+      const res = await callAppTool('app_save_settings', buildWorkspaceDisconnectPatch('cloud'));
+      if (res.structuredContent) {
+        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+        ensureSettingsDraft(true);
+      }
+      renderSettingsDrawer();
+      showToast('Disconnected Google Cloud from this workspace (global gcloud unchanged).');
+    });
+    document.getElementById('set-wf-prod')?.addEventListener('change', async (ev) => {
+      const file = (ev.currentTarget as HTMLInputElement).value.trim();
+      const res = await callAppTool('app_save_settings', { workflows: { prod: { file, requireConfirm: true } } });
+      if (res.structuredContent) applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+      showToast(file ? `Production workflow set to ${file}.` : 'Cleared Production workflow.');
+    });
     document.getElementById('btn-create-gcloudignore')?.addEventListener('click', async () => {
       const res = await callAppTool('app_create_gcloudignore');
       if (res.structuredContent) {
@@ -6916,6 +6944,16 @@ function resetPreviewStateForWorkspaceSwitch(nextWs: string) {
   cloudAuthError = '';
   cloudResourcesError = '';
   cloudReauthRequired = false;
+  // Clear all pending publish/deploy confirmations and cached CI state on workspace switch
+  wfProdConfirm.cancel();
+  pendingProdAction = null;
+  pendingProdWorkspace = '';
+  pendingPrAction = null;
+  pendingPrWorkspace = '';
+  pendingPrTitleDraft = '';
+  ciStatusCache = null;
+  workflowPreflightCache = null;
+  prePushHookError = '';
   renderErrorsUI();
 }
 
@@ -7168,14 +7206,6 @@ function setupDomListeners() {
   $('btn-open-history').addEventListener('click', () =>
     openDrawer(activeDrawer === 'history' ? null : 'history'),
   );
-  document.getElementById('btn-open-github')?.addEventListener('click', () => {
-    setPublishPopoverOpen(false);
-    if (activeDrawer === 'settings' && settingsScope === 'github') {
-      openDrawer(null);
-    } else {
-      openDrawer('settings', 'github');
-    }
-  });
   $('btn-open-settings').addEventListener('click', () =>
     openDrawer(activeDrawer === 'settings' ? null : 'settings'),
   );

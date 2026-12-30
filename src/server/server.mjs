@@ -56,6 +56,7 @@ import {
 } from './diagnostics.mjs';
 import { initEnvFromExample, runEnvDoctor } from './env-doctor.mjs';
 import {
+  cleanMergedLocalBranches,
   cloneGitRepository,
   createBranchAndDraftPr,
   createPullRequest,
@@ -66,15 +67,31 @@ import {
   initGitRepository,
   listCheckpoints,
   listPrMetadata,
+  logoutGithubAccount,
   manageBranch,
   manageGitRemote,
+  mergeAndCleanupPr,
   readGitSnapshot,
+  resolveGhAccountEnvStrict,
+  resolveGhBin,
   restoreCheckpoint,
   saveCheckpoint,
+  startGithubWebLogin,
   syncWorkspaceGithubNoreplyEmail,
 } from './git-ops.mjs';
 import { inspectAgentContext, scaffoldAgentContextWorkspace } from './agent-context.mjs';
 import {
+  buildWifBootstrapPlan,
+  evaluateWorkflowDispatchGate,
+  evaluateWorkflowPreflight,
+  isStageRunValidForHead,
+  parseGhCiStatus,
+  parseWorkflowRequiredEnv,
+  scaffoldGithubMetadataKit,
+  scaffoldVerifyReadySkill,
+} from './ci-scaffold.mjs';
+import {
+  buildChildEnv,
   buildPreviewCommandForPort,
   fileUriToPath,
   findWorkspacePreviewPort,
@@ -1169,6 +1186,153 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
+    name: 'app_scaffold_github_kit',
+    title: 'Add GitHub Metadata Kit',
+    description: 'Idempotently scaffold missing PR template, issue templates, labels.yml, CODEOWNERS, and PR workflows (never overwrites existing files).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        login: { type: 'string' },
+        overwrite: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_scaffold_verify_skill',
+    title: 'Create CI-Ready Skill',
+    description: 'Idempotently scaffold .agents/skills/verify-ready/SKILL.md tailored to the detected workspace stack (never overwrites existing files).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        overwrite: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_preview_wif_setup',
+    title: 'Preview Keyless WIF Setup',
+    description: 'Generate a least-privilege, repo-scoped Google Cloud Workload Identity Federation (WIF) setup plan writing GitHub Actions Variables only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        repoSlug: { type: 'string' },
+        gcpProjectId: { type: 'string' },
+        gcpRegion: { type: 'string' },
+        gcpAccount: { type: 'string' },
+        poolId: { type: 'string' },
+        providerId: { type: 'string' },
+        serviceAccountName: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_ci_status',
+    title: 'Get GitHub CI & Staging Run Status',
+    description: 'Fail-closed check of PR CI checks and latest Staging/Production workflow runs bound to HEAD commit SHA.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_dispatch_workflow',
+    title: 'Dispatch GitHub Deploy Workflow',
+    description: 'Dispatch configured Staging or Production GitHub Actions workflow via `gh workflow run` using the configured ref only (enforces full 40-char SHA, green CI, preflight, confirmProd: true, and expectedSha for Production).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        target: { type: 'string', enum: ['stage', 'prod'] },
+        confirmProd: { type: 'boolean' },
+        expectedSha: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_merge_and_cleanup_pr',
+    title: 'Merge PR & Safely Clean Up Merged Branches',
+    description: 'Merges PR with --squash --delete-branch, switches back to baseBranch, runs git pull --ff-only & git fetch --prune, and deletes ONLY fully merged local branches (-d).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        prNumber: { type: 'string' },
+        skipMerge: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_github_login_web',
+    title: 'Add GitHub Account (Browser)',
+    description: 'Launches `gh auth login --web` non-blockingly to add or re-authenticate a GitHub account.',
+    inputSchema: {
+      type: 'object',
+      properties: { workspacePath: { type: 'string' } },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_logout_github_account',
+    title: 'Remove GitHub Account From Machine',
+    description: 'Signs a single GitHub account out of `gh` on this machine via `--user <login>` (never touches other accounts).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        login: { type: 'string' },
+      },
+      required: ['login'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_clean_merged_branches',
+    title: 'Clean Merged Local Branches',
+    description: 'Safely deletes ONLY fully merged non-protected local branches (`git branch -d`). Never force-deletes unmerged branches.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        baseBranch: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_check_workflow_preflight',
+    title: 'Check GitHub Actions Variables & Secrets (Names Only)',
+    description: 'Checks that required vars.* and secrets.* referenced by a workflow exist via gh variable/secret list (names only — never values).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        target: { type: 'string', enum: ['stage', 'prod'] },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
     name: 'app_list_checkpoints',
     title: 'List Git Checkpoints',
     description: 'List recent git commits and modified files for 1-click file open or restore.',
@@ -1254,6 +1418,40 @@ const TOOLS = [
         baseBranch: { type: 'string' },
         githubAccount: { type: 'string' },
         githubGate: { type: 'string', enum: ['off', 'before_stage', 'before_prod'] },
+        github: {
+          type: 'object',
+          properties: {
+            account: { type: 'string' },
+            baseBranch: { type: 'string' },
+            prTemplate: { type: 'string' },
+            requireConventionalTitle: { type: 'boolean' },
+            pushEnv: { type: 'object', additionalProperties: { type: 'string' } },
+          },
+          additionalProperties: false,
+        },
+        workflows: {
+          type: 'object',
+          properties: {
+            stage: {
+              type: 'object',
+              properties: {
+                file: { type: 'string' },
+                ref: { type: 'string' },
+              },
+              additionalProperties: false,
+            },
+            prod: {
+              type: 'object',
+              properties: {
+                file: { type: 'string' },
+                ref: { type: 'string' },
+                requireConfirm: { type: 'boolean' },
+              },
+              additionalProperties: false,
+            },
+          },
+          additionalProperties: false,
+        },
         stageUrl: { type: 'string' },
         prodUrl: { type: 'string' },
         cloud: CLOUD_CONFIG_SCHEMA,
@@ -1992,6 +2190,48 @@ async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {
     ...(args.githubAccount !== undefined
       ? { githubAccount: String(args.githubAccount).trim() }
       : {}),
+    ...(args.github !== undefined && typeof args.github === 'object' && args.github !== null
+      ? {
+          github: {
+            ...(prev.github || {}),
+            ...(args.github.account !== undefined ? { account: String(args.github.account).trim() } : {}),
+            ...(args.github.baseBranch !== undefined ? { baseBranch: String(args.github.baseBranch).trim() } : {}),
+            ...(args.github.prTemplate !== undefined ? { prTemplate: String(args.github.prTemplate).trim() } : {}),
+            ...(typeof args.github.requireConventionalTitle === 'boolean'
+              ? { requireConventionalTitle: args.github.requireConventionalTitle }
+              : {}),
+            ...(args.github.pushEnv !== undefined && typeof args.github.pushEnv === 'object' && args.github.pushEnv !== null && !Array.isArray(args.github.pushEnv)
+              ? { pushEnv: args.github.pushEnv }
+              : {}),
+          },
+        }
+      : {}),
+    ...(args.workflows !== undefined && typeof args.workflows === 'object' && args.workflows !== null
+      ? {
+          workflows: {
+            ...(prev.workflows || {}),
+            ...(args.workflows.stage !== undefined
+              ? {
+                  stage: {
+                    ...(prev.workflows?.stage || {}),
+                    file: String(args.workflows.stage?.file || '').trim(),
+                    ref: String(args.workflows.stage?.ref || '').trim(),
+                  },
+                }
+              : {}),
+            ...(args.workflows.prod !== undefined
+              ? {
+                  prod: {
+                    ...(prev.workflows?.prod || {}),
+                    file: String(args.workflows.prod?.file || '').trim(),
+                    ref: String(args.workflows.prod?.ref || '').trim(),
+                    requireConfirm: true,
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
     ...(args.githubGate !== undefined
       ? {
           githubGate:
@@ -2197,6 +2437,7 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
       {
         signal: abortController.signal,
         githubAccount: stack.githubAccount || '',
+        pushEnv: stack.github?.pushEnv || null,
         onChild: (child) => {
           session.activeChild = child;
         },
@@ -2687,7 +2928,7 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
 const workspaceStampCache = new Map();
 
 const EPHEMERAL_STAMP_PATH_RE =
-  /^(?:test-results|playwright-report|blob-report|coverage|\.pipegravity)(?:\/|$)|\.log$/i;
+  /(?:^|\/)(?:test-results|playwright-report|blob-report|coverage|\.vitest|tmp|\.pipegravity)(?:\/|$)|(?:^|\/)\.last-run\.json$|\.log$/i;
 
 function computeWorkspaceStamp(ws, { force = false } = {}) {
   const now = Date.now();
@@ -2706,19 +2947,26 @@ function computeWorkspaceStamp(ws, { force = false } = {}) {
       workspaceStampCache.set(ws, { ts: now, stamp: '' });
       return '';
     }
-    const statusRaw = execFileSync('git', ['status', '--porcelain'], {
+    const statusRaw = execFileSync('git', ['status', '--porcelain=v1', '-z'], {
       cwd: ws,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 4000,
       maxBuffer: 16 * 1024 * 1024,
     });
-    const lines = statusRaw.split(/\r?\n/).filter(Boolean);
+    const tokens = statusRaw.split('\0');
     const hash = crypto.createHash('sha256').update(head).update('\n');
-    for (const line of lines) {
-      const rel = line.slice(3).replace(/^"|"$/g, '').split(' -> ').pop() || '';
+    for (let i = 0; i < tokens.length; i += 1) {
+      const entry = tokens[i];
+      if (!entry || entry.length < 4) continue;
+      const xy = entry.slice(0, 2);
+      const rel = entry.slice(3).replace(/^\.\//, '').replace(/\\/g, '/');
+      if (xy[0] === 'R' || xy[0] === 'C') {
+        // Skip the paired source path token for rename/copy entries in `-z` format
+        i += 1;
+      }
       if (rel && EPHEMERAL_STAMP_PATH_RE.test(rel)) continue;
-      hash.update(line).update('\n');
+      hash.update(xy).update(' ').update(rel).update('\n');
       if (rel) {
         try {
           const st = fs.statSync(path.join(ws, rel));
@@ -3695,6 +3943,541 @@ async function handleToolCall(name, args = {}) {
     };
   }
 
+  if (name === 'app_scaffold_github_kit') {
+    const ws = resolveRequestWorkspace(args);
+    const git = readGitSnapshot(ws, 'main');
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const login = String(args.login || stack.githubAccount || git.ghLogin || '').trim();
+    const res = scaffoldGithubMetadataKit(ws, { login, overwrite: args.overwrite === true });
+    return {
+      isError: !res.ok,
+      content: [
+        {
+          type: 'text',
+          text: `GitHub Metadata Kit: created ${res.created.length}, skipped ${res.skipped.length} existing file(s).`,
+        },
+      ],
+      structuredContent: res,
+    };
+  }
+
+  if (name === 'app_scaffold_verify_skill') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const res = scaffoldVerifyReadySkill(ws, { stack, overwrite: args.overwrite === true });
+    return {
+      isError: !res.ok,
+      content: [
+        {
+          type: 'text',
+          text:
+            res.status === 'created'
+              ? `Created ${res.path}.`
+              : `Skipped existing ${res.path} (never overwritten).`,
+        },
+      ],
+      structuredContent: res,
+    };
+  }
+
+  if (name === 'app_preview_wif_setup') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const git = readGitSnapshot(ws, stack.baseBranch);
+    const inferredSlug = String(args.repoSlug || '').trim() ||
+      (String(git.remoteUrl || '').match(/github\.com[:/]([^/]+\/[^/.]+)(?:\.git)?$/i)?.[1] || '');
+    const plan = buildWifBootstrapPlan({
+      repoSlug: inferredSlug,
+      gcpProjectId: String(args.gcpProjectId || stack.cloud?.gcpProjectId || '').trim(),
+      gcpRegion: String(args.gcpRegion || stack.cloud?.gcpRegion || '').trim(),
+      gcpAccount: String(args.gcpAccount || stack.cloud?.gcpAccount || '').trim(),
+      poolId: args.poolId,
+      providerId: args.providerId,
+      serviceAccountName: args.serviceAccountName,
+    });
+    return {
+      isError: !plan.ok,
+      content: [
+        {
+          type: 'text',
+          text: plan.ok
+            ? `WIF plan ready for ${plan.repoSlug} → ${plan.projectId} (Variables only: ${plan.variablesOnly.join(', ')}).`
+            : plan.error,
+        },
+      ],
+      structuredContent: plan,
+    };
+  }
+
+  if (name === 'app_github_login_web') {
+    const loginRes = startGithubWebLogin();
+    return {
+      isError: !loginRes.ok,
+      content: [{ type: 'text', text: loginRes.ok ? loginRes.message : loginRes.error }],
+      structuredContent: loginRes,
+    };
+  }
+
+  if (name === 'app_logout_github_account') {
+    const ws = resolveRequestWorkspace(args);
+    const out = logoutGithubAccount(String(args.login || ''));
+    if (out.ok) {
+      const prev = getWorkspaceOverrides(ws);
+      if ((prev.githubAccount || '').toLowerCase() === out.login.toLowerCase()) {
+        setWorkspaceOverrides(ws, {
+          ...prev,
+          githubAccount: '',
+          ...(prev.github ? { github: { ...prev.github, account: '' } } : {}),
+        });
+      }
+    }
+    const snap = await buildSnapshot(ws);
+    return {
+      isError: !out.ok,
+      content: [
+        {
+          type: 'text',
+          text: out.ok ? `Removed @${out.login} from gh on this machine.` : out.error,
+        },
+      ],
+      structuredContent: { ...snap, logoutResult: out },
+    };
+  }
+
+  if (name === 'app_clean_merged_branches') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const res = cleanMergedLocalBranches(ws, String(args.baseBranch || stack.baseBranch || 'main'));
+    const snap = await buildSnapshot(ws);
+    return {
+      isError: false,
+      content: [
+        {
+          type: 'text',
+          text: `Deleted ${res.deletedBranches.length} merged branch(es)${res.deletedBranches.length ? `: ${res.deletedBranches.join(', ')}` : ''}.${res.unmergedBranches.length ? ` Kept unmerged: ${res.unmergedBranches.join(', ')}.` : ''}`,
+        },
+      ],
+      structuredContent: { ...snap, cleanupResult: res },
+    };
+  }
+
+  if (name === 'app_merge_and_cleanup_pr') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const res = await mergeAndCleanupPr(ws, {
+      prNumber: args.prNumber || '',
+      baseBranch: stack.baseBranch || 'main',
+      githubAccount: stack.githubAccount || '',
+      skipMerge: args.skipMerge === true,
+    });
+    const snap = await buildSnapshot(ws);
+    return {
+      isError: !res.ok,
+      content: [
+        {
+          type: 'text',
+          text: res.ok
+            ? `Merged & cleaned up on ${res.baseBranch}. Deleted merged branches: ${res.deletedBranches.join(', ') || 'none'}.${res.unmergedBranches.length ? ` Kept unmerged: ${res.unmergedBranches.join(', ')}.` : ''}`
+            : `Merge/cleanup failed: ${res.error}`,
+        },
+      ],
+      structuredContent: { ...snap, mergeResult: res },
+    };
+  }
+
+  const runWorkflowPreflight = (ws, stack, git, ghEnv, target) => {
+    const wfFile = String(stack.workflows?.[target]?.file || '').trim();
+    if (!wfFile) {
+      return { ok: false, wfFile: '', error: `No workflows.${target}.file configured.`, missingVars: [], missingSecrets: [], settingsUrl: '' };
+    }
+    const wfPath = path.join(ws, '.github', 'workflows', path.basename(wfFile));
+    let requiredVars = [];
+    let requiredSecrets = [];
+    try {
+      const yamlText = fs.readFileSync(wfPath, 'utf8');
+      const parsed = parseWorkflowRequiredEnv(yamlText);
+      requiredVars = parsed.requiredVars;
+      requiredSecrets = parsed.requiredSecrets;
+    } catch {
+      return { ok: false, wfFile, error: `Workflow file not found or unreadable: .github/workflows/${path.basename(wfFile)}`, missingVars: [], missingSecrets: [], settingsUrl: '' };
+    }
+    const ghBin = resolveGhBin();
+    const readNames = (kind) => {
+      try {
+        const raw = execFileSync(ghBin, [kind, 'list', '--json', 'name'], {
+          cwd: ws,
+          env: ghEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 8000,
+        });
+        const arr = JSON.parse(raw || '[]');
+        if (!Array.isArray(arr)) return { ok: false, names: [] };
+        return { ok: true, names: arr.map((x) => String(x?.name || '').trim()).filter(Boolean) };
+      } catch {
+        return { ok: false, names: [] };
+      }
+    };
+    const varsRes = requiredVars.length > 0 ? readNames('variable') : { ok: true, names: [] };
+    if (!varsRes.ok) {
+      return { ok: false, wfFile, error: `Blocked: could not list GitHub Actions variables for ${wfFile}.`, missingVars: [], missingSecrets: [], settingsUrl: '' };
+    }
+    const secretsRes = requiredSecrets.length > 0 ? readNames('secret') : { ok: true, names: [] };
+    if (!secretsRes.ok) {
+      return { ok: false, wfFile, error: `Blocked: could not list GitHub Actions secrets for ${wfFile}.`, missingVars: [], missingSecrets: [], settingsUrl: '' };
+    }
+    const repoUrl = git.remoteWebUrl || git.remoteUrl || '';
+    const preflight = evaluateWorkflowPreflight({
+      requiredVars,
+      requiredSecrets,
+      presentVars: varsRes.names,
+      presentSecrets: secretsRes.names,
+      repoUrl,
+    });
+    return { ...preflight, wfFile };
+  };
+
+  const resolveRemoteRefSha = (ws, ghEnv, refName) => {
+    const cleanRef = String(refName || '').trim();
+    if (!cleanRef) return '';
+    try {
+      const ghBin = resolveGhBin();
+      const raw = execFileSync(ghBin, ['api', `repos/:owner/:repo/git/ref/heads/${cleanRef}`, '--jq', '.object.sha'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 8000,
+      }).trim();
+      if (/^[0-9a-f]{40}$/i.test(raw)) return raw;
+    } catch {
+      // fall through
+    }
+    return '';
+  };
+
+  if (name === 'app_check_workflow_preflight') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const git = readGitSnapshot(ws, stack.baseBranch);
+    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+    if (!ghAuth.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: ghAuth.error || 'Reconnect GitHub.' }],
+        structuredContent: { ok: false, error: ghAuth.error || 'Reconnect GitHub.', missingVars: [], missingSecrets: [], settingsUrl: '' },
+      };
+    }
+    const target = args.target === 'prod' ? 'prod' : 'stage';
+    const ghEnv = buildChildEnv(ghAuth.env);
+    const preflight = runWorkflowPreflight(ws, stack, git, ghEnv, target);
+    const wfFile = preflight.wfFile || target;
+    return {
+      isError: !preflight.ok,
+      content: [
+        {
+          type: 'text',
+          text: preflight.error
+            ? preflight.error
+            : preflight.ok
+              ? `All required GitHub Actions variables/secrets are present for ${wfFile}.`
+              : `Missing GitHub Actions config for ${wfFile}: ${[...preflight.missingVars.map((v) => `var:${v}`), ...preflight.missingSecrets.map((s) => `secret:${s}`)].join(', ')}`,
+        },
+      ],
+      structuredContent: preflight,
+    };
+  }
+
+  if (name === 'app_get_ci_status') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const git = readGitSnapshot(ws, stack.baseBranch);
+    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+    if (!ghAuth.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: ghAuth.error || 'Reconnect GitHub.' }],
+        structuredContent: { ok: false, error: ghAuth.error || 'Reconnect GitHub.' },
+      };
+    }
+    const ghBin = resolveGhBin();
+    const ghEnv = buildChildEnv(ghAuth.env);
+    const stageRef = String(stack.workflows?.stage?.ref || stack.baseBranch || '').trim();
+    const prodRef = String(stack.workflows?.prod?.ref || stack.baseBranch || '').trim();
+    const stageRemoteSha = stack.workflows?.stage?.file ? resolveRemoteRefSha(ws, ghEnv, stageRef) : '';
+    const prodRemoteSha = stack.workflows?.prod?.file ? resolveRemoteRefSha(ws, ghEnv, prodRef) : '';
+    const remoteSha = prodRemoteSha || stageRemoteSha;
+    let headSha = '';
+    try {
+      headSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: ws,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 3000,
+      }).trim();
+    } catch {
+      headSha = '';
+    }
+    let ci = { ok: false, ciPassed: false, passed: 0, failed: 0, pending: 0, total: 0, error: '' };
+    let prUrl = '';
+    let ciSha = '';
+    try {
+      const checksRaw = execFileSync(ghBin, ['pr', 'checks', '--json', 'name,state,bucket,link'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 10000,
+      });
+      ci = parseGhCiStatus(checksRaw);
+    } catch (err) {
+      const out = String(err?.stdout || '');
+      if (out.trim().startsWith('[')) {
+        ci = parseGhCiStatus(out);
+      } else {
+        ci = { ok: false, ciPassed: false, passed: 0, failed: 0, pending: 0, total: 0, error: 'CI checks unavailable' };
+      }
+    }
+    try {
+      const viewRaw = execFileSync(ghBin, ['pr', 'view', '--json', 'url,state,headRefOid'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 8000,
+      });
+      const parsed = JSON.parse(viewRaw);
+      if (parsed?.state === 'OPEN' && typeof parsed.url === 'string') {
+        prUrl = parsed.url;
+      }
+      if (typeof parsed?.headRefOid === 'string') {
+        ciSha = parsed.headRefOid.trim();
+      }
+    } catch {
+      // no open PR
+    }
+    const fetchLastRun = (file) => {
+      if (!file) return null;
+      try {
+        const raw = execFileSync(
+          ghBin,
+          ['run', 'list', '--workflow', file, '--limit', '1', '--json', 'url,status,conclusion,headSha,displayTitle'],
+          { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
+        );
+        const arr = JSON.parse(raw);
+        return Array.isArray(arr) && arr[0] ? arr[0] : null;
+      } catch {
+        return null;
+      }
+    };
+    const stageRun = fetchLastRun(stack.workflows?.stage?.file);
+    const prodRun = fetchLastRun(stack.workflows?.prod?.file);
+    const stageValidForHead = isStageRunValidForHead(stageRun, stageRemoteSha);
+    const gates = {
+      stage: evaluateWorkflowDispatchGate({
+        target: 'stage',
+        headSha: stageRemoteSha,
+        ciSha,
+        ci,
+        hasStage: Boolean(stack.workflows?.stage?.file),
+        stageRun,
+      }),
+      prod: evaluateWorkflowDispatchGate({
+        target: 'prod',
+        headSha: prodRemoteSha,
+        ciSha,
+        ci,
+        hasStage: Boolean(stack.workflows?.stage?.file),
+        stageRun,
+        confirmProd: true,
+      }),
+    };
+    const result = {
+      ok: true,
+      branch: git.branch,
+      headSha,
+      remoteSha,
+      stageRef,
+      prodRef,
+      stageRemoteSha,
+      prodRemoteSha,
+      ciSha,
+      prUrl,
+      ci,
+      stageRun,
+      prodRun,
+      stageValidForHead,
+      gates,
+    };
+    return {
+      isError: false,
+      content: [
+        {
+          type: 'text',
+          text: `CI: ${ci.ciPassed ? 'passing' : `${ci.passed}/${ci.total} (${ci.pending} pending, ${ci.failed} failed)`} · Stage: ${gates.stage.allowed ? 'ready' : gates.stage.reason}`,
+        },
+      ],
+      structuredContent: result,
+    };
+  }
+
+  if (name === 'app_dispatch_workflow') {
+    if (Object.prototype.hasOwnProperty.call(args, 'ref')) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: 'Blocked: caller ref override is not allowed; ref comes only from configuration.',
+          },
+        ],
+        structuredContent: {
+          allowed: false,
+          reason: 'Blocked: caller ref override is not allowed; ref comes only from configuration.',
+        },
+      };
+    }
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const git = readGitSnapshot(ws, stack.baseBranch);
+    const target = args.target === 'prod' ? 'prod' : 'stage';
+    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+    if (!ghAuth.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: ghAuth.error || 'Reconnect GitHub.' }],
+        structuredContent: { allowed: false, reason: ghAuth.error || 'Reconnect GitHub.' },
+      };
+    }
+    const wf = target === 'prod' ? stack.workflows?.prod : stack.workflows?.stage;
+    if (!wf?.file) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: `No workflows.${target}.file configured in .pipegravity.json.`,
+          },
+        ],
+      };
+    }
+    const ghBin = resolveGhBin();
+    const ghEnv = buildChildEnv(ghAuth.env);
+    const ref = String(wf.ref || stack.baseBranch || '').trim();
+    const remoteSha = resolveRemoteRefSha(ws, ghEnv, ref);
+    let ci = { ok: false, ciPassed: false, passed: 0, failed: 0, pending: 0, total: 0, error: 'CI checks unavailable' };
+    try {
+      const checksRaw = execFileSync(ghBin, ['pr', 'checks', '--json', 'name,state,bucket,link'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 10000,
+      });
+      ci = parseGhCiStatus(checksRaw);
+    } catch (err) {
+      const out = String(err?.stdout || '');
+      if (out.trim().startsWith('[')) {
+        ci = parseGhCiStatus(out);
+      }
+    }
+    let ciSha = '';
+    try {
+      const prHeadRaw = execFileSync(ghBin, ['pr', 'view', '--json', 'headRefOid'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 8000,
+      });
+      const prHead = JSON.parse(prHeadRaw || '{}');
+      ciSha = typeof prHead?.headRefOid === 'string' ? prHead.headRefOid.trim() : '';
+    } catch {
+      ciSha = '';
+    }
+    let stageRun = null;
+    if (target === 'prod' && stack.workflows?.stage?.file) {
+      try {
+        const raw = execFileSync(
+          ghBin,
+          ['run', 'list', '--workflow', stack.workflows.stage.file, '--limit', '1', '--json', 'url,status,conclusion,headSha'],
+          { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
+        );
+        const arr = JSON.parse(raw);
+        stageRun = Array.isArray(arr) && arr[0] ? arr[0] : null;
+      } catch {
+        stageRun = null;
+      }
+    }
+    const preflight = runWorkflowPreflight(ws, stack, git, ghEnv, target);
+    if (target === 'prod') {
+      if (args.confirmProd !== true) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'Production workflow dispatch blocked: explicit confirmProd: true is required.' }],
+          structuredContent: { allowed: false, reason: 'Production workflow dispatch blocked: explicit confirmProd: true is required.' },
+        };
+      }
+      const expected = String(args.expectedSha || '').trim().toLowerCase();
+      if (!/^[0-9a-f]{40}$/.test(expected)) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'Blocked: expectedSha (full 40-char SHA) is required for Production dispatch.' }],
+          structuredContent: { allowed: false, reason: 'Blocked: expectedSha (full 40-char SHA) is required for Production dispatch.' },
+        };
+      }
+      if (!remoteSha || expected !== remoteSha.toLowerCase()) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Blocked: remote commit SHA changed (expected ${expected.slice(0, 7)}, now ${remoteSha ? remoteSha.slice(0, 7) : 'unknown'}).` }],
+          structuredContent: { allowed: false, reason: `Blocked: remote commit SHA changed (expected ${expected.slice(0, 7)}, now ${remoteSha ? remoteSha.slice(0, 7) : 'unknown'}).` },
+        };
+      }
+    }
+    const gate = evaluateWorkflowDispatchGate({
+      target,
+      headSha: remoteSha,
+      ciSha,
+      ci,
+      hasStage: Boolean(stack.workflows?.stage?.file),
+      stageRun,
+      confirmProd: args.confirmProd === true,
+      preflight,
+    });
+    if (!gate.allowed) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: gate.reason }],
+        structuredContent: gate,
+      };
+    }
+    const ghArgs = ['workflow', 'run', wf.file, '--ref', ref];
+    if (wf.inputs && typeof wf.inputs === 'object') {
+      for (const [k, v] of Object.entries(wf.inputs)) {
+        if (/^[A-Za-z0-9_-]+$/.test(k)) {
+          ghArgs.push('-f', `${k}=${String(v)}`);
+        }
+      }
+    }
+    const res = execFileSync(ghBin, ghArgs, {
+      cwd: ws,
+      env: ghEnv,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 20000,
+    });
+    return {
+      isError: false,
+      content: [
+        {
+          type: 'text',
+          text: `Dispatched ${wf.file} on ${ref} (${remoteSha.slice(0, 7)})${res ? `: ${res.trim()}` : '.'}`,
+        },
+      ],
+      structuredContent: { ok: true, target, file: wf.file, ref, sha: remoteSha },
+    };
+  }
+
   if (name === 'app_create_pr') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
@@ -3702,6 +4485,9 @@ async function handleToolCall(name, args = {}) {
       ...args,
       baseBranch: args.baseBranch || stack.baseBranch,
       githubAccount: args.githubAccount || stack.githubAccount,
+      pushEnv: stack.github?.pushEnv || null,
+      applyPushEnv: args.applyPushEnv === true,
+      requireConventionalTitle: stack.github?.requireConventionalTitle === true,
     });
     const snap = await buildSnapshot(ws, { draftPrResult: pr });
     return {
