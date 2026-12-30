@@ -4,7 +4,7 @@ name: Auto-Merge Safe PRs
 # Only @rbaccaro can trigger auto-merge (and main's ruleset enforces @rbaccaro CODEOWNER review + Admin-only bypass).
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, closed]
+    types: [opened, reopened, ready_for_review, closed]
 
 permissions:
   contents: write

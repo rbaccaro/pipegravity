@@ -16,6 +16,7 @@ jobs:
   gate:
     name: Gate / Deterministic Verify
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -35,14 +36,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Lint & zero-runtime-dependency check
-        run: npm run lint
-
-      - name: TypeScript typecheck
-        run: npm run typecheck
-
-      - name: Build single-file MCP App UI & plugin bundle
-        run: npm run build
+      - name: Run full verification suite
+        run: npm run verify
 
       - name: Verify committed ui/app.html matches fresh build from src/ui/
         run: |
@@ -51,18 +46,3 @@ jobs:
             git status --short ui/app.html
             exit 1
           fi
-
-      - name: Strict Antigravity plugin & Marketplace manifest validation
-        run: npm run validate:plugin
-
-      - name: Verify Apache-2.0 LICENSE, SPDX headers & bundle budget (< 2 MiB)
-        run: npm run check:license
-
-      - name: Run Vitest unit & MCP stdio integration tests
-        run: npm test
-
-      - name: Package release zip & SHA-256 checksums
-        run: npm run package
-
-      - name: Run zero-dependency cold-zip E2E smoke test
-        run: npm run check:smoke

@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+DIRTY="$(git status --porcelain=v1)"
+if [ -n "$DIRTY" ]; then
+  echo "ERROR: Push blocked — uncommitted or untracked files found:" >&2
+  echo "$DIRTY" >&2
+  echo "Next step: Commit, stash, or remove these files, then push again." >&2
+  exit 1
+fi
+
+# Prevent GIT_DIR / GIT_WORK_TREE / etc. exported by git push (especially from
+# linked worktrees) from leaking into test subprocesses and mutating this repo.
+unset $(git rev-parse --local-env-vars)
+
+npm run verify
+
+CHANGED="$(git diff --name-only)"
+if [ -n "$CHANGED" ]; then
+  echo "ERROR: Push blocked — npm run verify modified tracked file(s):" >&2
+  echo "$CHANGED" >&2
+  echo "Next step: Commit the regenerated file(s) (e.g. ui/app.html), then push again." >&2
+  exit 1
+fi
