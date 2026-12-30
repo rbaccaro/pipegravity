@@ -93,6 +93,12 @@ import {
   writePipegravityDeployWorkflow,
 } from './gcloud-deploy.mjs';
 import {
+  buildRepoScopedWifPreview,
+  buildWorkflowFixInChatPrompt,
+  parseGhFailedRunLog,
+  resolveWifLinkCardState,
+} from './connection-model.mjs';
+import {
   buildPipegravityCiWorkflow,
   detectWorkspaceCiStack,
   writePipegravityCiWorkflow,
@@ -1226,6 +1232,19 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
+    name: 'app_check_wif_link_status',
+    title: 'Check Keyless WIF Link Status',
+    description: 'Reads existing GitHub Actions variables and secret NAMES only (never secret values) using the workspace pinned account, compares against the deploy workflow, and returns the 3-state WIF card status (unlinked / missing_secrets / linked).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
     name: 'app_build_wif_plan',
     title: 'Build Keyless WIF Setup Plan',
     description: 'Generates a least-privilege keyless WIF plan using numeric project number, numeric repository ID, base branch only, zero JSON keys, and GitHub Actions Variables only.',
@@ -1359,6 +1378,23 @@ const TOOLS = [
       properties: {
         workspacePath: { type: 'string' },
       },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_workflow_run_failure',
+    title: 'Inspect Failed GitHub Actions Run',
+    description: 'Fetches the exact failing job/step and error lines via `gh run view <id> --log-failed` (pinned account) and returns a structured Fix-in-Chat prompt with re-trigger instructions and safety boundaries.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        runId: { type: 'string' },
+        workflowName: { type: 'string' },
+        runUrl: { type: 'string' },
+      },
+      required: ['runId'],
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -4127,6 +4163,129 @@ async function handleToolCall(name, args = {}) {
     };
   }
 
+  if (name === 'app_check_wif_link_status') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const git = readGitSnapshot(ws, stack.baseBranch);
+    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+    const slugMatch = String(git.remoteUrl || '').match(/github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i);
+    const repoSlug = slugMatch ? slugMatch[1] : '';
+
+    // Parse required vars.* and secrets.* from configured deploy workflow(s) or pipegravity-deploy.yml
+    const wfCandidates = Array.from(
+      new Set(
+        [
+          stack.workflows?.stage?.file,
+          stack.workflows?.prod?.file,
+          '.github/workflows/pipegravity-deploy.yml',
+        ].filter(Boolean),
+      ),
+    );
+    const reqVars = [];
+    const reqSecrets = [];
+    for (const rel of wfCandidates) {
+      const fullPath = path.isAbsolute(rel)
+        ? rel
+        : path.join(ws, rel.startsWith('.github/') ? rel : path.join('.github/workflows', rel));
+      try {
+        if (fs.existsSync(fullPath)) {
+          const parsed = parseWorkflowRequiredEnv(fs.readFileSync(fullPath, 'utf8'));
+          reqVars.push(...(parsed.requiredVars || []));
+          reqSecrets.push(...(parsed.requiredSecrets || []));
+        }
+      } catch {
+        // unreadable workflow handled cleanly as non-fatal during status check
+      }
+    }
+
+    /** @type {Record<string, string>} */
+    const existingVars = {};
+    /** @type {string[]} */
+    const existingSecrets = [];
+    let readError = '';
+
+    if (!ghAuth.ok) {
+      readError = ghAuth.error || 'Reconnect GitHub.';
+    } else if (git.remoteUrl) {
+      const ghBin = resolveGhBin();
+      const ghEnv = buildChildEnv(ghAuth.env);
+      try {
+        const varRaw = execFileSync(ghBin, ['variable', 'list', '--json', 'name,value'], {
+          cwd: ws,
+          env: ghEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 10000,
+        });
+        const parsedVars = JSON.parse(varRaw || '[]');
+        if (Array.isArray(parsedVars)) {
+          for (const item of parsedVars) {
+            const k = String(item?.name || '').trim();
+            if (k) existingVars[k] = String(item?.value || '').trim();
+          }
+        }
+      } catch (err) {
+        readError = err instanceof Error ? err.message : 'Could not read GitHub Actions variables.';
+      }
+      try {
+        // Names only — never read or return secret values
+        const secRaw = execFileSync(ghBin, ['secret', 'list', '--json', 'name'], {
+          cwd: ws,
+          env: ghEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 10000,
+        });
+        const parsedSecs = JSON.parse(secRaw || '[]');
+        if (Array.isArray(parsedSecs)) {
+          for (const item of parsedSecs) {
+            const s = String(item?.name || '').trim();
+            if (s) existingSecrets.push(s);
+          }
+        }
+      } catch {
+        // if secret list fails, keep names empty and surface readError if unset
+        if (!readError) readError = 'Could not list GitHub Actions secret names.';
+      }
+    }
+
+    const status = resolveWifLinkCardState({
+      repoSlug,
+      projectId: stack.cloud?.gcpProjectId || '',
+      region: stack.cloud?.gcpRegion || '',
+      existingVars,
+      existingSecrets,
+      requiredVars: reqVars,
+      requiredSecrets: reqSecrets,
+    });
+    const extraVars = reqVars.filter(
+      (v) => v && !['GCP_WIF_PROVIDER', 'GCP_DEPLOY_SA', 'GCP_PROJECT_ID', 'GCP_REGION'].includes(v),
+    );
+    const preview = buildRepoScopedWifPreview({
+      repoSlug,
+      projectId: stack.cloud?.gcpProjectId || '',
+      region: stack.cloud?.gcpRegion || '',
+      baseBranch: stack.baseBranch || git.defaultBranch || 'main',
+      extraVars,
+    });
+
+    return {
+      isError: false,
+      content: [
+        {
+          type: 'text',
+          text:
+            status.state === 'linked'
+              ? `GitHub -> GCP Linked (${status.repoSlug || 'repo'} -> ${status.projectId || 'project'}).`
+              : status.state === 'missing_secrets'
+                ? `WIF variables present; missing secret names: ${status.missingSecrets.join(', ')}.`
+                : readError || 'GitHub -> Google Cloud keyless link is not configured yet.',
+        },
+      ],
+      structuredContent: { ok: true, ...status, preview, readError },
+    };
+  }
+
   if (name === 'app_build_wif_plan') {
     const plan = buildKeylessWifSetupPlan({
       projectId: String(args.projectId || ''),
@@ -4425,11 +4584,13 @@ async function handleToolCall(name, args = {}) {
     const wfPath = path.join(ws, '.github', 'workflows', path.basename(wfFile));
     let requiredVars = [];
     let requiredSecrets = [];
+    let optionalSecrets = [];
     try {
       const yamlText = fs.readFileSync(wfPath, 'utf8');
       const parsed = parseWorkflowRequiredEnv(yamlText);
       requiredVars = parsed.requiredVars;
       requiredSecrets = parsed.requiredSecrets;
+      optionalSecrets = parsed.optionalSecrets || [];
     } catch {
       return { ok: false, wfFile, error: `Workflow file not found or unreadable: .github/workflows/${path.basename(wfFile)}`, missingVars: [], missingSecrets: [], settingsUrl: '' };
     }
@@ -4462,6 +4623,7 @@ async function handleToolCall(name, args = {}) {
     const preflight = evaluateWorkflowPreflight({
       requiredVars,
       requiredSecrets,
+      optionalSecrets,
       presentVars: varsRes.names,
       presentSecrets: secretsRes.names,
       repoUrl,
@@ -4876,7 +5038,7 @@ async function handleToolCall(name, args = {}) {
       try {
         const raw = execFileSync(
           ghBin,
-          ['run', 'list', '--workflow', file, '--limit', '1', '--json', 'url,status,conclusion,headSha,displayTitle'],
+          ['run', 'list', '--workflow', file, '--limit', '1', '--json', 'databaseId,url,status,conclusion,headSha,displayTitle,createdAt'],
           { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
         );
         const arr = JSON.parse(raw);
@@ -4938,6 +5100,67 @@ async function handleToolCall(name, args = {}) {
         },
       ],
       structuredContent: result,
+    };
+  }
+
+  if (name === 'app_get_workflow_run_failure') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const runId = String(args.runId || '').trim();
+    if (!/^\d+$/.test(runId)) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'Provide a numeric GitHub Actions run ID.' }],
+        structuredContent: { ok: false, error: 'Provide a numeric GitHub Actions run ID.' },
+      };
+    }
+    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+    if (!ghAuth.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: ghAuth.error || 'Reconnect GitHub.' }],
+        structuredContent: { ok: false, error: ghAuth.error || 'Reconnect GitHub.' },
+      };
+    }
+    const ghBin = resolveGhBin();
+    const ghEnv = buildChildEnv(ghAuth.env);
+    let rawLog = '';
+    try {
+      rawLog = execFileSync(ghBin, ['run', 'view', runId, '--log-failed'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 15000,
+      });
+    } catch (err) {
+      const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '') : '';
+      const stdout = err && typeof err === 'object' && 'stdout' in err ? String(err.stdout || '') : '';
+      rawLog = stdout || stderr;
+    }
+    const parsed = parseGhFailedRunLog(rawLog);
+    const workflowName = String(args.workflowName || 'workflow').trim();
+    const runUrl = String(args.runUrl || '').trim();
+    const prompt = buildWorkflowFixInChatPrompt({
+      workflowName,
+      runId,
+      runUrl,
+      jobName: parsed.jobName,
+      stepName: parsed.stepName,
+      errorLines: parsed.errorLines,
+      fastCheck: stack.gates?.fastCheck || '',
+    });
+    return {
+      isError: false,
+      content: [{ type: 'text', text: parsed.summary }],
+      structuredContent: {
+        ok: true,
+        runId,
+        runUrl,
+        workflowName,
+        ...parsed,
+        prompt,
+      },
     };
   }
 
