@@ -401,3 +401,190 @@ export function createProdConfirmController() {
     },
   };
 }
+
+/**
+ * Industry-standard CI strategy options exposed in Settings -> GitHub.
+ * Workflow file generation is handled separately (PR 4).
+ */
+export const CI_STRATEGY_OPTIONS = [
+  {
+    id: /** @type {'keep_existing'} */ ('keep_existing'),
+    label: 'Keep existing',
+    description: 'Use the CI workflows already in this repository.',
+  },
+  {
+    id: /** @type {'basic'} */ ('basic'),
+    label: 'Basic (lint, types, unit tests)',
+    description: 'Fast checks on every pull request and base branch push.',
+  },
+  {
+    id: /** @type {'standard'} */ ('standard'),
+    label: 'Standard (+ build, secret scan)',
+    description: 'Adds production build verification and secret scanning.',
+  },
+  {
+    id: /** @type {'strict'} */ ('strict'),
+    label: 'Strict (+ browser smoke, dep audit)',
+    description: 'Adds browser smoke tests and dependency vulnerability audit.',
+  },
+];
+
+/**
+ * Parses `gh auth login --web` output to extract the one-time device code,
+ * browser verification URL, and whether the `workflow` scope is requested.
+ *
+ * @param {string} rawText
+ * @returns {{ code: string, verificationUrl: string, hasWorkflowScope: boolean }}
+ */
+export function parseGhDeviceLoginOutput(rawText) {
+  const text = String(rawText || '').replace(/\x1b\[[0-9;]*m/g, '');
+  const codeMatch = text.match(/one-time code:\s*([A-Z0-9]{4}-[A-Z0-9]{4})/i)
+    || text.match(/\b([A-Z0-9]{4}-[A-Z0-9]{4})\b/);
+  const urlMatch = text.match(/https:\/\/github\.com\/login\/device[^\s)'"<>]*/i);
+  return {
+    code: codeMatch ? codeMatch[1].toUpperCase() : '',
+    verificationUrl: urlMatch ? urlMatch[0] : '',
+    hasWorkflowScope: /\bworkflow\b/i.test(text),
+  };
+}
+
+/**
+ * Returns a cross-platform install command and official download link for
+ * `gh` (GitHub CLI) or `gcloud` (Google Cloud CLI).
+ *
+ * @param {'gh' | 'gcloud'} tool
+ * @param {string} [platform]
+ * @returns {{ tool: 'gh' | 'gcloud', label: string, command: string, url: string }}
+ */
+export function getCliInstallCommand(tool, platform = 'darwin') {
+  const os = String(platform || '').toLowerCase();
+  if (tool === 'gh') {
+    if (os === 'win32') {
+      return {
+        tool: 'gh',
+        label: 'Install GitHub CLI (Windows)',
+        command: 'winget install --id GitHub.cli',
+        url: 'https://cli.github.com/',
+      };
+    }
+    if (os === 'linux') {
+      return {
+        tool: 'gh',
+        label: 'Install GitHub CLI (Linux)',
+        command: 'sudo apt install gh',
+        url: 'https://github.com/cli/cli/blob/trunk/docs/install_linux.md',
+      };
+    }
+    return {
+      tool: 'gh',
+      label: 'Install GitHub CLI (macOS)',
+      command: 'brew install gh',
+      url: 'https://cli.github.com/',
+    };
+  }
+  if (os === 'win32') {
+    return {
+      tool: 'gcloud',
+      label: 'Install Google Cloud CLI (Windows)',
+      command: 'winget install Google.CloudSDK',
+      url: 'https://cloud.google.com/sdk/docs/install#windows',
+    };
+  }
+  if (os === 'linux') {
+    return {
+      tool: 'gcloud',
+      label: 'Install Google Cloud CLI (Linux)',
+      command: 'curl https://sdk.cloud.google.com | bash',
+      url: 'https://cloud.google.com/sdk/docs/install#linux',
+    };
+  }
+  return {
+    tool: 'gcloud',
+    label: 'Install Google Cloud CLI (macOS)',
+    command: 'brew install --cask google-cloud-sdk',
+    url: 'https://cloud.google.com/sdk/docs/install#mac',
+  };
+}
+
+/**
+ * Picks the single clear "next action" for the Publish popover based strictly
+ * on which steps are linked and what state each step is in.
+ *
+ * @param {{
+ *   githubConnected?: boolean,
+ *   hasOpenPr?: boolean,
+ *   prChecksGreen?: boolean,
+ *   hasDirtyOrAhead?: boolean,
+ *   stageLinked?: boolean,
+ *   stageAllowed?: boolean,
+ *   stageDone?: boolean,
+ *   prodLinked?: boolean,
+ *   prodAllowed?: boolean,
+ *   prodDone?: boolean,
+ * }} input
+ * @returns {{
+ *   id: 'connect' | 'send_pr' | 'wait_ci' | 'merge_pr' | 'deploy_stage' | 'promote_prod' | 'done',
+ *   label: string,
+ *   reason: string,
+ * }}
+ */
+export function resolvePublishNextAction({
+  githubConnected = false,
+  hasOpenPr = false,
+  prChecksGreen = false,
+  hasDirtyOrAhead = false,
+  stageLinked = false,
+  stageAllowed = false,
+  stageDone = false,
+  prodLinked = false,
+  prodAllowed = false,
+  prodDone = false,
+} = {}) {
+  if (!githubConnected) {
+    return {
+      id: 'connect',
+      label: 'Connect Provider',
+      reason: 'Connect GitHub to open PRs and run checks.',
+    };
+  }
+  if (hasOpenPr && !prChecksGreen) {
+    return {
+      id: 'wait_ci',
+      label: 'Check PR CI',
+      reason: 'Waiting for required GitHub checks to pass before merging.',
+    };
+  }
+  if (hasOpenPr && prChecksGreen) {
+    return {
+      id: 'merge_pr',
+      label: 'Merge PR',
+      reason: 'All PR checks passed. Merge to update the base branch.',
+    };
+  }
+  if (hasDirtyOrAhead) {
+    return {
+      id: 'send_pr',
+      label: 'Send to GitHub (PR)',
+      reason: 'Push your changes and open a pull request.',
+    };
+  }
+  if (stageLinked && !stageDone && stageAllowed) {
+    return {
+      id: 'deploy_stage',
+      label: 'Deploy to Staging',
+      reason: 'Checks passed on this commit. Deploy to Staging next.',
+    };
+  }
+  if (prodLinked && !prodDone && prodAllowed) {
+    return {
+      id: 'promote_prod',
+      label: 'Promote to Production',
+      reason: 'Ready to promote this verified commit to Production.',
+    };
+  }
+  return {
+    id: 'done',
+    label: 'Up to date',
+    reason: 'Everything linked is current.',
+  };
+}

@@ -18,6 +18,7 @@ import {
   suggestPrLabels,
 } from './pr-metadata.mjs';
 import { scanWorkspaceSecrets } from './secret-scanner.mjs';
+import { parseGhDeviceLoginOutput } from './connection-model.mjs';
 
 let ghStateCache = { checkedAt: 0, installed: false, authenticated: false, login: '', accounts: [] };
 let ghRefreshInFlight = false;
@@ -3171,33 +3172,149 @@ export function logoutGithubAccount(login, { ghBin = '' } = {}) {
   return { ok: true, login: clean };
 }
 
+/** @type {{ child: import('node:child_process').ChildProcess | null, status: 'idle' | 'pending' | 'completed' | 'failed' | 'cancelled', code: string, verificationUrl: string, scopes: string[], output: string, error: string, message: string, startedAt: number }} */
+let ghWebLoginSession = {
+  child: null,
+  status: 'idle',
+  code: '',
+  verificationUrl: '',
+  scopes: ['workflow'],
+  output: '',
+  error: '',
+  message: '',
+  startedAt: 0,
+};
+
+function serializeGhWebLoginSession() {
+  return {
+    ok: ghWebLoginSession.status !== 'failed',
+    status: ghWebLoginSession.status,
+    started: ghWebLoginSession.status === 'pending',
+    code: ghWebLoginSession.code,
+    verificationUrl: ghWebLoginSession.verificationUrl,
+    scopes: ghWebLoginSession.scopes,
+    message: ghWebLoginSession.message,
+    error: ghWebLoginSession.error,
+  };
+}
+
 /**
- * Launches `gh auth login --web` non-blockingly so the user can add a GitHub account
- * in their browser without freezing the MCP server.
+ * Returns the live status (one-time device code, verification URL, completion state)
+ * of the active or most recent `gh auth login --web` session.
  */
-export function startGithubWebLogin({ ghBin = resolveGhBin() } = {}) {
+export function getGithubWebLoginStatus() {
+  return serializeGhWebLoginSession();
+}
+
+/**
+ * Cancels any running `gh auth login --web` browser/device-code session.
+ */
+export function cancelGithubWebLogin() {
+  const child = ghWebLoginSession.child;
+  if (child) {
+    try {
+      if (child.pid) killProcessTree(child.pid);
+    } catch {
+      // best effort cleanup
+    }
+  }
+  ghWebLoginSession = {
+    child: null,
+    status: 'cancelled',
+    code: '',
+    verificationUrl: '',
+    scopes: ['workflow'],
+    output: '',
+    error: '',
+    message: 'GitHub sign-in cancelled.',
+    startedAt: 0,
+  };
+  return serializeGhWebLoginSession();
+}
+
+/**
+ * Launches `gh auth login --web` non-blockingly with `--scopes workflow` so the user
+ * sees the one-time device code, can open the browser, and PipeGravity detects completion.
+ */
+export function startGithubWebLogin({ ghBin = resolveGhBin(), openBrowser = true } = {}) {
+  if (ghWebLoginSession.child && ghWebLoginSession.status === 'pending') {
+    return serializeGhWebLoginSession();
+  }
+  ghWebLoginSession = {
+    child: null,
+    status: 'pending',
+    code: '',
+    verificationUrl: '',
+    scopes: ['workflow'],
+    output: '',
+    error: '',
+    message: 'Waiting for GitHub sign-in…',
+    startedAt: Date.now(),
+  };
+
   try {
     const child = spawn(
       ghBin,
-      ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--web'],
+      ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--scopes', 'workflow', '--web'],
       {
-        env: buildChildEnv(),
-        stdio: 'ignore',
-        detached: true,
+        env: buildChildEnv({ GH_PROMPT_DISABLED: '0', ...(openBrowser ? {} : { BROWSER: 'echo' }) }),
+        stdio: ['pipe', 'pipe', 'pipe'],
       },
     );
-    child.unref();
+    ghWebLoginSession.child = child;
+    let sentEnter = false;
+
+    const handleChunk = (chunk) => {
+      ghWebLoginSession.output += String(chunk || '');
+      const parsed = parseGhDeviceLoginOutput(ghWebLoginSession.output);
+      if (parsed.code) ghWebLoginSession.code = parsed.code;
+      if (parsed.verificationUrl) ghWebLoginSession.verificationUrl = parsed.verificationUrl;
+      if (parsed.code) {
+        ghWebLoginSession.message = `Enter code ${parsed.code} in your browser to finish signing in (requests workflow scope).`;
+      }
+      if (!sentEnter && /press enter/i.test(ghWebLoginSession.output)) {
+        sentEnter = true;
+        try {
+          child.stdin?.write('\n');
+        } catch {
+          // ignore closed stdin
+        }
+      }
+    };
+
+    child.stdout?.on('data', handleChunk);
+    child.stderr?.on('data', handleChunk);
+    child.on('error', (err) => {
+      if (ghWebLoginSession.child !== child) return;
+      ghWebLoginSession.child = null;
+      ghWebLoginSession.status = 'failed';
+      ghWebLoginSession.error = err instanceof Error ? err.message : 'Failed to start `gh auth login --web`.';
+      ghWebLoginSession.message = ghWebLoginSession.error;
+    });
+    child.on('close', (exitCode) => {
+      if (ghWebLoginSession.child !== child) return;
+      ghWebLoginSession.child = null;
+      ghStateCache = { checkedAt: 0, installed: false, authenticated: false, login: '', accounts: [] };
+      if (ghWebLoginSession.status === 'cancelled') return;
+      if (exitCode === 0) {
+        ghWebLoginSession.status = 'completed';
+        ghWebLoginSession.error = '';
+        ghWebLoginSession.message = 'GitHub sign-in completed with workflow scope.';
+      } else {
+        ghWebLoginSession.status = 'failed';
+        const errText = ghWebLoginSession.output.trim().slice(-260);
+        ghWebLoginSession.error = errText || `gh auth login exited with code ${exitCode}.`;
+        ghWebLoginSession.message = ghWebLoginSession.error;
+      }
+    });
+
     ghStateCache = { checkedAt: 0, installed: false, authenticated: false, login: '', accounts: [] };
-    return {
-      ok: true,
-      started: true,
-      message: 'Launched `gh auth login --web` — complete sign-in in your browser, then click Refresh (↻).',
-    };
+    return serializeGhWebLoginSession();
   } catch (err) {
-    return {
-      ok: false,
-      started: false,
-      error: err instanceof Error ? err.message : 'Failed to start `gh auth login --web`.',
-    };
+    ghWebLoginSession.child = null;
+    ghWebLoginSession.status = 'failed';
+    ghWebLoginSession.error = err instanceof Error ? err.message : 'Failed to start `gh auth login --web`.';
+    ghWebLoginSession.message = ghWebLoginSession.error;
+    return serializeGhWebLoginSession();
   }
 }

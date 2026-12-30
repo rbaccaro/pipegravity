@@ -7,13 +7,16 @@ import {
 import { z } from 'zod';
 import { ICONS } from './icons';
 import {
+  CI_STRATEGY_OPTIONS,
   buildWorkspaceDisconnectPatch,
   createProdConfirmController,
   evaluatePreflightOutcome,
+  getCliInstallCommand,
   resolveAdaptivePublishState,
   resolveCloudConnectionState,
   resolveDeployRows,
   resolveGithubConnectionState,
+  resolvePublishNextAction,
   waitForStepStatus,
 } from '../server/connection-model.mjs';
 import {
@@ -81,7 +84,7 @@ const SETTINGS_SCOPES: readonly SettingsScope[] = [
 const SCOPE_TAGLINES: Record<SettingsScope, string> = {
   general: 'Live preview command, port & fast check',
   github: 'Account, PR conventions, metadata kit & CI-ready skill',
-  hosting: 'Google Cloud (Keyless WIF), workflows & live URLs',
+  hosting: 'Google Cloud account, project, region & linked services',
   quality: 'Automated checks & feature roadmap',
   help: 'Updates, quick guide & plugin support',
 };
@@ -207,15 +210,21 @@ let prMilestoneDraft = '';
 let prMilestonesList: Array<{ number: number; title: string }> = [];
 let prMilestonesLoadedFor = '';
 let prMetadataDefaultAssignee = '';
-let wifPlanPreview: {
-  ok: boolean;
-  repoSlug?: string;
-  projectId?: string;
-  variablesOnly?: string[];
-  commands?: string[];
-  optionalSecretNamesChecklist?: string[];
-  error?: string;
-} | null = null;
+let ghLoginCode = '';
+let ghLoginUrl = '';
+let ghLoginPollTimer: number | null = null;
+function detectUiPlatform(): 'darwin' | 'win32' | 'linux' {
+  const ua = (typeof navigator !== 'undefined' ? navigator.userAgent : '').toLowerCase();
+  if (ua.includes('win')) return 'win32';
+  if (ua.includes('linux') && !ua.includes('android')) return 'linux';
+  return 'darwin';
+}
+function stopGhLoginPolling() {
+  if (ghLoginPollTimer !== null) {
+    window.clearInterval(ghLoginPollTimer);
+    ghLoginPollTimer = null;
+  }
+}
 let ciStatusCache: {
   workspace: string;
   checkedAt: number;
@@ -2314,6 +2323,22 @@ function renderPublishPopover() {
               steps: snapshot.steps,
               gateResult: ciForWs?.gates || null,
             });
+            const nextAction = resolvePublishNextAction({
+              githubConnected: ghConn.state === 'connected',
+              hasOpenPr: Boolean(ciForWs?.prUrl),
+              prChecksGreen: ciPassed,
+              hasDirtyOrAhead: dirtyOrUnpushed,
+              stageLinked: Boolean(deployRows.stageRow),
+              stageAllowed: Boolean(deployRows.stageRow?.allowed),
+              stageDone: stageValid,
+              prodLinked: Boolean(deployRows.prodRow),
+              prodAllowed: Boolean(deployRows.prodRow?.allowed),
+              prodDone: Boolean(prodUrl && snapshot.steps.deploy_prod?.status === 'passed'),
+            });
+            const nextActionHtml = `<div class="pg-subtitle" style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 6px;border-radius:6px;background:var(--pg-bg-elevated);font-size:11px;margin-bottom:4px;">
+              <span><strong>Next:</strong> ${escapeHtml(nextAction.label)}</span>
+              <span style="opacity:0.8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(nextAction.reason)}</span>
+            </div>`;
             const renderDeployRowsHtml = () => {
               const stageHtml = deployRows.stageRow
                 ? deployRows.stageRow.mode === 'workflow'
@@ -2421,6 +2446,7 @@ function renderPublishPopover() {
               </div>`;
             }
             return `<div style="display:flex;flex-direction:column;gap:6px;">
+              ${nextActionHtml}
               ${prePushHtml}
               <div class="pg-pub-stage ${!ciPassed ? 'is-current' : ''}">
                 <div class="pg-pub-stage-header-row">
@@ -4475,19 +4501,53 @@ function renderSettingsDrawer() {
                         )
                         .join('')}
                     </select>
-                    <button id="btn-gh-login-web" class="pg-btn" ${ghLoginInFlight ? 'disabled' : ''} type="button" title="Run gh auth login --web">${ghLoginInFlight ? 'Opening…' : '+ Add'}</button>
+                    <button id="btn-gh-login-web" class="pg-btn" ${ghLoginInFlight ? 'disabled' : ''} type="button" title="Sign in to GitHub in your browser (requests workflow scope)">${ghLoginInFlight ? 'Waiting…' : '+ Add'}</button>
                     ${
                       draft.githubAccount
-                        ? `<button id="btn-gh-req-disconnect" class="pg-btn" type="button" title="Unpin from this workspace only — keeps gh login on your Mac">Disconnect (App)</button>`
+                        ? `<button id="btn-gh-req-disconnect" class="pg-btn" type="button" title="Unpin from this workspace only — keeps gh login on this computer">Disconnect (App)</button>`
                         : ''
                     }
                     ${
                       draft.githubAccount || g.ghLogin
-                        ? `<button id="btn-gh-req-remove" class="pg-btn" ${ghLogoutInFlight ? 'disabled' : ''} type="button" title="Sign this account out of gh on your machine">Remove (Mac)</button>`
+                        ? `<button id="btn-gh-req-remove" class="pg-btn" ${ghLogoutInFlight ? 'disabled' : ''} type="button" title="Sign this account out of gh on this computer">Remove (this computer)</button>`
                         : ''
                     }
                     <button id="btn-gh-refresh-accounts" class="pg-btn" type="button" title="Refresh GitHub accounts">↻</button>
                   </div>
+                  ${
+                    !g.ghInstalled
+                      ? (() => {
+                          const inst = getCliInstallCommand('gh', detectUiPlatform());
+                          return `<div class="pg-subcard" style="background:var(--pg-bg-elevated);padding:7px 10px;gap:4px;">
+                            <div class="pg-subtitle" style="font-size:11px;color:var(--pg-warning);">GitHub CLI (<code>gh</code>) is not installed on this computer.</div>
+                            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                              <code style="font-size:10.5px;">${escapeHtml(inst.command)}</code>
+                              <button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(inst.url)}">${escapeHtml(inst.label)} ↗</button>
+                            </div>
+                          </div>`;
+                        })()
+                      : ''
+                  }
+                  ${
+                    ghLoginInFlight
+                      ? `<div class="pg-subcard" style="background:var(--pg-bg-elevated);padding:8px 10px;gap:6px;">
+                           <div class="pg-card-head">
+                             <strong style="font-size:11.5px;">GitHub browser sign-in (workflow scope)</strong>
+                             <button id="btn-gh-cancel-login" class="pg-btn" type="button" style="height:22px;font-size:10.5px;">Cancel</button>
+                           </div>
+                           ${
+                             ghLoginCode
+                               ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                                    <span class="pg-subtitle" style="font-size:11px;">One-time code:</span>
+                                    <code style="font-size:13px;font-weight:700;letter-spacing:0.06em;">${escapeHtml(ghLoginCode)}</code>
+                                    <button id="btn-gh-copy-code" class="pg-btn" type="button" style="height:22px;font-size:10.5px;">Copy</button>
+                                    ${ghLoginUrl ? `<button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(ghLoginUrl)}">Open GitHub ↗</button>` : ''}
+                                  </div>`
+                               : `<div class="pg-subtitle" style="font-size:11px;">Requesting one-time code from GitHub…</div>`
+                           }
+                         </div>`
+                      : ''
+                  }
                   ${
                     confirmDisconnectGhApp && draft.githubAccount
                       ? `<div class="pg-confirm-box">
@@ -4502,9 +4562,9 @@ function renderSettingsDrawer() {
                   ${
                     confirmRemoveGhAccount && (draft.githubAccount || g.ghLogin)
                       ? `<div class="pg-confirm-box">
-                           <span>Sign <strong>@${escapeHtml(draft.githubAccount || g.ghLogin)}</strong> out of <code>gh</code> on this machine? Other accounts stay signed in.</span>
+                           <span>Sign <strong>@${escapeHtml(draft.githubAccount || g.ghLogin)}</strong> out of <code>gh</code> on this computer? Other accounts stay signed in.</span>
                            <div class="pg-actions-row">
-                             <button id="btn-gh-confirm-remove" class="pg-btn danger" type="button">Remove (Mac)</button>
+                             <button id="btn-gh-confirm-remove" class="pg-btn danger" type="button">Remove (this computer)</button>
                              <button id="btn-gh-cancel-remove" class="pg-btn" type="button">Cancel</button>
                            </div>
                          </div>`
@@ -4513,8 +4573,16 @@ function renderSettingsDrawer() {
                 </div>`
               : ''
           }
+          <label class="pg-field-label" style="margin-bottom:6px;">CI Strategy
+            <select id="set-ci-strategy" class="pg-input" style="height:28px;font-size:11.5px;">
+              ${CI_STRATEGY_OPTIONS.map(
+                (opt) =>
+                  `<option value="${opt.id}" ${(s.github?.ciStrategy || 'keep_existing') === opt.id ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`,
+              ).join('')}
+            </select>
+          </label>
           <details class="pg-details" style="margin-bottom:4px;">
-            <summary>PR Rules &amp; Sync Gate</summary>
+            <summary>PR Rules</summary>
             <div class="pg-field-grid" style="padding-top:6px;">
               <label class="pg-field-label">PR Template Path
                 <input id="set-pr-template" class="pg-input mono" type="text" style="height:28px;font-size:11.5px;" placeholder=".github/pull_request_template.md" value="${escapeHtml(s.github?.prTemplate || '')}" />
@@ -4525,13 +4593,6 @@ function renderSettingsDrawer() {
               </label>
               <label class="pg-field-label">Push Env Flags (opt-in, KEY=VALUE)
                 <input id="set-gh-push-env" class="pg-input mono" type="text" style="height:28px;font-size:11.5px;" placeholder="MY_FLAG=1 OTHER=true" value="${escapeHtml(Object.entries(s.github?.pushEnv || {}).map(([k, v]) => `${k}=${v}`).join(' '))}" />
-              </label>
-              <label class="pg-field-label">Require GitHub Sync on Publish
-                <select id="set-gh-gate" class="pg-input" style="height:28px;font-size:11.5px;" title="Choose whether and when to require a clean, pushed GitHub branch while publishing">
-                  <option value="off" ${(s.githubGate || 'off') === 'off' ? 'selected' : ''}>Optional (default)</option>
-                  <option value="before_stage" ${s.githubGate === 'before_stage' ? 'selected' : ''}>Required before Deploy to Stage</option>
-                  <option value="before_prod" ${s.githubGate === 'before_prod' ? 'selected' : ''}>Required before Production</option>
-                </select>
               </label>
             </div>
           </details>
@@ -4754,26 +4815,6 @@ function renderSettingsDrawer() {
                     })()
                   : ''
               }
-              <div style="border-top:1px solid var(--pg-border);padding-top:10px;margin-top:4px;display:flex;flex-direction:column;gap:6px;">
-                <strong style="font-size:11.5px;">CI &amp; Keyless Cloud Setup</strong>
-                <div class="pg-actions-row" style="flex-wrap:wrap;gap:5px;">
-                  <button id="btn-scaffold-gh-kit" class="pg-btn" type="button">Add GitHub Metadata Kit</button>
-                  <button id="btn-scaffold-verify-skill" class="pg-btn" type="button">Create CI-Ready Skill</button>
-                  <button id="btn-preview-wif" class="pg-btn" type="button">Preview Keyless WIF Setup</button>
-                </div>
-                ${
-                  wifPlanPreview
-                    ? wifPlanPreview.ok
-                      ? `<div class="pg-pub-health-strip" style="flex-direction:column;align-items:flex-start;gap:5px;">
-                           <div style="font-size:11px;font-weight:600;">WIF Plan · ${escapeHtml(wifPlanPreview.repoSlug || '')} → ${escapeHtml(wifPlanPreview.projectId || '')}</div>
-                           <div class="pg-subtitle" style="font-size:10.5px;">Variables only: <code>${escapeHtml((wifPlanPreview.variablesOnly || []).join(', '))}</code></div>
-                           <pre class="pg-console-pre" style="max-height:140px;font-size:10px;width:100%;">${escapeHtml((wifPlanPreview.commands || []).join('\n'))}</pre>
-                           <div class="pg-subtitle" style="font-size:10.5px;">Optional app secrets (add names manually in GitHub Settings — never paste values in chat): ${(wifPlanPreview.optionalSecretNamesChecklist || []).map((x) => `<code>${escapeHtml(x.split(' ')[0])}</code>`).join(', ')}</div>
-                         </div>`
-                      : `<div class="pg-subtitle" style="color:var(--pg-warning,#f59e0b);font-size:11px;">${escapeHtml(wifPlanPreview.error || 'Provide repository & GCP Project ID first.')}</div>`
-                    : ''
-                }
-              </div>
               ${
                 confirmPushMainSettings && onDefaultBranchGh
                   ? `<div class="pg-confirm-box" role="alertdialog" aria-label="Confirm direct push to protected branch">
@@ -4898,29 +4939,6 @@ function renderSettingsDrawer() {
       }
       void triggerStep('git_sync', false, '');
     });
-    document.getElementById('btn-scaffold-gh-kit')?.addEventListener('click', async () => {
-      const res = await callAppTool('app_scaffold_github_kit', {});
-      const out = res.structuredContent as { created?: string[]; skipped?: string[] } | undefined;
-      showToast(
-        out
-          ? `Metadata Kit: created ${out.created?.length || 0}, skipped ${out.skipped?.length || 0} existing.`
-          : 'GitHub Metadata Kit checked.',
-      );
-    });
-    document.getElementById('btn-scaffold-verify-skill')?.addEventListener('click', async () => {
-      const res = await callAppTool('app_scaffold_verify_skill', {});
-      const out = res.structuredContent as { status?: string; path?: string } | undefined;
-      showToast(
-        out?.status === 'created'
-          ? `Created ${out.path}`
-          : 'verify-ready skill already exists (never overwritten).',
-      );
-    });
-    document.getElementById('btn-preview-wif')?.addEventListener('click', async () => {
-      const res = await callAppTool('app_preview_wif_setup', {});
-      wifPlanPreview = (res.structuredContent || { ok: false, error: 'Could not build WIF plan.' }) as typeof wifPlanPreview;
-      renderSettingsDrawer();
-    });
 
     document.getElementById('gh-pr-options-details')?.addEventListener('toggle', async (ev) => {
       const det = ev.currentTarget as HTMLDetailsElement | null;
@@ -5035,21 +5053,16 @@ function renderSettingsDrawer() {
       const count = Object.keys(pushEnv).length;
       showToast(count > 0 ? `Saved ${count} push env flag(s) (child process only).` : 'Cleared push env flags.');
     });
-    const ghGateSel = document.getElementById('set-gh-gate') as HTMLSelectElement | null;
-    ghGateSel?.addEventListener('change', async () => {
-      const targetGate = ghGateSel.value as 'off' | 'before_stage' | 'before_prod';
-      const res = await callAppTool('app_save_settings', { githubGate: targetGate });
+    const ciStrategySel = document.getElementById('set-ci-strategy') as HTMLSelectElement | null;
+    ciStrategySel?.addEventListener('change', async () => {
+      const ciStrategy = ciStrategySel.value as 'keep_existing' | 'basic' | 'standard' | 'strict';
+      const res = await callAppTool('app_save_settings', { github: { ciStrategy } });
       if (res.structuredContent) {
         applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
         renderSettingsDrawer();
       }
-      showToast(
-        targetGate === 'before_stage'
-          ? 'GitHub sync is now required before Deploy to Stage.'
-          : targetGate === 'before_prod'
-            ? 'GitHub sync is now required before Production.'
-            : 'GitHub sync is now optional during Publish.',
-      );
+      const chosen = CI_STRATEGY_OPTIONS.find((o) => o.id === ciStrategy);
+      showToast(`CI strategy saved: ${chosen?.label || ciStrategy}.`);
     });
 
     document.getElementById('btn-gh-clean-merged')?.addEventListener('click', async () => {
@@ -5062,11 +5075,84 @@ function renderSettingsDrawer() {
     });
     document.getElementById('btn-gh-login-web')?.addEventListener('click', async () => {
       ghLoginInFlight = true;
+      ghLoginCode = '';
+      ghLoginUrl = '';
       renderSettingsDrawer();
-      const res = await callAppTool('app_github_login_web', {});
+      const res = await callAppTool('app_github_login_web', { action: 'start' });
+      const data = res.structuredContent as { status?: string; code?: string; verificationUrl?: string; error?: string } | undefined;
+      if (res.isError || data?.status === 'failed') {
+        ghLoginInFlight = false;
+        stopGhLoginPolling();
+        renderSettingsDrawer();
+        showToast(data?.error || 'Could not start GitHub browser sign-in.');
+        return;
+      }
+      ghLoginCode = data?.code || '';
+      ghLoginUrl = data?.verificationUrl || '';
+      renderSettingsDrawer();
+      stopGhLoginPolling();
+      ghLoginPollTimer = window.setInterval(async () => {
+        const pollRes = await callAppTool('app_github_login_web', { action: 'status' });
+        const st = pollRes.structuredContent as
+          | { status?: string; code?: string; verificationUrl?: string; error?: string; snapshot?: PipeGravitySnapshot }
+          | undefined;
+        let dirty = false;
+        if (st?.code && st.code !== ghLoginCode) {
+          ghLoginCode = st.code;
+          dirty = true;
+        }
+        if (st?.verificationUrl && st.verificationUrl !== ghLoginUrl) {
+          ghLoginUrl = st.verificationUrl;
+          dirty = true;
+        }
+        if (st?.status === 'completed') {
+          stopGhLoginPolling();
+          ghLoginInFlight = false;
+          ghLoginCode = '';
+          ghLoginUrl = '';
+          if (st.snapshot) {
+            applySnapshot(st.snapshot);
+            ensureSettingsDraft(true);
+          } else {
+            const refreshed = await callAppTool('app_get_status', {});
+            if (refreshed.structuredContent) {
+              applySnapshot(refreshed.structuredContent as unknown as PipeGravitySnapshot);
+              ensureSettingsDraft(true);
+            }
+          }
+          renderSettingsDrawer();
+          showToast('GitHub connected with workflow scope.');
+          return;
+        }
+        if (st?.status === 'failed' || st?.status === 'cancelled') {
+          stopGhLoginPolling();
+          ghLoginInFlight = false;
+          ghLoginCode = '';
+          ghLoginUrl = '';
+          renderSettingsDrawer();
+          if (st.status === 'failed') showToast(st.error || 'GitHub sign-in failed.');
+          return;
+        }
+        if (dirty) renderSettingsDrawer();
+      }, 1200);
+    });
+    document.getElementById('btn-gh-cancel-login')?.addEventListener('click', async () => {
+      stopGhLoginPolling();
       ghLoginInFlight = false;
+      ghLoginCode = '';
+      ghLoginUrl = '';
+      await callAppTool('app_github_login_web', { action: 'cancel' });
       renderSettingsDrawer();
-      showToast(res.isError ? 'Could not launch gh auth login --web.' : 'Opened browser login — click ↻ when finished.');
+      showToast('GitHub sign-in cancelled.');
+    });
+    document.getElementById('btn-gh-copy-code')?.addEventListener('click', async () => {
+      if (!ghLoginCode) return;
+      try {
+        await navigator.clipboard.writeText(ghLoginCode);
+        showToast(`Copied code ${ghLoginCode}`);
+      } catch {
+        showToast(`Code: ${ghLoginCode}`);
+      }
     });
     document.getElementById('btn-gh-req-disconnect')?.addEventListener('click', () => {
       confirmDisconnectGhApp = true;
@@ -5085,7 +5171,7 @@ function renderSettingsDrawer() {
         ensureSettingsDraft(true);
       }
       renderSettingsDrawer();
-      showToast('Unpinned GitHub account from this workspace (Mac login untouched).');
+      showToast('Unpinned GitHub account from this workspace (login on this computer untouched).');
     });
     document.getElementById('btn-gh-req-remove')?.addEventListener('click', () => {
       confirmRemoveGhAccount = true;
@@ -5109,7 +5195,7 @@ function renderSettingsDrawer() {
         ensureSettingsDraft(true);
       }
       renderSettingsDrawer();
-      showToast(res.isError ? `Could not remove @${target}.` : `Removed @${target} from gh on this Mac.`);
+      showToast(res.isError ? `Could not remove @${target}.` : `Removed @${target} from gh on this computer.`);
     });
     document.getElementById('btn-gh-refresh-accounts')?.addEventListener('click', async () => {
       const res = await callAppTool('app_get_status', {});
@@ -5573,7 +5659,16 @@ function renderSettingsDrawer() {
             </div>
             ${
               !cloudGcloudInstalled
-                ? `<div class="pg-subtitle" style="color:var(--pg-warning);">Google Cloud CLI (<code>gcloud</code>) was not detected on PATH. You can still enter a Project ID &amp; Region manually below.</div>`
+                ? (() => {
+                    const inst = getCliInstallCommand('gcloud', detectUiPlatform());
+                    return `<div class="pg-subcard" style="background:var(--pg-bg-elevated);padding:7px 10px;gap:4px;">
+                      <div class="pg-subtitle" style="font-size:11px;color:var(--pg-warning);">Google Cloud CLI (<code>gcloud</code>) is not installed on this computer. You can still enter a Project ID &amp; Region manually below.</div>
+                      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                        <code style="font-size:10.5px;">${escapeHtml(inst.command)}</code>
+                        <button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(inst.url)}">${escapeHtml(inst.label)} ↗</button>
+                      </div>
+                    </div>`;
+                  })()
                 : ''
             }
             <div class="pg-field-grid">
@@ -5594,7 +5689,7 @@ function renderSettingsDrawer() {
                   ${
                     !cloudLoginInFlight && draft.gcpAccount
                       ? `<button id="btn-cloud-req-disconnect" class="pg-btn" type="button" title="Disconnect Google Cloud from this app only (keeps your gcloud sign-in)">Disconnect (App)</button>
-                         <button id="btn-cloud-req-revoke" class="pg-btn" ${cloudRevokeInFlight ? 'disabled' : ''} type="button" title="Sign this Google account out of gcloud on your entire machine">Remove (Mac)</button>`
+                         <button id="btn-cloud-req-revoke" class="pg-btn" ${cloudRevokeInFlight ? 'disabled' : ''} type="button" title="Sign this Google account out of gcloud on this computer">Remove (this computer)</button>`
                       : ''
                   }
                   <button id="btn-cloud-refresh-accounts" class="pg-btn" ${cloudAccountsLoading ? 'disabled' : ''} type="button" title="Refresh signed-in accounts">↻</button>

@@ -57,12 +57,14 @@ import {
 import { initEnvFromExample, runEnvDoctor } from './env-doctor.mjs';
 import {
   cleanSquashMergedBranches,
+  cancelGithubWebLogin,
   cloneGitRepository,
   createBranchAndDraftPr,
   createPullRequest,
   ensureEnvGitignored,
   executeGitSync,
   fetchGitRemotesAsync,
+  getGithubWebLoginStatus,
   githubCollabAction,
   initGitRepository,
   listCheckpoints,
@@ -1287,10 +1289,13 @@ const TOOLS = [
   {
     name: 'app_github_login_web',
     title: 'Add GitHub Account (Browser)',
-    description: 'Launches `gh auth login --web` non-blockingly to add or re-authenticate a GitHub account.',
+    description: 'Starts, polls, or cancels `gh auth login --web` (with `workflow` scope), returning the one-time device code and verification URL.',
     inputSchema: {
       type: 'object',
-      properties: { workspacePath: { type: 'string' } },
+      properties: {
+        workspacePath: { type: 'string' },
+        action: { type: 'string', enum: ['start', 'status', 'cancel'] },
+      },
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -1431,6 +1436,7 @@ const TOOLS = [
             baseBranch: { type: 'string' },
             prTemplate: { type: 'string' },
             requireConventionalTitle: { type: 'boolean' },
+            ciStrategy: { type: 'string', enum: ['keep_existing', 'basic', 'standard', 'strict'] },
             pushEnv: { type: 'object', additionalProperties: { type: 'string' } },
           },
           additionalProperties: false,
@@ -2205,6 +2211,10 @@ async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {
             ...(args.github.prTemplate !== undefined ? { prTemplate: String(args.github.prTemplate).trim() } : {}),
             ...(typeof args.github.requireConventionalTitle === 'boolean'
               ? { requireConventionalTitle: args.github.requireConventionalTitle }
+              : {}),
+            ...(typeof args.github.ciStrategy === 'string' &&
+            ['keep_existing', 'basic', 'standard', 'strict'].includes(args.github.ciStrategy)
+              ? { ciStrategy: args.github.ciStrategy }
               : {}),
             ...(args.github.pushEnv !== undefined && typeof args.github.pushEnv === 'object' && args.github.pushEnv !== null && !Array.isArray(args.github.pushEnv)
               ? { pushEnv: args.github.pushEnv }
@@ -4016,11 +4026,18 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'app_github_login_web') {
-    const loginRes = startGithubWebLogin();
+    const action = String(args.action || 'start').trim().toLowerCase();
+    const loginRes =
+      action === 'status'
+        ? getGithubWebLoginStatus()
+        : action === 'cancel'
+          ? cancelGithubWebLogin()
+          : startGithubWebLogin();
+    const snap = loginRes.status === 'completed' ? buildSnapshot(resolveRequestWorkspace(args)) : undefined;
     return {
       isError: !loginRes.ok,
       content: [{ type: 'text', text: loginRes.ok ? loginRes.message : loginRes.error }],
-      structuredContent: loginRes,
+      structuredContent: snap ? { ...loginRes, snapshot: snap } : loginRes,
     };
   }
 
@@ -4685,6 +4702,7 @@ async function handleToolCall(name, args = {}) {
       pushEnv: stack.github?.pushEnv || null,
       applyPushEnv: args.applyPushEnv === true,
       requireConventionalTitle: stack.github?.requireConventionalTitle === true,
+      ciStrategy: stack.github?.ciStrategy || 'keep_existing',
     });
     const snap = await buildSnapshot(ws, { draftPrResult: pr });
     return {
