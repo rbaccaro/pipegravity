@@ -3074,11 +3074,11 @@ ${c.stack}
                     <option value="">${t.ghAuthenticated?`Default active gh (@${g(t.ghLogin||"auto")})`:"No GitHub account signed in"}</option>
                     ${Array.from(new Set([...(t.ghAccounts||[]).map(j=>j.login),...s.githubAccount?[s.githubAccount]:[]])).map(j=>`<option value="${g(j)}" ${j===s.githubAccount?"selected":""}>@${g(j)}</option>`).join("")}
                   </select>
-                  <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:wrap;">
-                    <button id="btn-gh-login-web" class="pg-btn" ${Kn?"disabled":""} type="button" title="Sign in to GitHub in your browser (requests workflow scope)">${Kn?"Waiting\u2026":"+ Add"}</button>
-                    ${s.githubAccount?'<button id="btn-gh-req-disconnect" class="pg-btn" type="button" title="Unpin from this workspace only \u2014 keeps gh login on this computer">Unpin Account</button>':""}
-                    ${s.githubAccount||t.ghLogin?`<button id="btn-gh-req-remove" class="pg-btn" ${Eg?"disabled":""} type="button" title="Sign this account out of gh on this computer">Remove (this computer)</button>`:""}
-                    <button id="btn-gh-refresh-accounts" class="pg-btn" type="button" title="Refresh GitHub accounts">\u21BB</button>
+                  <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:nowrap;gap:5px;overflow-x:auto;">
+                    <button id="btn-gh-login-web" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" ${Kn?"disabled":""} type="button" title="Sign in to GitHub in your browser (requests workflow scope)">${Kn?"Waiting\u2026":"+ Add"}</button>
+                    ${s.githubAccount?'<button id="btn-gh-req-disconnect" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button" title="Unpin from this workspace only \u2014 keeps gh login on this computer">Unpin</button>':""}
+                    ${s.githubAccount||t.ghLogin?`<button id="btn-gh-req-remove" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" ${Eg?"disabled":""} type="button" title="Sign this account out of gh on this computer">Remove</button>`:""}
+                    <button id="btn-gh-refresh-accounts" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button" title="Refresh GitHub accounts">\u21BB</button>
                   </div>
                   ${t.ghInstalled?"":(()=>{let j=kg("gh",Jv());return`<div class="pg-subcard" style="background:var(--pg-bg-elevated);padding:7px 10px;gap:4px;">
                             <div class="pg-subtitle" style="font-size:11px;color:var(--pg-warning);">GitHub CLI (<code>gh</code>) is not installed on this computer.</div>
@@ -3127,11 +3127,11 @@ ${c.stack}
                      <button id="btn-save-remote-url" class="pg-btn primary" ${n?"disabled":""} type="button">Save</button>
                      <button id="btn-cancel-remote-url" class="pg-btn" type="button">Cancel</button>
                    </div>`:`<input class="pg-input mono" style="width:100%;height:28px;font-size:11.5px;opacity:0.9;" type="text" readonly value="${g(Et)}" title="${g(at||t.remoteUrl)}" />
-                   <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:wrap;">
-                     ${at?`<button class="pg-btn" data-ext-url="${g(at)}" type="button" title="Open on GitHub">Open \u2197</button>`:""}
-                     <button id="btn-toggle-remote-url" class="pg-btn" type="button">Change</button>
-                     <button id="btn-req-disconnect-remote" class="pg-btn" type="button">Unlink</button>
-                     ${Ue?"":t.isFork?`<button id="btn-sync-upstream" class="pg-btn" ${n?"disabled":""} type="button">Sync</button>`:'<button id="btn-fork-repo" class="pg-btn" type="button">Fork</button>'}
+                   <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:nowrap;gap:5px;overflow-x:auto;">
+                     ${at?`<button class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" data-ext-url="${g(at)}" type="button" title="Open on GitHub">Open \u2197</button>`:""}
+                     <button id="btn-toggle-remote-url" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button">Change</button>
+                     <button id="btn-req-disconnect-remote" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button">Unlink</button>
+                     ${Ue?"":t.isFork?`<button id="btn-sync-upstream" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" ${n?"disabled":""} type="button">Sync</button>`:'<button id="btn-fork-repo" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button">Fork</button>'}
                    </div>
                    ${ea?`<div class="pg-confirm-box">
                             <span>Unlink <strong>origin</strong> remote? Local files &amp; history stay safe.</span>
@@ -3196,14 +3196,14 @@ ${c.stack}
                        <div class="pg-subtitle mono" style="font-size:10.5px;">${g(ta.slice(0,4).join(", "))}</div>
                        <button id="btn-gh-resolve-conflict" class="pg-btn primary" style="align-self:flex-start;" type="button">${P.sparkles} Resolve Conflict in Chat</button>
                      </div>`:""}
-              <div class="pg-actions-row">
-                <button id="btn-gh-rebase-latest" class="pg-btn ${x>0?"primary":""}" ${n||na?"disabled":""} type="button" title="Fetch and rebase onto latest remote commits (autostashes local edits)">
-                  ${na?"Rebasing\u2026":x>0?`\u2193 Pull & Rebase (${x})`:"\u2193 Pull / Rebase"}
+              <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:nowrap;gap:5px;overflow-x:auto;">
+                <button id="btn-gh-rebase-latest" class="pg-btn ${x>0?"primary":""}" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" ${n||na?"disabled":""} type="button" aria-label="Pull & Rebase" title="Fetch and rebase onto latest remote commits (autostashes local edits)">
+                  ${na?"Rebasing\u2026":x>0?`\u2193 Pull (${x})`:"\u2193 Pull"}
                 </button>
-                ${t.localBranches.length>1?`<button id="btn-gh-clean-merged" class="pg-btn" ${n?"disabled":""} type="button" title="Safely delete only branches already merged into ${g(T)} (exact SHA check)">Clean Merged</button>`:""}
-                ${f>0?`<button id="btn-git-sync" class="pg-btn ${x===0?"primary":""}" ${n?"disabled":""} type="button">${G?`\u2191 Push to ${g(t.branch)}`:`\u2191 Push (${f})`}</button>`:""}
-                ${Ue&&t.remotePrUrl?`<button class="pg-btn" data-ext-url="${g(t.remotePrUrl)}" type="button">${P.branch} Open ${ze==="gitlab"?"MR":"PR"} \u2197</button>`:`<button id="btn-jump-publish-pr" class="pg-btn" type="button">${P.branch} Open PR \u2192</button>`}
-                ${zg&&i?`<button id="btn-ask-merge-help" class="pg-btn primary" type="button">${P.sparkles} Resolve Merge</button>`:""}
+                ${t.localBranches.length>1?`<button id="btn-gh-clean-merged" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" ${n?"disabled":""} type="button" title="Safely delete only branches already merged into ${g(T)} (exact SHA check)">Clean</button>`:""}
+                ${f>0?`<button id="btn-git-sync" class="pg-btn ${x===0?"primary":""}" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" ${n?"disabled":""} type="button">${G?"\u2191 Push":`\u2191 Push (${f})`}</button>`:""}
+                ${Ue&&t.remotePrUrl?`<button class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" data-ext-url="${g(t.remotePrUrl)}" type="button">${P.branch} ${ze==="gitlab"?"MR":"PR"} \u2197</button>`:`<button id="btn-jump-publish-pr" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button" title="Open Draft Pull Request">${P.branch} PR \u2192</button>`}
+                ${zg&&i?`<button id="btn-ask-merge-help" class="pg-btn primary" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button">${P.sparkles} Resolve</button>`:""}
               </div>
               ${u.draftPrResult?.ok&&u.draftPrResult.metadata?(()=>{let j=u.draftPrResult.metadata,E=Array.isArray(j.labels)&&j.labels.length>0?j.labels.join(", "):"None";return`<div class="pg-pub-health-strip" style="flex-direction:column;align-items:flex-start;gap:4px;">
                         <div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:6px;">

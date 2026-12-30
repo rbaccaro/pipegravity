@@ -4565,19 +4565,19 @@ function renderSettingsDrawer() {
                       )
                       .join('')}
                   </select>
-                  <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:wrap;">
-                    <button id="btn-gh-login-web" class="pg-btn" ${ghLoginInFlight ? 'disabled' : ''} type="button" title="Sign in to GitHub in your browser (requests workflow scope)">${ghLoginInFlight ? 'Waiting…' : '+ Add'}</button>
+                  <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:nowrap;gap:5px;overflow-x:auto;">
+                    <button id="btn-gh-login-web" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" ${ghLoginInFlight ? 'disabled' : ''} type="button" title="Sign in to GitHub in your browser (requests workflow scope)">${ghLoginInFlight ? 'Waiting…' : '+ Add'}</button>
                     ${
                       draft.githubAccount
-                        ? `<button id="btn-gh-req-disconnect" class="pg-btn" type="button" title="Unpin from this workspace only — keeps gh login on this computer">Unpin Account</button>`
+                        ? `<button id="btn-gh-req-disconnect" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button" title="Unpin from this workspace only — keeps gh login on this computer">Unpin</button>`
                         : ''
                     }
                     ${
                       draft.githubAccount || g.ghLogin
-                        ? `<button id="btn-gh-req-remove" class="pg-btn" ${ghLogoutInFlight ? 'disabled' : ''} type="button" title="Sign this account out of gh on this computer">Remove (this computer)</button>`
+                        ? `<button id="btn-gh-req-remove" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" ${ghLogoutInFlight ? 'disabled' : ''} type="button" title="Sign this account out of gh on this computer">Remove</button>`
                         : ''
                     }
-                    <button id="btn-gh-refresh-accounts" class="pg-btn" type="button" title="Refresh GitHub accounts">↻</button>
+                    <button id="btn-gh-refresh-accounts" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button" title="Refresh GitHub accounts">↻</button>
                   </div>
                   ${
                     !g.ghInstalled
@@ -4655,15 +4655,15 @@ function renderSettingsDrawer() {
                      <button id="btn-cancel-remote-url" class="pg-btn" type="button">Cancel</button>
                    </div>`
                 : `<input class="pg-input mono" style="width:100%;height:28px;font-size:11.5px;opacity:0.9;" type="text" readonly value="${escapeHtml(displayRepoHost)}" title="${escapeHtml(clickableRepoUrl || g.remoteUrl)}" />
-                   <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:wrap;">
-                     ${clickableRepoUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(clickableRepoUrl)}" type="button" title="Open on GitHub">Open ↗</button>` : ''}
-                     <button id="btn-toggle-remote-url" class="pg-btn" type="button">Change</button>
-                     <button id="btn-req-disconnect-remote" class="pg-btn" type="button">Unlink</button>
+                   <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:nowrap;gap:5px;overflow-x:auto;">
+                     ${clickableRepoUrl ? `<button class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" data-ext-url="${escapeHtml(clickableRepoUrl)}" type="button" title="Open on GitHub">Open ↗</button>` : ''}
+                     <button id="btn-toggle-remote-url" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button">Change</button>
+                     <button id="btn-req-disconnect-remote" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button">Unlink</button>
                      ${
                        !isNonGithubWebHost
                          ? g.isFork
-                           ? `<button id="btn-sync-upstream" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button">Sync</button>`
-                           : `<button id="btn-fork-repo" class="pg-btn" type="button">Fork</button>`
+                           ? `<button id="btn-sync-upstream" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" ${isRunning ? 'disabled' : ''} type="button">Sync</button>`
+                           : `<button id="btn-fork-repo" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button">Fork</button>`
                          : ''
                      }
                    </div>
@@ -4779,28 +4779,28 @@ function renderSettingsDrawer() {
                      </div>`
                   : ''
               }
-              <div class="pg-actions-row">
-                <button id="btn-gh-rebase-latest" class="pg-btn ${totalBehind > 0 ? 'primary' : ''}" ${isRunning || rebasingLatest ? 'disabled' : ''} type="button" title="Fetch and rebase onto latest remote commits (autostashes local edits)">
-                  ${rebasingLatest ? 'Rebasing…' : totalBehind > 0 ? `↓ Pull & Rebase (${totalBehind})` : '↓ Pull / Rebase'}
+              <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:nowrap;gap:5px;overflow-x:auto;">
+                <button id="btn-gh-rebase-latest" class="pg-btn ${totalBehind > 0 ? 'primary' : ''}" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" ${isRunning || rebasingLatest ? 'disabled' : ''} type="button" aria-label="Pull & Rebase" title="Fetch and rebase onto latest remote commits (autostashes local edits)">
+                  ${rebasingLatest ? 'Rebasing…' : totalBehind > 0 ? `↓ Pull (${totalBehind})` : '↓ Pull'}
                 </button>
                 ${
                   g.localBranches.length > 1
-                    ? `<button id="btn-gh-clean-merged" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button" title="Safely delete only branches already merged into ${escapeHtml(defaultBranchName)} (exact SHA check)">Clean Merged</button>`
+                    ? `<button id="btn-gh-clean-merged" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" ${isRunning ? 'disabled' : ''} type="button" title="Safely delete only branches already merged into ${escapeHtml(defaultBranchName)} (exact SHA check)">Clean</button>`
                     : ''
                 }
                 ${
                   pendingSyncCount > 0
-                    ? `<button id="btn-git-sync" class="pg-btn ${totalBehind === 0 ? 'primary' : ''}" ${isRunning ? 'disabled' : ''} type="button">${onDefaultBranchGh ? `↑ Push to ${escapeHtml(g.branch)}` : `↑ Push (${pendingSyncCount})`}</button>`
+                    ? `<button id="btn-git-sync" class="pg-btn ${totalBehind === 0 ? 'primary' : ''}" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" ${isRunning ? 'disabled' : ''} type="button">${onDefaultBranchGh ? `↑ Push` : `↑ Push (${pendingSyncCount})`}</button>`
                     : ''
                 }
                 ${
                   isNonGithubWebHost && g.remotePrUrl
-                    ? `<button class="pg-btn" data-ext-url="${escapeHtml(g.remotePrUrl)}" type="button">${ICONS.branch} Open ${remoteHostType === 'gitlab' ? 'MR' : 'PR'} ↗</button>`
-                    : `<button id="btn-jump-publish-pr" class="pg-btn" type="button">${ICONS.branch} Open PR →</button>`
+                    ? `<button class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" data-ext-url="${escapeHtml(g.remotePrUrl)}" type="button">${ICONS.branch} ${remoteHostType === 'gitlab' ? 'MR' : 'PR'} ↗</button>`
+                    : `<button id="btn-jump-publish-pr" class="pg-btn" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button" title="Open Draft Pull Request">${ICONS.branch} PR →</button>`
                 }
                 ${
                   mergeConflictHint && allowMsg
-                    ? `<button id="btn-ask-merge-help" class="pg-btn primary" type="button">${ICONS.sparkles} Resolve Merge</button>`
+                    ? `<button id="btn-ask-merge-help" class="pg-btn primary" style="height:26px;padding:0 8px;font-size:11px;white-space:nowrap;" type="button">${ICONS.sparkles} Resolve</button>`
                     : ''
                 }
               </div>
