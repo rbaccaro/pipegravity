@@ -4899,13 +4899,20 @@ function renderSettingsDrawer() {
               <strong style="font-size:12.5px;">CI &amp; PR</strong>
             </div>
             <label class="pg-field-label">CI Strategy
-            <select id="set-ci-strategy" class="pg-input" style="height:28px;font-size:11.5px;">
-              ${CI_STRATEGY_OPTIONS.map(
-                (opt) =>
-                  `<option value="${opt.id}" ${(s.github?.ciStrategy || 'keep_existing') === opt.id ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`,
-              ).join('')}
-            </select>
-          </label>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <select id="set-ci-strategy" class="pg-input" style="flex:1;height:28px;font-size:11.5px;">
+                  ${CI_STRATEGY_OPTIONS.map(
+                    (opt) =>
+                      `<option value="${opt.id}" ${(s.github?.ciStrategy || 'keep_existing') === opt.id ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`,
+                  ).join('')}
+                </select>
+                ${
+                  (s.github?.ciStrategy || 'keep_existing') !== 'keep_existing'
+                    ? `<button id="btn-apply-ci-strategy" class="pg-btn primary" type="button" style="height:28px;font-size:11px;" title="Write .github/workflows/pipegravity-ci.yml (never overwrites other workflows or hand edits)">Apply</button>`
+                    : ''
+                }
+              </div>
+            </label>
             <div style="display:flex;flex-direction:column;gap:8px;padding-top:4px;border-top:1px solid var(--pg-border);">
               <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--pg-text-secondary);cursor:pointer;">
                 <input id="set-use-pr-template" type="checkbox" ${s.github?.prTemplate ? 'checked' : ''} />
@@ -5166,6 +5173,12 @@ function renderSettingsDrawer() {
       }
       const chosen = CI_STRATEGY_OPTIONS.find((o) => o.id === ciStrategy);
       showToast(`CI strategy saved: ${chosen?.label || ciStrategy}.`);
+    });
+    document.getElementById('btn-apply-ci-strategy')?.addEventListener('click', async () => {
+      const strategy = (document.getElementById('set-ci-strategy') as HTMLSelectElement | null)?.value || 'keep_existing';
+      const res = await callAppTool('app_apply_ci_strategy', { strategy });
+      const out = res.structuredContent as { ok?: boolean; message?: string } | undefined;
+      showToast(out?.message || (res.isError ? 'Could not write CI workflow.' : 'CI workflow updated.'));
     });
 
     document.getElementById('btn-gh-clean-merged')?.addEventListener('click', async () => {

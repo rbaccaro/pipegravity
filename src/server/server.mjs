@@ -84,6 +84,11 @@ import {
 } from './git-ops.mjs';
 import { inspectAgentContext, scaffoldAgentContextWorkspace } from './agent-context.mjs';
 import {
+  buildPipegravityCiWorkflow,
+  detectWorkspaceCiStack,
+  writePipegravityCiWorkflow,
+} from './ci-strategy.mjs';
+import {
   buildWifBootstrapPlan,
   evaluateCommitChecksProof,
   evaluateWorkflowDispatchGate,
@@ -1188,6 +1193,29 @@ const TOOLS = [
         labels: { type: 'array', items: { type: 'string' } },
         assignee: { type: 'string' },
         milestone: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_apply_ci_strategy',
+    title: 'Apply CI Strategy Workflow',
+    description: 'Detects the workspace stack and writes ONLY .github/workflows/pipegravity-ci.yml with pinned action SHAs and a final gate job. Never overwrites user workflows or hand-edited files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        strategy: { type: 'string', enum: ['keep_existing', 'basic', 'standard', 'strict'] },
+        addons: {
+          type: 'object',
+          properties: {
+            secretScan: { type: 'boolean' },
+            depAudit: { type: 'boolean' },
+          },
+          additionalProperties: false,
+        },
+        dryRun: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -3972,6 +4000,41 @@ async function handleToolCall(name, args = {}) {
         },
       ],
       structuredContent: meta,
+    };
+  }
+
+  if (name === 'app_apply_ci_strategy') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const strategy = String(args.strategy || stack.github?.ciStrategy || 'keep_existing');
+    const baseBranch = String(stack.baseBranch || 'main').trim() || 'main';
+    const addons = args.addons && typeof args.addons === 'object' ? args.addons : {};
+    const out = args.dryRun
+      ? {
+          ...buildPipegravityCiWorkflow({
+            stackInfo: detectWorkspaceCiStack(ws),
+            strategy: /** @type {'keep_existing' | 'basic' | 'standard' | 'strict'} */ (strategy),
+            baseBranch,
+            addons,
+          }),
+          status: 'preview',
+        }
+      : writePipegravityCiWorkflow(ws, {
+          strategy: /** @type {'keep_existing' | 'basic' | 'standard' | 'strict'} */ (strategy),
+          baseBranch,
+          addons,
+        });
+    if (out.ok && !args.dryRun && ['keep_existing', 'basic', 'standard', 'strict'].includes(strategy)) {
+      const prev = getWorkspaceOverrides(ws);
+      setWorkspaceOverrides(ws, {
+        ...prev,
+        github: { ...(prev.github || {}), ciStrategy: strategy },
+      });
+    }
+    return {
+      isError: !out.ok,
+      content: [{ type: 'text', text: out.message }],
+      structuredContent: out,
     };
   }
 
