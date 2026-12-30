@@ -84,6 +84,12 @@ import {
 } from './git-ops.mjs';
 import { inspectAgentContext, scaffoldAgentContextWorkspace } from './agent-context.mjs';
 import {
+  buildKeylessWifCleanupPlan,
+  buildKeylessWifSetupPlan,
+  resolveCloudServiceLink,
+  writePipegravityDeployWorkflow,
+} from './gcloud-deploy.mjs';
+import {
   buildPipegravityCiWorkflow,
   detectWorkspaceCiStack,
   writePipegravityCiWorkflow,
@@ -1193,6 +1199,77 @@ const TOOLS = [
         labels: { type: 'array', items: { type: 'string' } },
         assignee: { type: 'string' },
         milestone: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_resolve_cloud_link',
+    title: 'Resolve Cloud Run Service Link',
+    description: 'Search-first resolver: recovers saved links, asks confirmation on name match, and offers Create only when search succeeded and returned nothing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        searchOk: { type: 'boolean' },
+        searchError: { type: 'string' },
+        services: { type: 'array', items: { type: 'object' } },
+        savedService: { type: 'string' },
+        expectedName: { type: 'string' },
+      },
+      required: ['searchOk'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_build_wif_plan',
+    title: 'Build Keyless WIF Setup Plan',
+    description: 'Generates a least-privilege keyless WIF plan using numeric project number, numeric repository ID, base branch only, zero JSON keys, and GitHub Actions Variables only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string' },
+        projectNumber: { type: 'string' },
+        region: { type: 'string' },
+        repoSlug: { type: 'string' },
+        repoId: { type: 'string' },
+        baseBranch: { type: 'string' },
+        runtimeServiceAccount: { type: 'string' },
+      },
+      required: ['projectId', 'projectNumber', 'region', 'repoSlug', 'repoId', 'baseBranch', 'runtimeServiceAccount'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_build_wif_cleanup_plan',
+    title: 'Build WIF Delete-Connection Plan',
+    description: 'Removes ONLY the PipeGravity-managed pg-deploy-* service account and workloadIdentityUser binding; never deletes services or data.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string' },
+        projectNumber: { type: 'string' },
+        repoId: { type: 'string' },
+        deployServiceAccountEmail: { type: 'string' },
+      },
+      required: ['projectId', 'projectNumber', 'repoId', 'deployServiceAccountEmail'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_apply_deploy_workflow',
+    title: 'Generate PipeGravity Deploy Workflow',
+    description: 'Writes ONLY .github/workflows/pipegravity-deploy.yml with gate re-checks, health check before traffic, rollback, and pinned action SHAs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        stageService: { type: 'string' },
+        prodService: { type: 'string' },
+        healthPath: { type: 'string' },
       },
       additionalProperties: false,
     },
@@ -4000,6 +4077,68 @@ async function handleToolCall(name, args = {}) {
         },
       ],
       structuredContent: meta,
+    };
+  }
+
+  if (name === 'app_resolve_cloud_link') {
+    const out = resolveCloudServiceLink({
+      searchOk: Boolean(args.searchOk),
+      searchError: String(args.searchError || ''),
+      services: Array.isArray(args.services) ? args.services : [],
+      savedService: String(args.savedService || ''),
+      expectedName: String(args.expectedName || ''),
+    });
+    return {
+      isError: out.action === 'blocked',
+      content: [{ type: 'text', text: out.message }],
+      structuredContent: out,
+    };
+  }
+
+  if (name === 'app_build_wif_plan') {
+    const plan = buildKeylessWifSetupPlan({
+      projectId: String(args.projectId || ''),
+      projectNumber: String(args.projectNumber || ''),
+      region: String(args.region || ''),
+      repoSlug: String(args.repoSlug || ''),
+      repoId: String(args.repoId || ''),
+      baseBranch: String(args.baseBranch || ''),
+      runtimeServiceAccount: String(args.runtimeServiceAccount || ''),
+    });
+    return {
+      isError: !plan.ok,
+      content: [{ type: 'text', text: plan.ok ? `Keyless WIF plan ready (${plan.commands.length} commands, 0 JSON keys).` : plan.error }],
+      structuredContent: plan,
+    };
+  }
+
+  if (name === 'app_build_wif_cleanup_plan') {
+    const plan = buildKeylessWifCleanupPlan({
+      projectId: String(args.projectId || ''),
+      projectNumber: String(args.projectNumber || ''),
+      repoId: String(args.repoId || ''),
+      deployServiceAccountEmail: String(args.deployServiceAccountEmail || ''),
+    });
+    return {
+      isError: !plan.ok,
+      content: [{ type: 'text', text: plan.ok ? `Cleanup plan removes only ${plan.deployServiceAccountEmail}.` : plan.error }],
+      structuredContent: plan,
+    };
+  }
+
+  if (name === 'app_apply_deploy_workflow') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const out = writePipegravityDeployWorkflow(ws, {
+      baseBranch: String(stack.baseBranch || 'main').trim() || 'main',
+      stageService: String(args.stageService || stack.cloud?.stageService || ''),
+      prodService: String(args.prodService || stack.cloud?.prodService || ''),
+      healthPath: String(args.healthPath || '/api/health'),
+    });
+    return {
+      isError: !out.ok,
+      content: [{ type: 'text', text: out.message }],
+      structuredContent: out,
     };
   }
 
