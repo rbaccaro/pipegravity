@@ -461,4 +461,21 @@ describe('MCP Timeout & Transport Resilience (-32001 / -32000 / gRPC 4 deadline_
       'keep@example.edu',
     ]);
   });
+
+  it('treats MCP_SERVER_STATUS_PENDING startup errors as transient without masking real permission denials (#76)', () => {
+    const pendingErr = new Error(
+      'MCP error 7: [permission_denied] permission_denied: mcp server "demo_server" is not ready (status MCP_SERVER_STATUS_PENDING)',
+    );
+    expect(isTransientMcpTransportError(pendingErr)).toBe(true);
+    expect(formatMcpErrorForToast(pendingErr)).toBe(
+      'PipeGravity is still starting up — please wait a moment and retry.',
+    );
+
+    const initErr = new Error('mcp server "demo_server" is not ready (status MCP_SERVER_STATUS_INITIALIZING)');
+    expect(isTransientMcpTransportError(initErr)).toBe(true);
+
+    // Real permission denials must NOT be downgraded to transient
+    const realDenied = new Error('MCP error 7: [permission_denied] user lacks access to secret');
+    expect(isTransientMcpTransportError(realDenied)).toBe(false);
+  });
 });
