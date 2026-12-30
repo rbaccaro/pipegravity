@@ -43,7 +43,7 @@ export function resolveGithubConnectionState({
  * Evaluates Google Cloud connection state for a single workspace.
  * Strictly binary: `'connected'` (read-only) or `'disconnected'`.
  *
- * @param {{ account?: string, projectId?: string, region?: string, stageService?: string, prodService?: string, stageWorkflow?: string, prodWorkflow?: string }} input
+ * @param {{ account?: string, projectId?: string, region?: string, stageService?: string, prodService?: string, stageWorkflow?: string, prodWorkflow?: string, skipServiceLink?: boolean }} input
  */
 export function resolveCloudConnectionState({
   account = '',
@@ -53,6 +53,7 @@ export function resolveCloudConnectionState({
   prodService = '',
   stageWorkflow = '',
   prodWorkflow = '',
+  skipServiceLink = false,
 } = {}) {
   const cleanAccount = String(account || '').trim();
   const cleanProject = String(projectId || '').trim();
@@ -61,18 +62,21 @@ export function resolveCloudConnectionState({
   const cleanProd = String(prodService || '').trim();
   const cleanStageWf = String(stageWorkflow || '').trim();
   const cleanProdWf = String(prodWorkflow || '').trim();
-  const connected = Boolean(cleanProject || (cleanAccount && (cleanStage || cleanProd || cleanStageWf || cleanProdWf)));
+  // Item 4: Connected ONLY after the user links Staging, links Production, or presses Skip.
+  // Merely choosing a project leaves the tab disconnected so the service picker stays visible.
+  const hasLinkedResource = Boolean(cleanStage || cleanProd || cleanStageWf || cleanProdWf || skipServiceLink);
+  const connected = Boolean(cleanProject && hasLinkedResource);
   if (!connected) {
     return {
       state: /** @type {'disconnected'} */ ('disconnected'),
       readOnly: false,
-      account: '',
-      projectId: '',
-      region: '',
-      stageService: '',
-      prodService: '',
-      stageWorkflow: '',
-      prodWorkflow: '',
+      account: cleanAccount,
+      projectId: cleanProject,
+      region: cleanRegion,
+      stageService: cleanStage,
+      prodService: cleanProd,
+      stageWorkflow: cleanStageWf,
+      prodWorkflow: cleanProdWf,
     };
   }
   return {
@@ -518,14 +522,17 @@ export function getCliInstallCommand(tool, platform = 'darwin') {
  *   stageLinked?: boolean,
  *   stageAllowed?: boolean,
  *   stageDone?: boolean,
+ *   stageReason?: string,
  *   prodLinked?: boolean,
  *   prodAllowed?: boolean,
  *   prodDone?: boolean,
+ *   prodReason?: string,
  * }} input
  * @returns {{
  *   id: 'connect' | 'send_pr' | 'wait_ci' | 'merge_pr' | 'deploy_stage' | 'promote_prod' | 'done',
  *   label: string,
  *   reason: string,
+ *   blocked: boolean,
  * }}
  */
 export function resolvePublishNextAction({
@@ -536,55 +543,103 @@ export function resolvePublishNextAction({
   stageLinked = false,
   stageAllowed = false,
   stageDone = false,
+  stageReason = '',
   prodLinked = false,
   prodAllowed = false,
   prodDone = false,
+  prodReason = '',
 } = {}) {
   if (!githubConnected) {
     return {
-      id: 'connect',
+      id: /** @type {'connect'} */ ('connect'),
       label: 'Connect Provider',
       reason: 'Connect GitHub to open PRs and run checks.',
+      blocked: false,
     };
   }
   if (hasOpenPr && !prChecksGreen) {
     return {
-      id: 'wait_ci',
+      id: /** @type {'wait_ci'} */ ('wait_ci'),
       label: 'Check PR CI',
       reason: 'Waiting for required GitHub checks to pass before merging.',
+      blocked: true,
     };
   }
   if (hasOpenPr && prChecksGreen) {
     return {
-      id: 'merge_pr',
+      id: /** @type {'merge_pr'} */ ('merge_pr'),
       label: 'Merge PR',
       reason: 'All PR checks passed. Merge to update the base branch.',
+      blocked: false,
     };
   }
   if (hasDirtyOrAhead) {
     return {
-      id: 'send_pr',
+      id: /** @type {'send_pr'} */ ('send_pr'),
       label: 'Send to GitHub (PR)',
       reason: 'Push your changes and open a pull request.',
+      blocked: false,
     };
   }
-  if (stageLinked && !stageDone && stageAllowed) {
+  if (stageLinked && !stageDone) {
+    if (stageAllowed) {
+      return {
+        id: /** @type {'deploy_stage'} */ ('deploy_stage'),
+        label: 'Deploy to Staging',
+        reason: 'Checks passed on this commit. Deploy to Staging next.',
+        blocked: false,
+      };
+    }
     return {
-      id: 'deploy_stage',
-      label: 'Deploy to Staging',
-      reason: 'Checks passed on this commit. Deploy to Staging next.',
+      id: /** @type {'deploy_stage'} */ ('deploy_stage'),
+      label: 'Staging blocked',
+      reason: stageReason || 'Staging is blocked until its gate passes.',
+      blocked: true,
     };
   }
-  if (prodLinked && !prodDone && prodAllowed) {
+  if (prodLinked && !prodDone) {
+    if (prodAllowed) {
+      return {
+        id: /** @type {'promote_prod'} */ ('promote_prod'),
+        label: 'Promote to Production',
+        reason: 'Ready to promote this verified commit to Production.',
+        blocked: false,
+      };
+    }
     return {
-      id: 'promote_prod',
-      label: 'Promote to Production',
-      reason: 'Ready to promote this verified commit to Production.',
+      id: /** @type {'promote_prod'} */ ('promote_prod'),
+      label: 'Production blocked',
+      reason: prodReason || 'Production is blocked until its gate passes.',
+      blocked: true,
     };
   }
   return {
-    id: 'done',
+    id: /** @type {'done'} */ ('done'),
     label: 'Up to date',
-    reason: 'Everything linked is current.',
+    reason: 'Everything linked is current for this commit.',
+    blocked: false,
   };
+}
+
+/**
+ * Extracts an explicit `KEY=VALUE` push-override flag hinted by a local `pre-push` hook error.
+ * 100% project-agnostic — never hardcodes any repository's env var name.
+ *
+ * @param {string} rawError
+ * @returns {{ key: string, value: string, pair: string } | null}
+ */
+export function extractPrePushEnvHint(rawError) {
+  const text = String(rawError || '');
+  if (!text) return null;
+  // Prefer explicit instructions ("Set FOO=1", "export FOO=true", "with FOO=1")
+  const explicit = text.match(/(?:set|export|with|pass)\s+([A-Z][A-Z0-9_]{2,})=([A-Za-z0-9._-]+)/i);
+  if (explicit) {
+    return { key: explicit[1], value: explicit[2], pair: `${explicit[1]}=${explicit[2]}` };
+  }
+  // Fallback: any ALL_CAPS env assignment matching *ALLOW* / *PUSH* / *FORCE* / *SKIP*
+  const fallback = text.match(/\b([A-Z][A-Z0-9_]*(?:ALLOW|PUSH|APPROV|ENABLE)[A-Z0-9_]*)=([A-Za-z0-9._-]+)/);
+  if (fallback) {
+    return { key: fallback[1], value: fallback[2], pair: `${fallback[1]}=${fallback[2]}` };
+  }
+  return null;
 }

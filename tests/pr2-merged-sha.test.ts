@@ -166,9 +166,12 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
     expect(parseMergedPrInfo('not-json').merged).toBe(false);
 
     expect(parseCommitCheckRuns(JSON.stringify({ check_runs: [] })).ciPassed).toBe(false);
-    expect(parseCombinedCommitStatus(JSON.stringify({ state: 'failure', statuses: [{ context: 'ext', state: 'failure' }] })).ok).toBe(false);
-    expect(parseCombinedCommitStatus(JSON.stringify({ state: 'pending', statuses: [{ context: 'ext', state: 'pending' }] })).ok).toBe(false);
-    expect(parseCombinedCommitStatus(JSON.stringify({ state: 'success', statuses: [{ context: 'ext', state: 'success' }] })).ok).toBe(true);
+    expect(parseCombinedCommitStatus(JSON.stringify({ state: 'failure', total_count: 1, statuses: [{ context: 'ext', state: 'failure' }] })).ok).toBe(false);
+    expect(parseCombinedCommitStatus(JSON.stringify({ state: 'pending', total_count: 1, statuses: [{ context: 'ext', state: 'pending' }] })).ok).toBe(false);
+    expect(parseCombinedCommitStatus(JSON.stringify({ state: 'success', total_count: 1, statuses: [{ context: 'ext', state: 'success' }] })).ok).toBe(true);
+    // GitHub returns state: "pending" with statuses: [] when NO commit statuses exist at all
+    expect(parseCombinedCommitStatus(JSON.stringify({ state: 'pending', total_count: 0, statuses: [] })).ok).toBe(true);
+    expect(parseCombinedCommitStatus('not-json').ok).toBe(false);
   });
 
   it('A: verifySameContentProof & evaluateCommitChecksProof enforce exact tree/check invariants', () => {
@@ -193,13 +196,13 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
 
     // Incomplete check-runs list blocks
     const incomplete = evaluateCommitChecksProof({
-      checkRuns: [{ name: 'ci', status: 'completed', conclusion: 'success', workflowRunId: 1 }],
+      checkRuns: [{ name: 'ci', status: 'completed', conclusion: 'success', checkSuiteId: 1001 }],
       totalCheckCount: 2,
       combinedStatus: { ok: true, state: 'success', failed: 0, pending: 0 },
-      ignoredWorkflowRunIds: [],
+      ignoredCheckSuiteIds: [],
       hasMergedPr: false,
       prPassedCheckNames: [],
-      pushRunIds: [1],
+      pushCheckSuiteIds: [1001],
       baseBranch: 'trunk',
     });
     expect(incomplete.allowed).toBe(false);
@@ -207,13 +210,13 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
 
     // Unrelated green workflow (not event=push) blocks when no merged PR
     const nonPush = evaluateCommitChecksProof({
-      checkRuns: [{ name: 'docs', status: 'completed', conclusion: 'success', workflowRunId: 99 }],
+      checkRuns: [{ name: 'docs', status: 'completed', conclusion: 'success', checkSuiteId: 9991 }],
       totalCheckCount: 1,
       combinedStatus: { ok: true, state: 'success', failed: 0, pending: 0 },
-      ignoredWorkflowRunIds: [],
+      ignoredCheckSuiteIds: [],
       hasMergedPr: false,
       prPassedCheckNames: [],
-      pushRunIds: [],
+      pushCheckSuiteIds: [],
       baseBranch: 'trunk',
     });
     expect(nonPush.allowed).toBe(false);
@@ -223,10 +226,10 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
       checkRuns: [],
       totalCheckCount: 0,
       combinedStatus: { ok: true, state: '', failed: 0, pending: 0 },
-      ignoredWorkflowRunIds: [],
+      ignoredCheckSuiteIds: [],
       hasMergedPr: true,
       prPassedCheckNames: ['ci'],
-      pushRunIds: [],
+      pushCheckSuiteIds: [],
       baseBranch: 'trunk',
     });
     expect(noCi.allowed).toBe(false);
@@ -375,6 +378,11 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
         checkRuns?: Array<Record<string, unknown>>;
         totalCount?: number;
         combinedState?: string;
+        combinedStatuses?: Array<{ context: string; state: string }>;
+        prCombinedState?: string;
+        prCombinedStatuses?: Array<{ context: string; state: string }>;
+        prCheckRuns?: Array<Record<string, unknown>>;
+        pushWorkflowRuns?: Array<{ id: number; check_suite_id: number }>;
         stageRunSha?: string;
         stageConclusion?: string;
         openPr?: { draft: boolean; headRefOid: string; checkBucket: string } | null;
@@ -383,10 +391,19 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
       args: Record<string, unknown>,
     ) => {
       if (fs.existsSync(log)) fs.unlinkSync(log);
+      // Real GitHub REST API shape: check_suite.id (NOT workflow_run_id)
       const runs = opts.checkRuns ?? [
-        { name: 'CI', status: 'completed', conclusion: 'success', html_url: 'https://x/1', workflow_run_id: 10 },
+        { name: 'CI', status: 'completed', conclusion: 'success', html_url: 'https://x/1', check_suite: { id: 1001 } },
       ];
       const total = opts.totalCount ?? runs.length;
+      const mergedStatuses = opts.combinedStatuses ?? [];
+      const mergedState = opts.combinedState ?? (mergedStatuses.length ? 'success' : 'pending');
+      const prStatuses = opts.prCombinedStatuses ?? [];
+      const prState = opts.prCombinedState ?? (prStatuses.length ? 'success' : 'pending');
+      const prRuns = opts.prCheckRuns ?? [
+        { name: 'CI', status: 'completed', conclusion: 'success', html_url: 'https://x/pr', check_suite: { id: 1002 } },
+      ];
+      const pushRuns = opts.pushWorkflowRuns ?? [{ id: 10, check_suite_id: 1001 }];
       const ghBin = writeFakeGh(
         bin,
         log,
@@ -401,7 +418,12 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
         if (args[0] === 'api' && args[1].includes('/git/commits/${squashSha}')) { process.stdout.write(${JSON.stringify((opts.mergeTree ?? treeA) + '\n')}); process.exit(0); }
         if (args[0] === 'api' && args[1].includes('/git/commits/${prHeadSha}')) { process.stdout.write(${JSON.stringify((opts.headTree ?? treeA) + '\n')}); process.exit(0); }
         if (args[0] === 'api' && args[1].includes('/commits/${prHeadSha}/check-runs')) {
-          process.stdout.write(JSON.stringify({ total_count: 1, check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success', html_url: 'https://x/pr', workflow_run_id: 11 }] }));
+          process.stdout.write(JSON.stringify({ total_count: ${prRuns.length}, check_runs: ${JSON.stringify(prRuns)} }));
+          process.exit(0);
+        }
+        if (args[0] === 'api' && args[1].includes('/commits/${prHeadSha}/status')) {
+          const st = ${JSON.stringify(prStatuses)};
+          process.stdout.write(JSON.stringify({ state: ${JSON.stringify(prState)}, total_count: st.length, statuses: st }));
           process.exit(0);
         }
         if (args[0] === 'api' && args[1].includes('/check-runs')) {
@@ -409,15 +431,16 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
           process.exit(0);
         }
         if (args[0] === 'api' && args[1].endsWith('/status')) {
-          process.stdout.write(JSON.stringify({ state: ${JSON.stringify(opts.combinedState ?? 'success')}, statuses: [] }));
+          const st = ${JSON.stringify(mergedStatuses)};
+          process.stdout.write(JSON.stringify({ state: ${JSON.stringify(mergedState)}, total_count: st.length, statuses: st }));
           process.exit(0);
         }
         if (args[0] === 'api' && args[1].includes('/actions/workflows/')) {
-          process.stdout.write(JSON.stringify({ workflow_runs: [{ id: 777 }] }));
+          process.stdout.write(JSON.stringify({ workflow_runs: [{ id: 777, check_suite_id: 7771 }] }));
           process.exit(0);
         }
         if (args[0] === 'api' && args[1].includes('event=push')) {
-          process.stdout.write(JSON.stringify({ workflow_runs: [{ id: 10 }] }));
+          process.stdout.write(JSON.stringify({ workflow_runs: ${JSON.stringify(pushRuns)} }));
           process.exit(0);
         }
         if (args[0] === 'pr' && args[1] === 'view') {
@@ -468,15 +491,36 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
     );
     expect(diffNoCi.calls.some((c) => c[0] === 'workflow' && c[1] === 'run')).toBe(false);
 
-    // Test 3: Failed Staging run (id 777) does NOT block retry; failed CI check DOES
+    // Part B item 6: When the merged PR's own check failed, name that check instead of "CI has not run"
+    const prCheckFailed = await runScenario(
+      'pr-check-failed',
+      {
+        mergeTree: treeA,
+        headTree: treeA,
+        checkRuns: [],
+        totalCount: 0,
+        combinedState: '',
+        prCheckRuns: [
+          { name: 'Lint Check', status: 'completed', conclusion: 'failure', html_url: 'https://x/lint', check_suite: { id: 1002 } },
+        ],
+      },
+      'app_dispatch_workflow',
+      { target: 'stage' },
+    );
+    expect(prCheckFailed.res.isError).toBe(true);
+    expect(prCheckFailed.res.content?.[0]?.text).toContain('Lint Check');
+    expect(prCheckFailed.res.content?.[0]?.text).not.toContain('CI has not run');
+    expect(prCheckFailed.calls.some((c) => c[0] === 'workflow' && c[1] === 'run')).toBe(false);
+
+    // Test 3: Failed Staging run (check_suite.id 7771) does NOT block retry; failed CI check DOES
     const retryOk = await runScenario(
       'retry-stage',
       {
         mergeTree: treeB,
         headTree: treeA,
         checkRuns: [
-          { name: 'CI', status: 'completed', conclusion: 'success', html_url: '', workflow_run_id: 10 },
-          { name: 'Stage Deploy', status: 'completed', conclusion: 'failure', html_url: '', workflow_run_id: 777 },
+          { name: 'CI', status: 'completed', conclusion: 'success', html_url: '', check_suite: { id: 1001 } },
+          { name: 'Stage Deploy', status: 'completed', conclusion: 'failure', html_url: '', check_suite: { id: 7771 } },
         ],
         totalCount: 2,
       },
@@ -485,6 +529,90 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
     );
     expect(retryOk.res.isError).toBe(false);
 
+    // Part A: Failed CI check on merged commit blocks even when tree matches PR head
+    const redOnMergedWithSameTree = await runScenario(
+      'red-on-merged-same-tree',
+      {
+        mergeTree: treeA,
+        headTree: treeA,
+        checkRuns: [
+          { name: 'CI', status: 'completed', conclusion: 'failure', html_url: '', check_suite: { id: 1001 } },
+        ],
+        totalCount: 1,
+      },
+      'app_dispatch_workflow',
+      { target: 'stage' },
+    );
+    expect(redOnMergedWithSameTree.res.isError).toBe(true);
+    expect(redOnMergedWithSameTree.calls.some((c) => c[0] === 'workflow' && c[1] === 'run')).toBe(false);
+
+    // Part A: Failing commit status on PR head blocks Proof 1
+    const prRedStatus = await runScenario(
+      'pr-red-status',
+      {
+        mergeTree: treeA,
+        headTree: treeA,
+        checkRuns: [],
+        totalCount: 0,
+        prCombinedState: 'failure',
+        prCombinedStatuses: [{ context: 'external/ci', state: 'failure' }],
+      },
+      'app_dispatch_workflow',
+      { target: 'stage' },
+    );
+    expect(prRedStatus.res.isError).toBe(true);
+    expect(prRedStatus.calls.some((c) => c[0] === 'workflow' && c[1] === 'run')).toBe(false);
+
+    // Part A: Pending commit status on PR head blocks Proof 1
+    const prPendingStatus = await runScenario(
+      'pr-pending-status',
+      {
+        mergeTree: treeA,
+        headTree: treeA,
+        checkRuns: [],
+        totalCount: 0,
+        prCombinedState: 'pending',
+        prCombinedStatuses: [{ context: 'external/ci', state: 'pending' }],
+      },
+      'app_dispatch_workflow',
+      { target: 'stage' },
+    );
+    expect(prPendingStatus.res.isError).toBe(true);
+    expect(prPendingStatus.calls.some((c) => c[0] === 'workflow' && c[1] === 'run')).toBe(false);
+
+    // Part A: Direct push (no PR) with green CI matching check_suite_id is allowed
+    const directPushOk = await runScenario(
+      'direct-push-ok',
+      {
+        hasMergedPr: false,
+        checkRuns: [
+          { name: 'CI', status: 'completed', conclusion: 'success', html_url: '', check_suite: { id: 1001 } },
+        ],
+        totalCount: 1,
+        pushWorkflowRuns: [{ id: 10, check_suite_id: 1001 }],
+      },
+      'app_dispatch_workflow',
+      { target: 'stage' },
+    );
+    expect(directPushOk.res.isError).toBe(false);
+
+    // Part A: Only an unrelated non-push workflow is green (no PR) -> blocked
+    const unrelatedNonPush = await runScenario(
+      'unrelated-non-push',
+      {
+        hasMergedPr: false,
+        checkRuns: [
+          { name: 'Nightly', status: 'completed', conclusion: 'success', html_url: '', check_suite: { id: 9991 } },
+        ],
+        totalCount: 1,
+        pushWorkflowRuns: [],
+      },
+      'app_dispatch_workflow',
+      { target: 'stage' },
+    );
+    expect(unrelatedNonPush.res.isError).toBe(true);
+    expect(unrelatedNonPush.calls.some((c) => c[0] === 'workflow' && c[1] === 'run')).toBe(false);
+
     // Test 4: 31st check fails -> blocked
     const thirtyOne = [
       ...Array.from({ length: 30 }, (_, i) => ({
@@ -492,9 +620,9 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
         status: 'completed',
         conclusion: 'success',
         html_url: '',
-        workflow_run_id: 10,
+        check_suite: { id: 1001 },
       })),
-      { name: 'c30', status: 'completed', conclusion: 'failure', html_url: '', workflow_run_id: 10 },
+      { name: 'c30', status: 'completed', conclusion: 'failure', html_url: '', check_suite: { id: 1001 } },
     ];
     const fail31 = await runScenario(
       'fail-31',
@@ -508,7 +636,7 @@ describe('PR 2 — Complete Proof 1/2, Safe Merge, Cleanup & Diagnostics Suite',
     // Test 5: Failed combined commit status -> blocked
     const badStatus = await runScenario(
       'bad-status',
-      { mergeTree: treeB, headTree: treeA, combinedState: 'failure' },
+      { mergeTree: treeB, headTree: treeA, combinedState: 'failure', combinedStatuses: [{ context: 'ext', state: 'failure' }] },
       'app_dispatch_workflow',
       { target: 'stage' },
     );

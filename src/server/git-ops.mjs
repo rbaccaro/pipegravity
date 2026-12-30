@@ -3094,8 +3094,8 @@ export function cleanSquashMergedBranches(
       } else {
         ghUnavailableReason = 'GitHub unavailable';
       }
-    } catch {
-      ghUnavailableReason = 'GitHub unavailable';
+    } catch (err) {
+      ghUnavailableReason = err instanceof Error ? err.message : 'GitHub unavailable';
     }
   }
 
@@ -3112,12 +3112,20 @@ export function cleanSquashMergedBranches(
       continue;
     }
     const localSha = String(runGit(workspaceDir, ['rev-parse', br]).stdout || '').trim();
-    const match = mergedPrs.find(
-      (pr) =>
-        pr &&
-        String(pr.headRefName || '').trim() === br &&
-        String(pr.baseRefName || '').trim() === safeBase,
-    );
+    const match =
+      mergedPrs.find(
+        (pr) =>
+          pr &&
+          String(pr.headRefName || '').trim() === br &&
+          String(pr.baseRefName || '').trim() === safeBase &&
+          String(pr.headRefOid || '').trim().toLowerCase() === localSha.toLowerCase(),
+      ) ||
+      mergedPrs.find(
+        (pr) =>
+          pr &&
+          String(pr.headRefName || '').trim() === br &&
+          String(pr.baseRefName || '').trim() === safeBase,
+      );
     if (
       match &&
       isSafeToDeleteSquashMergedBranch({
@@ -3144,6 +3152,42 @@ export function cleanSquashMergedBranches(
   }
 
   return { ok: true, baseBranch: safeBase, deletedBranches, unmergedBranches: keptUnmerged, keptReasons };
+}
+
+/**
+ * Explicitly discards a SINGLE unmerged local branch (`git branch -D`) after user confirmation.
+ * Hard guards: never deletes the current branch, base branch, `main`/`master`, or any worktree branch.
+ *
+ * @param {string} workspaceDir
+ * @param {string} branchName
+ * @param {{ baseBranch?: string }} [opts]
+ */
+export function discardLocalBranch(workspaceDir, branchName, { baseBranch = 'main' } = {}) {
+  const br = String(branchName || '').trim();
+  const safeBase = String(baseBranch || 'main').trim() || 'main';
+  if (!br || br.startsWith('-') || /\s|\.\.|~|\^|:|\\|\?|\*|\[/.test(br)) {
+    return { ok: false, branch: br, error: 'Invalid branch name.' };
+  }
+  if (br === safeBase || br === 'main' || br === 'master') {
+    return { ok: false, branch: br, error: `Refusing to delete protected branch "${br}".` };
+  }
+  const currentBranch = String(runGit(workspaceDir, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout || '').trim();
+  if (br === currentBranch) {
+    return { ok: false, branch: br, error: `Switch off "${br}" before discarding it.` };
+  }
+  const worktreeSet = new Set(listWorktreeBranches(workspaceDir));
+  if (worktreeSet.has(br)) {
+    return { ok: false, branch: br, error: `Branch "${br}" is checked out in an active worktree.` };
+  }
+  const del = runGit(workspaceDir, ['branch', '-D', br]);
+  if (del.status !== 0) {
+    return {
+      ok: false,
+      branch: br,
+      error: (del.stderr || del.stdout || `Could not discard "${br}".`).trim().slice(0, 260),
+    };
+  }
+  return { ok: true, branch: br };
 }
 
 /**
