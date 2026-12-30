@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   evaluateWorkflowPreflight,
@@ -7,7 +9,10 @@ import {
 import {
   buildWorkflowFixInChatPrompt,
   evaluatePreflightOutcome,
+  extractGhActionsRunId,
+  isGhWorkflowDispatchCommand,
   parseGhFailedRunLog,
+  shouldAutoPollCiRun,
 } from '../src/server/connection-model.mjs';
 
 describe('Deploy workflow pre-flight, failed-log extraction & Fix-in-Chat UX', () => {
@@ -143,5 +148,49 @@ jobs:
     expect(prompt).toContain('gh run rerun 987654321 --failed');
     expect(prompt).toContain('STOP and ask for explicit owner approval');
     expect(prompt).toContain('NEVER read, print, or ask for secret values');
+  });
+
+  it('auto-polls only while a run is active or checks are pending', () => {
+    expect(shouldAutoPollCiRun(null)).toBe(false);
+    expect(shouldAutoPollCiRun({ stageRun: { status: 'queued' } })).toBe(true);
+    expect(shouldAutoPollCiRun({ prodRun: { status: 'in_progress' } })).toBe(true);
+    expect(shouldAutoPollCiRun({ ci: { pending: 2 } })).toBe(true);
+    expect(
+      shouldAutoPollCiRun({
+        stageRun: { status: 'completed', conclusion: 'failure' },
+        prodRun: { status: 'completed', conclusion: 'success' },
+        ci: { pending: 0 },
+      }),
+    ).toBe(false);
+    expect(shouldAutoPollCiRun({ stageRun: { status: 'waiting' } })).toBe(true);
+  });
+
+  it('captures last non-empty stderr/help lines when gh prints non-standard CLI output', () => {
+    const cliHelp = [
+      'Usage: gh run view [<run-id>] [flags]',
+      'View a summary of a workflow run.',
+      'HTTP 404: Not Found (https://api.github.com/repos/acme/demo/actions/runs/1)',
+    ].join('\n');
+    const parsed = parseGhFailedRunLog(cliHelp);
+    expect(parsed.errorLines.length).toBeGreaterThan(0);
+    expect(parsed.summary).toContain('HTTP 404');
+  });
+
+  it('detects gh workflow run dispatch commands and extracts run IDs', () => {
+    expect(isGhWorkflowDispatchCommand('gh workflow run deploy.yml --ref main -f target=staging')).toBe(true);
+    expect(isGhWorkflowDispatchCommand('gcloud run deploy demo --source .')).toBe(false);
+    expect(
+      extractGhActionsRunId('https://github.com/acme/demo/actions/runs/52855782048\n'),
+    ).toBe('52855782048');
+    expect(extractGhActionsRunId('no run url yet')).toBe('');
+  });
+
+  it('passes effectiveCommand (not undeclared cmd) to isGhWorkflowDispatchCommand in server.mjs', () => {
+    const serverSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/server/server.mjs'),
+      'utf8',
+    );
+    expect(serverSrc).toContain('isGhWorkflowDispatchCommand(effectiveCommand)');
+    expect(serverSrc).not.toContain('isGhWorkflowDispatchCommand(cmd)');
   });
 });

@@ -672,8 +672,8 @@ export function parseGhFailedRunLog(rawLog) {
     }
   }
 
-  const picked = (errorLines.length > 0 ? errorLines : fallbackLines.slice(-6)).slice(0, 10);
-  const summary = picked[0] || 'Workflow run failed (no error lines extracted).';
+  const picked = (errorLines.length > 0 ? errorLines : fallbackLines.slice(-3)).slice(0, 10);
+  const summary = picked[0] || lines.slice(-1)[0] || 'Workflow run failed (no error lines extracted).';
   return { jobName, stepName, errorLines: picked, summary };
 }
 
@@ -740,6 +740,180 @@ export function buildWorkflowFixInChatPrompt({
 2. Fix the root cause. **NEVER read, print, or ask for secret values in chat** — if a secret is missing, stop and link the user to GitHub Settings → Secrets and variables → Actions.
 3. ${checkInstruction}, commit and push to the branch (if code changed), and **re-trigger the failed workflow/job** (${rerunCmd} once prerequisites exist).
 4. **STOP and ask for explicit owner approval** before modifying security approvals, hash-pinned baselines, RLS policies, coverage thresholds, or lint/TS rules.`;
+}
+
+/**
+ * Pure check deciding whether the Publish popover should auto-poll GitHub Actions status.
+ * Returns true only while a Staging/Production run is queued/in_progress/waiting or PR checks are pending.
+ * @param {{
+ *   stageRun?: { status?: string, conclusion?: string } | null,
+ *   prodRun?: { status?: string, conclusion?: string } | null,
+ *   ci?: { pending?: number } | null,
+ * } | null | undefined} status
+ * @returns {boolean}
+ */
+export function shouldAutoPollCiRun(status) {
+  if (!status || typeof status !== 'object') return false;
+  const isActive = (s) => {
+    const lower = String(s || '').trim().toLowerCase();
+    return Boolean(lower && lower !== 'completed');
+  };
+  if (isActive(status.stageRun?.status)) return true;
+  if (isActive(status.prodRun?.status)) return true;
+  if (Number(status.ci?.pending || 0) > 0) return true;
+  return false;
+}
+
+/**
+ * Formats an elapsed duration in seconds cleanly (`4s`, `1m 12s`, `2m 08s`).
+ * @param {number} elapsedSec
+ * @returns {string}
+ */
+export function formatElapsedTimer(elapsedSec) {
+  const sec = Math.max(0, Math.floor(Number(elapsedSec) || 0));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+/**
+ * Shared 5-state button state machine for Publish steps:
+ * - `blocked`   : disabled, muted, ALWAYS includes a concise inline reason
+ * - `ready`     : enabled primary CTA with clear action verb
+ * - `running`   : disabled (prevents double-submit), active present-participle label + elapsed timer
+ * - `succeeded` : green badge with short SHA / timestamp + optional link
+ * - `failed`    : red badge with concise error reason + retry & Fix-in-Chat flags
+ *
+ * @param {{
+ *   stepLabel: string,
+ *   runningLabel: string,
+ *   allowed?: boolean,
+ *   blockedReason?: string,
+ *   running?: boolean,
+ *   elapsedSec?: number,
+ *   otherStepRunning?: boolean,
+ *   otherStepLabel?: string,
+ *   succeeded?: boolean,
+ *   succeededSha?: string,
+ *   succeededAt?: string,
+ *   failed?: boolean,
+ *   errorReason?: string,
+ *   runUrl?: string,
+ * }} input
+ */
+export function resolvePublishButtonState({
+  stepLabel,
+  runningLabel,
+  allowed = true,
+  blockedReason = '',
+  running = false,
+  elapsedSec = 0,
+  otherStepRunning = false,
+  otherStepLabel = '',
+  succeeded = false,
+  succeededSha = '',
+  succeededAt = '',
+  failed = false,
+  errorReason = '',
+  runUrl = '',
+}) {
+  if (running) {
+    const timer = formatElapsedTimer(elapsedSec);
+    return {
+      state: /** @type {'running'} */ ('running'),
+      label: `${runningLabel} (${timer})`,
+      badge: 'Running',
+      disabled: true,
+      reason: '',
+      runUrl: String(runUrl || ''),
+      canFixInChat: false,
+      canRerun: false,
+    };
+  }
+  if (otherStepRunning) {
+    return {
+      state: /** @type {'blocked'} */ ('blocked'),
+      label: stepLabel,
+      badge: 'Waiting',
+      disabled: true,
+      reason: otherStepLabel
+        ? `Waiting for ${otherStepLabel} to finish.`
+        : 'Another step is currently running in this workspace.',
+      runUrl: String(runUrl || ''),
+      canFixInChat: false,
+      canRerun: false,
+    };
+  }
+  if (failed) {
+    return {
+      state: /** @type {'failed'} */ ('failed'),
+      label: 'Re-run',
+      badge: 'Failed',
+      disabled: !allowed,
+      reason: String(errorReason || blockedReason || 'Previous run failed.').trim(),
+      runUrl: String(runUrl || ''),
+      canFixInChat: true,
+      canRerun: allowed,
+    };
+  }
+  if (succeeded) {
+    const shortSha = String(succeededSha || '').trim().slice(0, 8);
+    const badgeParts = [shortSha ? `${shortSha} ✓` : 'Done ✓'];
+    if (succeededAt) badgeParts.push(String(succeededAt).trim());
+    return {
+      state: /** @type {'succeeded'} */ ('succeeded'),
+      label: 'Re-run',
+      badge: badgeParts.join(' · '),
+      disabled: !allowed,
+      reason: '',
+      runUrl: String(runUrl || ''),
+      canFixInChat: false,
+      canRerun: allowed,
+    };
+  }
+  if (!allowed) {
+    return {
+      state: /** @type {'blocked'} */ ('blocked'),
+      label: stepLabel,
+      badge: 'Locked',
+      disabled: true,
+      reason: String(blockedReason || 'Waiting for required prerequisite before running.').trim(),
+      runUrl: String(runUrl || ''),
+      canFixInChat: false,
+      canRerun: false,
+    };
+  }
+  return {
+    state: /** @type {'ready'} */ ('ready'),
+    label: stepLabel,
+    badge: 'Ready',
+    disabled: false,
+    reason: '',
+    runUrl: String(runUrl || ''),
+    canFixInChat: false,
+    canRerun: false,
+  };
+}
+
+/**
+ * Returns true if a shell step command queues a GitHub Actions workflow (`gh workflow run ...`)
+ * whose exit code 0 only confirms queueing — NOT workflow completion.
+ * @param {string} cmd
+ * @returns {boolean}
+ */
+export function isGhWorkflowDispatchCommand(cmd) {
+  return /\bgh\s+workflow\s+run\b/i.test(String(cmd || ''));
+}
+
+/**
+ * Extracts a numeric GitHub Actions run ID from command stdout/stderr logs.
+ * @param {string} logText
+ * @returns {string}
+ */
+export function extractGhActionsRunId(logText) {
+  const m = String(logText || '').match(/\/actions\/runs\/(\d+)/i);
+  return m && m[1] ? m[1] : '';
 }
 
 /**
