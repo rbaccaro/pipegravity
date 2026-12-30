@@ -4253,60 +4253,7 @@ async function handleToolCall(name, args = {}) {
       mergedPr = null;
     }
 
-    // Proof 1: Same content (merged PR checks green AND head tree SHA === merge commit tree SHA)
-    let prPassedCheckNames = [];
-    if (mergedPr && mergedPr.head?.sha) {
-      const prHeadSha = String(mergedPr.head.sha).trim().toLowerCase();
-      let prChecks = { ok: false, ciPassed: false, passed: 0, failed: 0, pending: 0, total: 0, passingChecks: [] };
-      try {
-        const prRunsRes = fetchAllCheckRuns(ws, ghBin, ghEnv, prHeadSha);
-        if (prRunsRes.ok) {
-          prChecks = parseCommitCheckRuns(JSON.stringify({ check_runs: prRunsRes.checkRuns }));
-          prPassedCheckNames = (prChecks.passingChecks || [])
-            .filter((c) => {
-              const st = String(c.state || '').toLowerCase();
-              return st === 'success' || st === 'pass';
-            })
-            .map((c) => c.name);
-        }
-      } catch {
-        // Proof 1 falls through to Proof 2
-      }
-      let prHeadTreeSha = '';
-      let mergeCommitTreeSha = '';
-      try {
-        prHeadTreeSha = execFileSync(
-          ghBin,
-          ['api', `repos/:owner/:repo/git/commits/${prHeadSha}`, '--jq', '.tree.sha'],
-          { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
-        ).trim();
-        mergeCommitTreeSha = execFileSync(
-          ghBin,
-          ['api', `repos/:owner/:repo/git/commits/${cleanSha}`, '--jq', '.tree.sha'],
-          { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
-        ).trim();
-      } catch {
-        prHeadTreeSha = '';
-        mergeCommitTreeSha = '';
-      }
-      const p1 = verifySameContentProof({
-        merged: true,
-        prChecksPassed: prChecks.ciPassed,
-        prHeadTreeSha,
-        mergeCommitTreeSha,
-      });
-      if (p1.allowed) {
-        return {
-          allowed: true,
-          reason: '',
-          proof: 'same_content',
-          ciSha: cleanSha,
-          ci: { ...prChecks, ciPassed: true },
-        };
-      }
-    }
-
-    // Proof 2: Checks on the commit itself (paginated check-runs + combined status)
+    // Always read merged commit's own check-runs, combined status, and check_suite_ids FIRST
     let runsRes;
     try {
       runsRes = fetchAllCheckRuns(ws, ghBin, ghEnv, cleanSha);
@@ -4333,8 +4280,8 @@ async function handleToolCall(name, args = {}) {
       combinedStatus = { ok: false, state: 'unavailable', failed: 0, pending: 0, passed: 0, total: 0 };
     }
 
-    // Ignore runs strictly from configured Staging/Production workflow FILES (never display name!)
-    const ignoredWorkflowRunIds = [];
+    // Ignore runs strictly from configured Staging/Production workflow FILES via check_suite_id (never display name!)
+    const ignoredCheckSuiteIds = [];
     for (const wfFile of [stack.workflows?.stage?.file, stack.workflows?.prod?.file].filter(Boolean)) {
       try {
         const raw = execFileSync(
@@ -4344,14 +4291,139 @@ async function handleToolCall(name, args = {}) {
         );
         const parsed = JSON.parse(raw || '{}');
         for (const r of Array.isArray(parsed?.workflow_runs) ? parsed.workflow_runs : []) {
-          if (r?.id !== undefined) ignoredWorkflowRunIds.push(r.id);
+          if (r?.check_suite_id !== undefined && r?.check_suite_id !== null) {
+            ignoredCheckSuiteIds.push(r.check_suite_id);
+          }
         }
       } catch {
         // leave unignored (fail-closed)
       }
     }
 
-    const pushRunIds = [];
+    const normalizedRuns = runsRes.checkRuns.map((r) => ({
+      name: r.name,
+      status: r.status,
+      conclusion: r.conclusion,
+      checkSuiteId: r.check_suite?.id ?? r.checkSuiteId ?? null,
+    }));
+
+    // Check if the merged commit itself has ANY failing/pending check or status (none at all is fine for Proof 1)
+    const ignoreSuiteSet = new Set(ignoredCheckSuiteIds.map((id) => String(id)));
+    let mergedCommitChecksOk = Boolean(runsRes.ok && combinedStatus.ok);
+    let mergedCommitReason = '';
+    if (!runsRes.ok) {
+      mergedCommitReason = `Blocked: incomplete check-runs read (${runsRes.checkRuns.length}/${runsRes.totalCount}).`;
+    } else if (!combinedStatus.ok) {
+      mergedCommitReason = `Blocked: merged commit status is ${combinedStatus.state || 'unavailable'}.`;
+    } else {
+      for (const r of normalizedRuns) {
+        const sid = r.checkSuiteId;
+        if (sid !== undefined && sid !== null && ignoreSuiteSet.has(String(sid))) continue;
+        const st = String(r.status || '').toLowerCase();
+        const conc = String(r.conclusion || '').toLowerCase();
+        if (st !== 'completed') {
+          mergedCommitChecksOk = false;
+          mergedCommitReason = `Blocked: merged commit check "${r.name || 'check'}" is still pending.`;
+          break;
+        }
+        if (conc !== 'success' && conc !== 'skipped' && conc !== 'neutral') {
+          mergedCommitChecksOk = false;
+          mergedCommitReason = `Blocked: merged commit check "${r.name || 'check'}" failed (${conc || 'failure'}).`;
+          break;
+        }
+      }
+    }
+
+    // Proof 1: Same content (merged PR checks + combined status green, merged commit clean, AND tree SHAs match)
+    let prPassedCheckNames = [];
+    if (mergedPr && mergedPr.head?.sha) {
+      const prHeadSha = String(mergedPr.head.sha).trim().toLowerCase();
+      let prChecks = { ok: false, ciPassed: false, passed: 0, failed: 0, pending: 0, total: 0, passingChecks: [] };
+      let prCombinedOk = false;
+      try {
+        const prRunsRes = fetchAllCheckRuns(ws, ghBin, ghEnv, prHeadSha);
+        if (prRunsRes.ok) {
+          prChecks = parseCommitCheckRuns(JSON.stringify({ check_runs: prRunsRes.checkRuns }));
+          prPassedCheckNames = (prChecks.passingChecks || [])
+            .filter((c) => {
+              const st = String(c.state || '').toLowerCase();
+              return st === 'success' || st === 'pass';
+            })
+            .map((c) => c.name);
+        }
+      } catch {
+        // Proof 1 falls through to Proof 2
+      }
+      try {
+        const prStatusRaw = execFileSync(ghBin, ['api', `repos/:owner/:repo/commits/${prHeadSha}/status`], {
+          cwd: ws,
+          env: ghEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 8000,
+        });
+        prCombinedOk = parseCombinedCommitStatus(prStatusRaw).ok;
+      } catch {
+        prCombinedOk = false;
+      }
+      let prHeadTreeSha = '';
+      let mergeCommitTreeSha = '';
+      try {
+        prHeadTreeSha = execFileSync(
+          ghBin,
+          ['api', `repos/:owner/:repo/git/commits/${prHeadSha}`, '--jq', '.tree.sha'],
+          { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
+        ).trim();
+        mergeCommitTreeSha = execFileSync(
+          ghBin,
+          ['api', `repos/:owner/:repo/git/commits/${cleanSha}`, '--jq', '.tree.sha'],
+          { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
+        ).trim();
+      } catch {
+        prHeadTreeSha = '';
+        mergeCommitTreeSha = '';
+      }
+      const p1 = verifySameContentProof({
+        merged: true,
+        prChecksPassed: prChecks.ciPassed,
+        prCombinedStatusOk: prCombinedOk,
+        mergedCommitChecksOk,
+        mergedCommitReason,
+        prHeadTreeSha,
+        mergeCommitTreeSha,
+      });
+      if (p1.allowed) {
+        return {
+          allowed: true,
+          reason: '',
+          proof: 'same_content',
+          ciSha: cleanSha,
+          ci: { ...prChecks, ciPassed: true },
+        };
+      }
+      // If the merged commit itself failed/pending or PR status failed/pending, block immediately!
+      if (!prCombinedOk) {
+        return {
+          allowed: false,
+          reason: p1.reason,
+          proof: '',
+          ciSha: cleanSha,
+          ci: { ...prChecks, ok: false, ciPassed: false },
+        };
+      }
+      if (!mergedCommitChecksOk) {
+        return {
+          allowed: false,
+          reason: mergedCommitReason || p1.reason,
+          proof: '',
+          ciSha: cleanSha,
+          ci: { ...prChecks, ok: false, ciPassed: false },
+        };
+      }
+    }
+
+    // Proof 2: Checks on the commit itself (paginated check-runs + combined status + event=push via check_suite_id)
+    const pushCheckSuiteIds = [];
     try {
       const raw = execFileSync(
         ghBin,
@@ -4360,26 +4432,22 @@ async function handleToolCall(name, args = {}) {
       );
       const parsed = JSON.parse(raw || '{}');
       for (const r of Array.isArray(parsed?.workflow_runs) ? parsed.workflow_runs : []) {
-        if (r?.id !== undefined) pushRunIds.push(r.id);
+        if (r?.check_suite_id !== undefined && r?.check_suite_id !== null) {
+          pushCheckSuiteIds.push(r.check_suite_id);
+        }
       }
     } catch {
       // fail-closed
     }
 
-    const normalizedRuns = runsRes.checkRuns.map((r) => ({
-      name: r.name,
-      status: r.status,
-      conclusion: r.conclusion,
-      workflowRunId: r.workflow_run_id ?? r.workflowRunId,
-    }));
     const p2 = evaluateCommitChecksProof({
       checkRuns: normalizedRuns,
       totalCheckCount: runsRes.totalCount,
       combinedStatus,
-      ignoredWorkflowRunIds,
+      ignoredCheckSuiteIds,
       hasMergedPr: Boolean(mergedPr),
       prPassedCheckNames,
-      pushRunIds,
+      pushCheckSuiteIds,
       baseBranch,
     });
     const ciSummary = parseCommitCheckRuns(JSON.stringify({ check_runs: runsRes.checkRuns }));
