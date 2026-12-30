@@ -62,22 +62,20 @@ curl -fsSL https://raw.githubusercontent.com/rbaccaro/pipegravity/main/scripts/i
 | **3. Project Context** | **Antigravity Native (`AGENTS.md` & `.agents/`)** | Scaffolds `AGENTS.md` on new apps, surfaces `AGENTS.md`, `GEMINI.md`, `.agents/rules/*`, `.agents/skills/*`, and `.agents/hooks.json` as 1-click editor chips, and links directly to `/plan` feature planning. |
 | **4. Quality & Browser E2E** | **ESLint**, **Biome**, **Oxlint**, **TypeScript (`tsc`)**, **Ruff**, **Vitest/Jest/Pytest**, **Playwright** | 1-click **Run Checks** & **Playwright E2E** (`PLAYWRIGHT_BASE_URL` wired automatically); transparent per-step log accordions auto-collapse when green and auto-expand with actionable plain-English diagnoses on failure. |
 | **5. Multi-Host Git & Collaboration** | **Git** + **GitHub CLI (`gh`)** + **GitLab / Bitbucket** + **Pre-Stage Secret Scanner** | 1-click **Start Version History**, **↺ History** exact-tree checkpoints, safe **Branches**, per-workspace `githubAccount` (`GH_TOKEN`), **Fork / Sync Upstream**, and **Draft / Ready Pull Requests**. |
-| **6. 4-Stage Publish Pipeline & Cloud Hosting** | **Google Cloud Run (`gcloud`)**, **Firebase Hosting / App Hosting**, Vercel, Cloudflare, Netlify, Fly.io, Railway, Render, Custom | Dynamic 4-stage pipeline (**Preflight → Git Sync → Staging & E2E → Manual Production**), Guided **Ship to Staging**, strict per-workspace multi-account Cloud isolation (`CLOUDSDK_*`), live GCP resource & custom-domain discovery, automatic Production confirmation-flag detection (`--confirm-production` + `PIPEGRAVITY_CONFIRMED_PROD=1`), and 2-step Production / Rollback confirmation. |
+| **6. Publish & Deploy Pipeline** | **GitHub Actions** (exact-SHA gates) + **Google Cloud Run** / **Firebase Hosting** / local deploy commands | Linear flow (**Preview → Send PR → Merge → Staging → Production**) with strict per-workspace isolation (`GH_TOKEN` / `CLOUDSDK_*`), two-step workspace-bound in-panel confirmations, and exact 40-char remote SHA checks. |
 
 ---
 
-## Streamlined Interface (`Preview` + `Publish` + 5-Scope Settings)
+## Streamlined Interface (`Preview` + `Publish` + 3-Scope Settings)
 
 - **Top Command Bar (1-Window Isolation & Self-Healing):** Each window stays strictly locked to its own project on a dedicated loopback HMR proxy port (with automatic renamed-folder self-healing):
   - **Left:** Unified **`Project | ↺ History | ⚙ Settings`** cluster (+ hidden-until-needed **Issues** counter).
   - **Center:** Viewport cycle (`Desktop / Tablet / Mobile`), Route bar + Reload, **`Select`** visual element picker, and Open in Browser.
-  - **Right:** **`Publish`** popover with the 4-stage release pipeline, Guided **Ship to Staging**, and transparent per-step log accordions.
-- **`⚙ Settings` Drawer (5 Clean Scope Tabs — 100% Manually Editable or Chat-Configurable via `configure_pipegravity`):**
-  - **`General`** — App Identity (`Switch App…`, `+ New App`, `Reveal Folder`, `Rename App`), Live Preview controls & `Advanced Server Config`, and zero-secret **API Keys (`.env`)**.
-  - **`GitHub`** — Git initialization, per-workspace GitHub account (`GH_TOKEN`), remote sync, forks, branches, and GitLab/Bitbucket support.
-  - **`Hosting`** — Provider subtabs (**`Firebase` · `Cloud Run` · `Other Host`**), per-workspace multi-account Google Cloud sign-in (`CLOUDSDK_*`), live GCP resource & custom-domain discovery, and Staging/Production slot binding.
-  - **`Quality`** — Native Antigravity Project Instructions (`AGENTS.md`, `GEMINI.md`, `.agents/rules/`, `.agents/skills/`, `hooks.json`), Lint/Playwright checks, and background Auto-Heal toggle.
-  - **`Help`** — 1-click plugin updater, Quick Guide, **PipeGravity Plugin Feedback** (`Ask` / `Idea` / `Bug` with zero-secret Issue preview & **Copy Sanitized Report**), opt-in crash reporting, and `Apache-2.0` license details.
+  - **Right:** **`Publish`** popover showing the current flow (**Preview → Send PR → Merge → Staging → Production**), with local deploy fallbacks when no workflow file is configured.
+- **`⚙ Settings` Drawer (3 Clean Scope Tabs — Manually Editable or Chat-Configurable via `configure_pipegravity`):**
+  - **`Preview`** — App identity, Live Preview controls, `Advanced Server Config` (`command`, `port`, optional `fastCheck`), and zero-secret **API Keys (`.env`)**.
+  - **`GitHub`** — Per-workspace GitHub account (`GH_TOKEN`), remote sync, forks, branches, rebase, clean merged branches, and collapsed PR rules.
+  - **`Google Cloud`** — Read-only connected summary (`Account`, `Project`, `Region`, `Staging`, `Production`, `Disconnect`), or provider setup when disconnected, plus collapsed optional deploy workflow files.
 
 ---
 
@@ -116,7 +114,7 @@ flowchart LR
   MCP --> Guard
 ```
 
-- **Zero Runtime Dependencies:** Runs purely on Node.js (`>= 20`) built-in `node:*` modules; single-file byte-reproducible UI bundle (`< 2 MiB` budget, `~616 KiB`).
+- **Zero Runtime Dependencies:** Runs purely on Node.js (`>= 20`) built-in `node:*` modules; single-file byte-reproducible UI bundle (`< 2 MiB` budget, `~646 KiB`).
 - **Loopback-Only (`127.0.0.1`) & Symlink-Safe:** Preview proxy and static HTML server never bind to `0.0.0.0` and enforce `realpathSync` workspace containment.
 - **Zero-Secret Exposure:** Env Doctor checks variable **names** only; Pre-Stage Secret Scanner & Diagnostic Redactor block/scrub `.env*`, private keys, `service-account*.json`, live tokens (`sk-ant-`, `sk-proj-`, `sk-live-`, `sk-svcacct-`, `AIzaSy`, `ghp_`/`gho_`, `github_pat_`, `glpat-`, `AKIA`/`ASIA`, `rk_live_`/`whsec_`, `xox*-`, `hf_`, `ya29.`, `CLOUDSDK_AUTH_*`, `FIREBASE_TOKEN`, `GH_TOKEN`, `Bearer`/`Basic` headers), DB credential URLs, query-string tokens, and emails before `git add` or GitHub Issue reporting.
 

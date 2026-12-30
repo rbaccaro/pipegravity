@@ -225,6 +225,7 @@ let ciStatusCache: {
   prodRef?: string;
   stageRemoteSha?: string;
   prodRemoteSha?: string;
+  prHeadSha?: string;
   prUrl: string;
   ci: {
     ok: boolean;
@@ -2570,7 +2571,9 @@ function renderPublishPopover() {
     pendingPrWorkspace = '';
     renderPublishPopover();
     showToast('Merging PR and cleaning up merged branches…');
-    const res = await callAppTool('app_merge_and_cleanup_pr', {});
+    const res = await callAppTool('app_merge_and_cleanup_pr', {
+      expectedHeadSha: ciStatusCache?.prHeadSha || '',
+    });
     const data = res.structuredContent as (PipeGravitySnapshot & { mergeResult?: { ok: boolean; deletedBranches?: string[]; unmergedBranches?: string[]; error?: string } }) | undefined;
     if (data) applySnapshot(data);
     const mr = data?.mergeResult;
@@ -7486,6 +7489,9 @@ async function boot() {
   window.addEventListener('error', (ev) => {
     const msg = ev.message || 'UI uncaught error';
     const stk = ev.error instanceof Error ? ev.error.stack || '' : '';
+    if (/^ResizeObserver loop (?:completed with undelivered notifications|limit exceeded)\.?$/i.test(msg.trim())) {
+      return;
+    }
     if (isTransientMcpTransportError(ev.error || msg)) {
       logSilentDiagnostic('mcp_timeout', msg, stk);
       showToast(formatMcpErrorForToast(ev.error || msg));

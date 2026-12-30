@@ -56,7 +56,7 @@ import {
 } from './diagnostics.mjs';
 import { initEnvFromExample, runEnvDoctor } from './env-doctor.mjs';
 import {
-  cleanMergedLocalBranches,
+  cleanSquashMergedBranches,
   cloneGitRepository,
   createBranchAndDraftPr,
   createPullRequest,
@@ -82,13 +82,18 @@ import {
 import { inspectAgentContext, scaffoldAgentContextWorkspace } from './agent-context.mjs';
 import {
   buildWifBootstrapPlan,
+  evaluateCommitChecksProof,
   evaluateWorkflowDispatchGate,
   evaluateWorkflowPreflight,
   isStageRunValidForHead,
+  parseCombinedCommitStatus,
+  parseCommitCheckRuns,
   parseGhCiStatus,
+  parseMergedPrInfo,
   parseWorkflowRequiredEnv,
   scaffoldGithubMetadataKit,
   scaffoldVerifyReadySkill,
+  verifySameContentProof,
 } from './ci-scaffold.mjs';
 import {
   buildChildEnv,
@@ -1266,12 +1271,13 @@ const TOOLS = [
   {
     name: 'app_merge_and_cleanup_pr',
     title: 'Merge PR & Safely Clean Up Merged Branches',
-    description: 'Merges PR with --squash --delete-branch, switches back to baseBranch, runs git pull --ff-only & git fetch --prune, and deletes ONLY fully merged local branches (-d).',
+    description: 'Requires an open, non-draft PR with green checks on expectedHeadSha, merges with --squash --delete-branch --match-head-commit, and cleans up safely.',
     inputSchema: {
       type: 'object',
       properties: {
         workspacePath: { type: 'string' },
         prNumber: { type: 'string' },
+        expectedHeadSha: { type: 'string' },
         skipMerge: { type: 'boolean' },
       },
       additionalProperties: false,
@@ -4047,7 +4053,10 @@ async function handleToolCall(name, args = {}) {
   if (name === 'app_clean_merged_branches') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-    const res = cleanMergedLocalBranches(ws, String(args.baseBranch || stack.baseBranch || 'main'));
+    const res = cleanSquashMergedBranches(ws, {
+      baseBranch: String(args.baseBranch || stack.baseBranch || 'main'),
+      githubAccount: stack.githubAccount || '',
+    });
     const snap = await buildSnapshot(ws);
     return {
       isError: false,
@@ -4066,6 +4075,7 @@ async function handleToolCall(name, args = {}) {
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
     const res = await mergeAndCleanupPr(ws, {
       prNumber: args.prNumber || '',
+      expectedHeadSha: String(args.expectedHeadSha || '').trim(),
       baseBranch: stack.baseBranch || 'main',
       githubAccount: stack.githubAccount || '',
       skipMerge: args.skipMerge === true,
@@ -4188,6 +4198,236 @@ async function handleToolCall(name, args = {}) {
     };
   }
 
+  const fetchAllCheckRuns = (ws, ghBin, ghEnv, sha) => {
+    const all = [];
+    let totalCount = -1;
+    let page = 1;
+    while (page <= 10) {
+      const raw = execFileSync(
+        ghBin,
+        ['api', `repos/:owner/:repo/commits/${sha}/check-runs?per_page=100&page=${page}`],
+        { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 },
+      );
+      const parsed = JSON.parse(raw || '{}');
+      const batch = Array.isArray(parsed?.check_runs) ? parsed.check_runs : null;
+      if (!batch || typeof parsed?.total_count !== 'number') {
+        return { ok: false, checkRuns: all, totalCount: -1 };
+      }
+      totalCount = parsed.total_count;
+      all.push(...batch);
+      if (all.length >= totalCount || batch.length === 0) break;
+      page += 1;
+    }
+    return { ok: all.length === totalCount, checkRuns: all, totalCount };
+  };
+
+  const resolveCommitProof = (ws, ghBin, ghEnv, stack, targetSha) => {
+    const cleanSha = String(targetSha || '').trim().toLowerCase();
+    const baseBranch = stack.baseBranch || 'base';
+    if (!/^[0-9a-f]{40}$/.test(cleanSha)) {
+      return {
+        allowed: false,
+        reason: 'Blocked: target commit SHA is empty or not a full 40-character SHA.',
+        ciSha: '',
+        ci: { ok: false, ciPassed: false, passed: 0, failed: 0, pending: 0, total: 0, error: 'Invalid target SHA' },
+      };
+    }
+
+    // Find merged PR whose merge commit is this exact SHA
+    let mergedPr = null;
+    try {
+      const raw = execFileSync(ghBin, ['api', `repos/:owner/:repo/commits/${cleanSha}/pulls`], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 8000,
+      });
+      const arr = JSON.parse(raw || '[]');
+      if (Array.isArray(arr)) {
+        mergedPr = arr.find(
+          (p) => p && p.merged_at && String(p.merge_commit_sha || '').toLowerCase() === cleanSha,
+        ) || null;
+      }
+    } catch {
+      mergedPr = null;
+    }
+
+    // Proof 1: Same content (merged PR checks green AND head tree SHA === merge commit tree SHA)
+    let prPassedCheckNames = [];
+    if (mergedPr && mergedPr.head?.sha) {
+      const prHeadSha = String(mergedPr.head.sha).trim().toLowerCase();
+      let prChecks = { ok: false, ciPassed: false, passed: 0, failed: 0, pending: 0, total: 0, passingChecks: [] };
+      try {
+        const prRunsRes = fetchAllCheckRuns(ws, ghBin, ghEnv, prHeadSha);
+        if (prRunsRes.ok) {
+          prChecks = parseCommitCheckRuns(JSON.stringify({ check_runs: prRunsRes.checkRuns }));
+          prPassedCheckNames = (prChecks.passingChecks || [])
+            .filter((c) => {
+              const st = String(c.state || '').toLowerCase();
+              return st === 'success' || st === 'pass';
+            })
+            .map((c) => c.name);
+        }
+      } catch {
+        // Proof 1 falls through to Proof 2
+      }
+      let prHeadTreeSha = '';
+      let mergeCommitTreeSha = '';
+      try {
+        prHeadTreeSha = execFileSync(
+          ghBin,
+          ['api', `repos/:owner/:repo/git/commits/${prHeadSha}`, '--jq', '.tree.sha'],
+          { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
+        ).trim();
+        mergeCommitTreeSha = execFileSync(
+          ghBin,
+          ['api', `repos/:owner/:repo/git/commits/${cleanSha}`, '--jq', '.tree.sha'],
+          { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
+        ).trim();
+      } catch {
+        prHeadTreeSha = '';
+        mergeCommitTreeSha = '';
+      }
+      const p1 = verifySameContentProof({
+        merged: true,
+        prChecksPassed: prChecks.ciPassed,
+        prHeadTreeSha,
+        mergeCommitTreeSha,
+      });
+      if (p1.allowed) {
+        return {
+          allowed: true,
+          reason: '',
+          proof: 'same_content',
+          ciSha: cleanSha,
+          ci: { ...prChecks, ciPassed: true },
+        };
+      }
+    }
+
+    // Proof 2: Checks on the commit itself (paginated check-runs + combined status)
+    let runsRes;
+    try {
+      runsRes = fetchAllCheckRuns(ws, ghBin, ghEnv, cleanSha);
+    } catch {
+      return {
+        allowed: false,
+        reason: 'Blocked: could not read commit check-runs.',
+        ciSha: cleanSha,
+        ci: { ok: false, ciPassed: false, passed: 0, failed: 0, pending: 0, total: 0, error: 'Check-runs unavailable' },
+      };
+    }
+
+    let combinedStatus = { ok: false, state: '', failed: 0, pending: 0, passed: 0, total: 0 };
+    try {
+      const statusRaw = execFileSync(ghBin, ['api', `repos/:owner/:repo/commits/${cleanSha}/status`], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 8000,
+      });
+      combinedStatus = parseCombinedCommitStatus(statusRaw);
+    } catch {
+      combinedStatus = { ok: false, state: 'unavailable', failed: 0, pending: 0, passed: 0, total: 0 };
+    }
+
+    // Ignore runs strictly from configured Staging/Production workflow FILES (never display name!)
+    const ignoredWorkflowRunIds = [];
+    for (const wfFile of [stack.workflows?.stage?.file, stack.workflows?.prod?.file].filter(Boolean)) {
+      try {
+        const raw = execFileSync(
+          ghBin,
+          ['api', `repos/:owner/:repo/actions/workflows/${path.basename(wfFile)}/runs?head_sha=${cleanSha}&per_page=100`],
+          { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
+        );
+        const parsed = JSON.parse(raw || '{}');
+        for (const r of Array.isArray(parsed?.workflow_runs) ? parsed.workflow_runs : []) {
+          if (r?.id !== undefined) ignoredWorkflowRunIds.push(r.id);
+        }
+      } catch {
+        // leave unignored (fail-closed)
+      }
+    }
+
+    const pushRunIds = [];
+    try {
+      const raw = execFileSync(
+        ghBin,
+        ['api', `repos/:owner/:repo/actions/runs?head_sha=${cleanSha}&event=push&per_page=100`],
+        { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
+      );
+      const parsed = JSON.parse(raw || '{}');
+      for (const r of Array.isArray(parsed?.workflow_runs) ? parsed.workflow_runs : []) {
+        if (r?.id !== undefined) pushRunIds.push(r.id);
+      }
+    } catch {
+      // fail-closed
+    }
+
+    const normalizedRuns = runsRes.checkRuns.map((r) => ({
+      name: r.name,
+      status: r.status,
+      conclusion: r.conclusion,
+      workflowRunId: r.workflow_run_id ?? r.workflowRunId,
+    }));
+    const p2 = evaluateCommitChecksProof({
+      checkRuns: normalizedRuns,
+      totalCheckCount: runsRes.totalCount,
+      combinedStatus,
+      ignoredWorkflowRunIds,
+      hasMergedPr: Boolean(mergedPr),
+      prPassedCheckNames,
+      pushRunIds,
+      baseBranch,
+    });
+    const ciSummary = parseCommitCheckRuns(JSON.stringify({ check_runs: runsRes.checkRuns }));
+    return {
+      allowed: p2.allowed,
+      reason: p2.reason,
+      proof: p2.allowed ? 'commit_checks' : '',
+      ciSha: cleanSha,
+      ci: { ...ciSummary, ok: runsRes.ok, ciPassed: p2.allowed },
+    };
+  };
+
+  const resolveOpenPrForMerge = (ws, ghBin, ghEnv) => {
+    let prUrl = '';
+    let prHeadSha = '';
+    let ci = { ok: false, ciPassed: false, passed: 0, failed: 0, pending: 0, total: 0, error: '' };
+    try {
+      const viewRaw = execFileSync(ghBin, ['pr', 'view', '--json', 'url,state,headRefOid,mergeCommit'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 8000,
+      });
+      const prInfo = parseMergedPrInfo(viewRaw);
+      if (prInfo.state === 'OPEN' && prInfo.url) {
+        prUrl = prInfo.url;
+        prHeadSha = prInfo.headRefOid;
+        try {
+          const checksRaw = execFileSync(ghBin, ['pr', 'checks', '--json', 'name,state,bucket,link'], {
+            cwd: ws,
+            env: ghEnv,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: 10000,
+          });
+          ci = parseGhCiStatus(checksRaw);
+        } catch (err) {
+          const out = String(err?.stdout || '');
+          if (out.trim().startsWith('[')) ci = parseGhCiStatus(out);
+        }
+      }
+    } catch {
+      // no open PR
+    }
+    return { prUrl, prHeadSha, ci };
+  };
+
   if (name === 'app_get_ci_status') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
@@ -4218,44 +4458,18 @@ async function handleToolCall(name, args = {}) {
     } catch {
       headSha = '';
     }
-    let ci = { ok: false, ciPassed: false, passed: 0, failed: 0, pending: 0, total: 0, error: '' };
-    let prUrl = '';
-    let ciSha = '';
-    try {
-      const checksRaw = execFileSync(ghBin, ['pr', 'checks', '--json', 'name,state,bucket,link'], {
-        cwd: ws,
-        env: ghEnv,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 10000,
-      });
-      ci = parseGhCiStatus(checksRaw);
-    } catch (err) {
-      const out = String(err?.stdout || '');
-      if (out.trim().startsWith('[')) {
-        ci = parseGhCiStatus(out);
-      } else {
-        ci = { ok: false, ciPassed: false, passed: 0, failed: 0, pending: 0, total: 0, error: 'CI checks unavailable' };
-      }
-    }
-    try {
-      const viewRaw = execFileSync(ghBin, ['pr', 'view', '--json', 'url,state,headRefOid'], {
-        cwd: ws,
-        env: ghEnv,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 8000,
-      });
-      const parsed = JSON.parse(viewRaw);
-      if (parsed?.state === 'OPEN' && typeof parsed.url === 'string') {
-        prUrl = parsed.url;
-      }
-      if (typeof parsed?.headRefOid === 'string') {
-        ciSha = parsed.headRefOid.trim();
-      }
-    } catch {
-      // no open PR
-    }
+    // Open PR checks are strictly for Merge (never affect base commit deploy proof)
+    const openPr = resolveOpenPrForMerge(ws, ghBin, ghEnv);
+    // Stage & Prod proofs are resolved SEPARATELY on their own configured remote ref SHAs
+    const stageProof = stack.workflows?.stage?.file
+      ? resolveCommitProof(ws, ghBin, ghEnv, stack, stageRemoteSha)
+      : { allowed: false, reason: 'No staging workflow configured.', ciSha: '', ci: openPr.ci };
+    const prodProof = stack.workflows?.prod?.file
+      ? prodRef === stageRef && stageRemoteSha === prodRemoteSha
+        ? stageProof
+        : resolveCommitProof(ws, ghBin, ghEnv, stack, prodRemoteSha)
+      : { allowed: false, reason: 'No production workflow configured.', ciSha: '', ci: openPr.ci };
+
     const fetchLastRun = (file) => {
       if (!file) return null;
       try {
@@ -4272,25 +4486,29 @@ async function handleToolCall(name, args = {}) {
     };
     const stageRun = fetchLastRun(stack.workflows?.stage?.file);
     const prodRun = fetchLastRun(stack.workflows?.prod?.file);
-    const stageValidForHead = isStageRunValidForHead(stageRun, stageRemoteSha);
+    const stageValidForHead = isStageRunValidForHead(stageRun, prodRemoteSha || stageRemoteSha);
     const gates = {
-      stage: evaluateWorkflowDispatchGate({
-        target: 'stage',
-        headSha: stageRemoteSha,
-        ciSha,
-        ci,
-        hasStage: Boolean(stack.workflows?.stage?.file),
-        stageRun,
-      }),
-      prod: evaluateWorkflowDispatchGate({
-        target: 'prod',
-        headSha: prodRemoteSha,
-        ciSha,
-        ci,
-        hasStage: Boolean(stack.workflows?.stage?.file),
-        stageRun,
-        confirmProd: true,
-      }),
+      stage: stageProof.allowed
+        ? evaluateWorkflowDispatchGate({
+            target: 'stage',
+            headSha: stageRemoteSha,
+            ciSha: stageProof.ciSha,
+            ci: stageProof.ci,
+            hasStage: Boolean(stack.workflows?.stage?.file),
+            stageRun,
+          })
+        : { allowed: false, reason: stageProof.reason },
+      prod: prodProof.allowed
+        ? evaluateWorkflowDispatchGate({
+            target: 'prod',
+            headSha: prodRemoteSha,
+            ciSha: prodProof.ciSha,
+            ci: prodProof.ci,
+            hasStage: Boolean(stack.workflows?.stage?.file),
+            stageRun,
+            confirmProd: true,
+          })
+        : { allowed: false, reason: prodProof.reason },
     };
     const result = {
       ok: true,
@@ -4301,9 +4519,10 @@ async function handleToolCall(name, args = {}) {
       prodRef,
       stageRemoteSha,
       prodRemoteSha,
-      ciSha,
-      prUrl,
-      ci,
+      ciSha: openPr.prHeadSha || stageProof.ciSha || prodProof.ciSha,
+      prHeadSha: openPr.prHeadSha,
+      prUrl: openPr.prUrl,
+      ci: openPr.prUrl ? openPr.ci : stageProof.ci,
       stageRun,
       prodRun,
       stageValidForHead,
@@ -4314,7 +4533,7 @@ async function handleToolCall(name, args = {}) {
       content: [
         {
           type: 'text',
-          text: `CI: ${ci.ciPassed ? 'passing' : `${ci.passed}/${ci.total} (${ci.pending} pending, ${ci.failed} failed)`} · Stage: ${gates.stage.allowed ? 'ready' : gates.stage.reason}`,
+          text: `Stage: ${gates.stage.allowed ? 'ready' : gates.stage.reason} · Prod: ${gates.prod.allowed ? 'ready' : gates.prod.reason}`,
         },
       ],
       structuredContent: result,
@@ -4365,51 +4584,6 @@ async function handleToolCall(name, args = {}) {
     const ghEnv = buildChildEnv(ghAuth.env);
     const ref = String(wf.ref || stack.baseBranch || '').trim();
     const remoteSha = resolveRemoteRefSha(ws, ghEnv, ref);
-    let ci = { ok: false, ciPassed: false, passed: 0, failed: 0, pending: 0, total: 0, error: 'CI checks unavailable' };
-    try {
-      const checksRaw = execFileSync(ghBin, ['pr', 'checks', '--json', 'name,state,bucket,link'], {
-        cwd: ws,
-        env: ghEnv,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 10000,
-      });
-      ci = parseGhCiStatus(checksRaw);
-    } catch (err) {
-      const out = String(err?.stdout || '');
-      if (out.trim().startsWith('[')) {
-        ci = parseGhCiStatus(out);
-      }
-    }
-    let ciSha = '';
-    try {
-      const prHeadRaw = execFileSync(ghBin, ['pr', 'view', '--json', 'headRefOid'], {
-        cwd: ws,
-        env: ghEnv,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 8000,
-      });
-      const prHead = JSON.parse(prHeadRaw || '{}');
-      ciSha = typeof prHead?.headRefOid === 'string' ? prHead.headRefOid.trim() : '';
-    } catch {
-      ciSha = '';
-    }
-    let stageRun = null;
-    if (target === 'prod' && stack.workflows?.stage?.file) {
-      try {
-        const raw = execFileSync(
-          ghBin,
-          ['run', 'list', '--workflow', stack.workflows.stage.file, '--limit', '1', '--json', 'url,status,conclusion,headSha'],
-          { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
-        );
-        const arr = JSON.parse(raw);
-        stageRun = Array.isArray(arr) && arr[0] ? arr[0] : null;
-      } catch {
-        stageRun = null;
-      }
-    }
-    const preflight = runWorkflowPreflight(ws, stack, git, ghEnv, target);
     if (target === 'prod') {
       if (args.confirmProd !== true) {
         return {
@@ -4434,11 +4608,34 @@ async function handleToolCall(name, args = {}) {
         };
       }
     }
+    const proof = resolveCommitProof(ws, ghBin, ghEnv, stack, remoteSha);
+    if (!proof.allowed) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: proof.reason }],
+        structuredContent: { allowed: false, reason: proof.reason },
+      };
+    }
+    let stageRun = null;
+    if (target === 'prod' && stack.workflows?.stage?.file) {
+      try {
+        const raw = execFileSync(
+          ghBin,
+          ['run', 'list', '--workflow', stack.workflows.stage.file, '--limit', '1', '--json', 'url,status,conclusion,headSha'],
+          { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
+        );
+        const arr = JSON.parse(raw);
+        stageRun = Array.isArray(arr) && arr[0] ? arr[0] : null;
+      } catch {
+        stageRun = null;
+      }
+    }
+    const preflight = runWorkflowPreflight(ws, stack, git, ghEnv, target);
     const gate = evaluateWorkflowDispatchGate({
       target,
       headSha: remoteSha,
-      ciSha,
-      ci,
+      ciSha: proof.ciSha,
+      ci: proof.ci,
       hasStage: Boolean(stack.workflows?.stage?.file),
       stageRun,
       confirmProd: args.confirmProd === true,

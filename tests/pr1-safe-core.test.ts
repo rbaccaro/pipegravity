@@ -238,6 +238,29 @@ describe('PR 1 Safe Core — Part A Regression & Behavioral Suite', () => {
           process.stdout.write(${JSON.stringify((cfg.remoteSha ?? fullSha) + '\n')});
           process.exit(0);
         }
+        if (args[0] === 'api' && args[1].includes('/commits/') && args[1].includes('/pulls')) {
+          process.stdout.write(JSON.stringify([{ number: 1, state: 'closed', merged_at: '2026-01-01T00:00:00Z', head: { sha: ${JSON.stringify(cfg.ciSha ?? fullSha)} }, merge_commit_sha: ${JSON.stringify(cfg.remoteSha ?? fullSha)} }]));
+          process.exit(0);
+        }
+        if (args[0] === 'api' && args[1].includes('/git/commits/')) {
+          const isMatch = ${(cfg.ciSha ?? fullSha) === (cfg.remoteSha ?? fullSha)};
+          const treeSha = args[1].includes(${JSON.stringify(cfg.remoteSha ?? fullSha)}) ? '${'1'.repeat(40)}' : (isMatch ? '${'1'.repeat(40)}' : '${'2'.repeat(40)}');
+          process.stdout.write(treeSha + '\\n');
+          process.exit(0);
+        }
+        if (args[0] === 'api' && args[1].includes('/check-runs')) {
+          const isMatch = ${(cfg.ciSha ?? fullSha) === (cfg.remoteSha ?? fullSha)};
+          process.stdout.write(JSON.stringify(isMatch ? { total_count: 1, check_runs: [{ name: 'test', status: 'completed', conclusion: 'success', html_url: '', workflow_run_id: 10 }] } : { total_count: 0, check_runs: [] }));
+          process.exit(0);
+        }
+        if (args[0] === 'api' && args[1].endsWith('/status')) {
+          process.stdout.write(JSON.stringify({ state: 'success', statuses: [] }));
+          process.exit(0);
+        }
+        if (args[0] === 'api' && args[1].includes('event=push')) {
+          process.stdout.write(JSON.stringify({ workflow_runs: [{ id: 10 }] }));
+          process.exit(0);
+        }
         if (args[0] === 'pr' && args[1] === 'checks') {
           process.stdout.write(JSON.stringify([{ name: 'test', bucket: 'pass', state: 'SUCCESS', link: '' }]));
           process.exit(0);
@@ -294,7 +317,7 @@ describe('PR 1 Safe Core — Part A Regression & Behavioral Suite', () => {
     ghBin = makeScenario({ remoteSha: fullSha, ciSha: otherSha });
     const shaMismatch = await runMcpCall(ws, ghBin, 'app_dispatch_workflow', { target: 'stage' });
     expect(shaMismatch.isError).toBe(true);
-    expect(shaMismatch.content?.[0]?.text || '').toMatch(/does not match/i);
+    expect(shaMismatch.content?.[0]?.text || '').toMatch(/CI has not run|does not match/i);
     assertNoDispatch();
 
     // 3. Caller ref override rejected (runtime guard + specific reason)
@@ -404,6 +427,10 @@ describe('PR 1 Safe Core — Part A Regression & Behavioral Suite', () => {
       if (args[0] === 'auth' && args[1] === 'token') { process.stdout.write('tok\\n'); process.exit(0); }
       if (args[0] === 'api' && args[1].includes('/heads/staging')) { process.stdout.write(${JSON.stringify(stageSha + '\n')}); process.exit(0); }
       if (args[0] === 'api' && args[1].includes('/heads/release')) { process.stdout.write(${JSON.stringify(prodSha + '\n')}); process.exit(0); }
+      if (args[0] === 'api' && args[1].includes('/commits/${stageSha}/check-runs')) { process.stdout.write(JSON.stringify({ total_count: 1, check_runs: [{ name: 'test', status: 'completed', conclusion: 'success', html_url: '', workflow_run_id: 10 }] })); process.exit(0); }
+      if (args[0] === 'api' && args[1].includes('/commits/${prodSha}/check-runs')) { process.stdout.write(JSON.stringify({ total_count: 0, check_runs: [] })); process.exit(0); }
+      if (args[0] === 'api' && args[1].endsWith('/status')) { process.stdout.write(JSON.stringify({ state: 'success', statuses: [] })); process.exit(0); }
+      if (args[0] === 'api' && args[1].includes('event=push')) { process.stdout.write(JSON.stringify({ workflow_runs: [{ id: 10 }] })); process.exit(0); }
       if (args[0] === 'pr' && args[1] === 'checks') { process.stdout.write(JSON.stringify([{ name: 'test', bucket: 'pass', state: 'SUCCESS', link: '' }])); process.exit(0); }
       if (args[0] === 'pr' && args[1] === 'view') { process.stdout.write(JSON.stringify({ url: 'https://github.com/o/r/pull/1', state: 'OPEN', headRefOid: ${JSON.stringify(stageSha)} })); process.exit(0); }
       if (args[0] === 'run' && args[1] === 'list') { process.stdout.write(JSON.stringify([{ status: 'completed', conclusion: 'success', headSha: ${JSON.stringify(stageSha)} }])); process.exit(0); }
@@ -420,7 +447,7 @@ describe('PR 1 Safe Core — Part A Regression & Behavioral Suite', () => {
     expect(sc.prodRemoteSha).toBe(prodSha);
     expect(sc.gates?.stage?.allowed).toBe(true);
     expect(sc.gates?.prod?.allowed).toBe(false);
-    expect(sc.gates?.prod?.reason).toMatch(/does not match/i);
+    expect(sc.gates?.prod?.reason).toMatch(/CI has not run|does not match/i);
   });
 
   it('behavioral helpers: waitForStepStatus, evaluatePreflightOutcome, and resolveDeployRows', async () => {
