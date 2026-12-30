@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * Pure, browser-safe 2-state connection model and adaptive Publish resolver.
+ * Zero Node built-ins, zero npm deps — shared identically between MCP server, UI, and tests.
+ */
+
+/**
+ * Evaluates GitHub connection state for a single workspace.
+ * Strictly binary: `'connected'` (read-only) or `'disconnected'`.
+ * Never guesses or falls back to another workspace's account.
+ *
+ * @param {{ githubAccount?: string, remoteUrl?: string, baseBranch?: string, ghAuthenticated?: boolean }} input
+ */
+export function resolveGithubConnectionState({
+  githubAccount = '',
+  remoteUrl = '',
+  baseBranch = 'main',
+  ghAuthenticated = false,
+} = {}) {
+  const account = String(githubAccount || '').trim().replace(/^@/, '');
+  const repo = String(remoteUrl || '').trim();
+  const connected = Boolean(account || (repo && ghAuthenticated));
+  if (!connected) {
+    return {
+      state: /** @type {'disconnected'} */ ('disconnected'),
+      readOnly: false,
+      account: '',
+      repo: '',
+      baseBranch: String(baseBranch || 'main').trim() || 'main',
+    };
+  }
+  return {
+    state: /** @type {'connected'} */ ('connected'),
+    readOnly: true,
+    account,
+    repo,
+    baseBranch: String(baseBranch || 'main').trim() || 'main',
+  };
+}
+
+/**
+ * Evaluates Google Cloud connection state for a single workspace.
+ * Strictly binary: `'connected'` (read-only) or `'disconnected'`.
+ *
+ * @param {{ account?: string, projectId?: string, region?: string, stageService?: string, prodService?: string, stageWorkflow?: string, prodWorkflow?: string }} input
+ */
+export function resolveCloudConnectionState({
+  account = '',
+  projectId = '',
+  region = '',
+  stageService = '',
+  prodService = '',
+  stageWorkflow = '',
+  prodWorkflow = '',
+} = {}) {
+  const cleanAccount = String(account || '').trim();
+  const cleanProject = String(projectId || '').trim();
+  const cleanRegion = String(region || '').trim();
+  const cleanStage = String(stageService || '').trim();
+  const cleanProd = String(prodService || '').trim();
+  const cleanStageWf = String(stageWorkflow || '').trim();
+  const cleanProdWf = String(prodWorkflow || '').trim();
+  const connected = Boolean(cleanProject || (cleanAccount && (cleanStage || cleanProd || cleanStageWf || cleanProdWf)));
+  if (!connected) {
+    return {
+      state: /** @type {'disconnected'} */ ('disconnected'),
+      readOnly: false,
+      account: '',
+      projectId: '',
+      region: '',
+      stageService: '',
+      prodService: '',
+      stageWorkflow: '',
+      prodWorkflow: '',
+    };
+  }
+  return {
+    state: /** @type {'connected'} */ ('connected'),
+    readOnly: true,
+    account: cleanAccount,
+    projectId: cleanProject,
+    region: cleanRegion,
+    stageService: cleanStage,
+    prodService: cleanProd,
+    stageWorkflow: cleanStageWf,
+    prodWorkflow: cleanProdWf,
+  };
+}
+
+/**
+ * Clears ONLY the active workspace's connection fields for the given provider.
+ * Returns a pure patch object for workspace overrides — never touches global `gh` or `gcloud` config.
+ *
+ * @param {'github' | 'cloud'} provider
+ */
+export function buildWorkspaceDisconnectPatch(provider) {
+  if (provider === 'github') {
+    return {
+      githubAccount: '',
+      github: { account: '' },
+    };
+  }
+  return {
+    stageUrl: '',
+    prodUrl: '',
+    cloud: {
+      gcpAccount: '',
+      gcpProjectId: '',
+      gcpRegion: '',
+      stageService: '',
+      prodService: '',
+      linkedJobs: [],
+      linkedDatabases: [],
+      linkedHostingSites: [],
+    },
+    workflows: {
+      stage: { file: '', ref: '' },
+      prod: { file: '', ref: '' },
+    },
+  };
+}
+
+/**
+ * Adaptive Publish state for all 4 optional provider combinations:
+ * 1. No providers connected -> "Connect Provider"
+ * 2. GitHub only -> "Send to GitHub (PR)"
+ * 3. GitHub + Staging -> "Send to GitHub (PR)" -> "Deploy to Staging"
+ * 4. GitHub + Staging + Production -> "Send to GitHub (PR)" -> "Deploy to Staging" -> "Promote to Production"
+ *
+ * @param {{ githubConnected?: boolean, hasStaging?: boolean, hasProduction?: boolean }} input
+ */
+export function resolveAdaptivePublishState({
+  githubConnected = false,
+  hasStaging = false,
+  hasProduction = false,
+} = {}) {
+  if (!githubConnected) {
+    return {
+      mode: /** @type {'none'} */ ('none'),
+      primaryLabel: 'Connect Provider',
+      showGithubStep: false,
+      showStagingStep: false,
+      showProductionStep: false,
+      showOptionalCloudLink: false,
+    };
+  }
+  if (!hasStaging && !hasProduction) {
+    return {
+      mode: /** @type {'github_only'} */ ('github_only'),
+      primaryLabel: 'Send to GitHub (PR)',
+      showGithubStep: true,
+      showStagingStep: false,
+      showProductionStep: false,
+      showOptionalCloudLink: true,
+    };
+  }
+  if (hasStaging && !hasProduction) {
+    return {
+      mode: /** @type {'github_stage'} */ ('github_stage'),
+      primaryLabel: 'Send to GitHub (PR)',
+      showGithubStep: true,
+      showStagingStep: true,
+      showProductionStep: false,
+      showOptionalCloudLink: false,
+    };
+  }
+  return {
+    mode: /** @type {'github_stage_prod'} */ ('github_stage_prod'),
+    primaryLabel: 'Send to GitHub (PR)',
+    showGithubStep: true,
+    showStagingStep: hasStaging,
+    showProductionStep: hasProduction,
+    showOptionalCloudLink: false,
+  };
+}
+
+/**
+ * Pure behavioral helper that waits for a background step (e.g. `fast_check`)
+ * to leave `'running'` state before returning its final status.
+ *
+ * @param {{
+ *   poll: () => Promise<{ currentRun?: { step?: string, status?: string } | null, steps?: Record<string, { status?: string }> } | null>,
+ *   step: string,
+ *   timeoutMs?: number,
+ *   intervalMs?: number,
+ *   now?: () => number,
+ *   sleep?: (ms: number) => Promise<void>,
+ * }} opts
+ * @returns {Promise<string>}
+ */
+export async function waitForStepStatus({
+  poll,
+  step,
+  timeoutMs = 120000,
+  intervalMs = 800,
+  now = () => Date.now(),
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+}) {
+  const deadline = now() + timeoutMs;
+  while (now() < deadline) {
+    const snap = await poll();
+    const cur = snap?.currentRun;
+    if (!cur || cur.step !== step || cur.status !== 'running') {
+      const stepStatus = snap?.steps?.[step]?.status;
+      return stepStatus || cur?.status || 'unknown';
+    }
+    await sleep(intervalMs);
+  }
+  return 'timeout';
+}
+
+/**
+ * Pure fail-closed interpreter for `app_check_workflow_preflight` MCP responses.
+ * Any tool error, missing payload, or `ok: false` blocks workflow dispatch.
+ *
+ * @param {{ isError?: boolean, structuredContent?: { ok?: boolean, error?: string, missingVars?: string[], missingSecrets?: string[], settingsUrl?: string } | null } | null | undefined} res
+ */
+export function evaluatePreflightOutcome(res) {
+  const pre = res?.structuredContent;
+  if (!res || res.isError || !pre || pre.ok !== true) {
+    return {
+      ok: false,
+      error: pre?.error || 'Workflow preflight check failed.',
+      missingVars: Array.isArray(pre?.missingVars) ? pre.missingVars : [],
+      missingSecrets: Array.isArray(pre?.missingSecrets) ? pre.missingSecrets : [],
+      settingsUrl: pre?.settingsUrl || '',
+    };
+  }
+  return {
+    ok: true,
+    error: '',
+    missingVars: [],
+    missingSecrets: [],
+    settingsUrl: pre.settingsUrl || '',
+  };
+}
+
+/**
+ * Pure resolver producing AT MOST ONE deploy row per target (stage, prod, rollback),
+ * never mixing a locked workflow row with a duplicate local row.
+ * Supports local-only workspaces without GitHub connected and `deployStageFast`.
+ *
+ * @param {{
+ *   stageWf?: string,
+ *   prodWf?: string,
+ *   gates?: { fullVerify?: string, fastCheck?: string, e2eTest?: string, deployStage?: string, deployStageFast?: string, stageE2e?: string, deployProd?: string, rollbackProd?: string },
+ *   steps?: Record<string, { status?: string } | undefined>,
+ *   gateResult?: { stage?: { allowed: boolean, reason: string }, prod?: { allowed: boolean, reason: string } } | null,
+ * }} input
+ */
+export function resolveDeployRows({
+  stageWf = '',
+  prodWf = '',
+  gates = {},
+  steps = {},
+  gateResult = null,
+} = {}) {
+  const cleanStageWf = String(stageWf || '').trim();
+  const cleanProdWf = String(prodWf || '').trim();
+  const hasLocalStage = Boolean(gates.deployStage || gates.deployStageFast);
+  const hasLocalProd = Boolean(gates.deployProd);
+  const localStageStep = gates.deployStage ? 'deploy_stage' : 'deploy_stage_fast';
+
+  const stageRow = cleanStageWf
+    ? {
+        target: /** @type {'stage'} */ ('stage'),
+        mode: /** @type {'workflow'} */ ('workflow'),
+        step: 'deploy_stage',
+        workflowFile: cleanStageWf,
+        allowed: Boolean(gateResult?.stage?.allowed),
+        reason: gateResult?.stage?.reason || 'CI status not checked yet.',
+      }
+    : hasLocalStage
+      ? {
+          target: /** @type {'stage'} */ ('stage'),
+          mode: /** @type {'local'} */ ('local'),
+          step: localStageStep,
+          workflowFile: '',
+          allowed: true,
+          reason: '',
+        }
+      : null;
+
+  // Previous Production lock (minus githubGate): require configured checks/stage/stage_e2e to pass
+  const checksStep = gates.fullVerify ? 'full_verify' : gates.fastCheck ? 'fast_check' : '';
+  let productionLockedReason = '';
+  if (checksStep && steps[checksStep]?.status !== 'passed') {
+    productionLockedReason = `Pass ${checksStep === 'full_verify' ? 'Verify & Build' : 'Fast Check'} first`;
+  } else if (gates.e2eTest && steps.e2e_test?.status !== 'passed') {
+    productionLockedReason = 'Pass Playwright E2E first';
+  } else if (hasLocalStage && steps[localStageStep]?.status !== 'passed' && steps.deploy_stage?.status !== 'passed') {
+    productionLockedReason = 'Pass Deploy to Staging first';
+  } else if (gates.stageE2e && steps.stage_e2e?.status !== 'passed') {
+    productionLockedReason = 'Pass Verify Staging (E2E) first';
+  }
+
+  const prodRow = cleanProdWf
+    ? {
+        target: /** @type {'prod'} */ ('prod'),
+        mode: /** @type {'workflow'} */ ('workflow'),
+        step: 'deploy_prod',
+        workflowFile: cleanProdWf,
+        allowed: Boolean(gateResult?.prod?.allowed),
+        reason: gateResult?.prod?.reason || 'CI status not checked yet.',
+      }
+    : hasLocalProd
+      ? {
+          target: /** @type {'prod'} */ ('prod'),
+          mode: /** @type {'local'} */ ('local'),
+          step: 'deploy_prod',
+          workflowFile: '',
+          allowed: !productionLockedReason,
+          reason: productionLockedReason,
+        }
+      : null;
+
+  const rollbackRow = gates.rollbackProd
+    ? {
+        target: /** @type {'rollback'} */ ('rollback'),
+        mode: /** @type {'local'} */ ('local'),
+        step: 'rollback_prod',
+        workflowFile: '',
+        allowed: true,
+        reason: '',
+      }
+    : null;
+
+  return { stageRow, prodRow, rollbackRow };
+}
+
+/**
+ * Pure 2-step confirmation controller for Production workflow dispatch.
+ * Guarantees:
+ * - First click (`request`) only opens pending state, never dispatches.
+ * - `confirm(currentSha)` succeeds ONCE; double-click is rejected.
+ * - Changed SHA blocks and clears pending state immediately.
+ */
+export function createProdConfirmController() {
+  /** @type {{ workflowFile: string, ref: string, remoteSha: string, workspace: string } | null} */
+  let pending = null;
+  let inFlight = false;
+
+  return {
+    /** @param {{ workflowFile: string, ref: string, remoteSha: string, workspace?: string }} payload */
+    request(payload) {
+      if (!payload || !payload.remoteSha) {
+        pending = null;
+        return;
+      }
+      pending = {
+        workflowFile: String(payload.workflowFile || ''),
+        ref: String(payload.ref || ''),
+        remoteSha: String(payload.remoteSha || '').trim().toLowerCase(),
+        workspace: String(payload.workspace || '').trim(),
+      };
+      inFlight = false;
+    },
+    cancel() {
+      pending = null;
+      inFlight = false;
+    },
+    getPending() {
+      return pending ? { ...pending } : null;
+    },
+    /**
+     * @param {string} currentSha
+     * @param {string} [currentWorkspace]
+     * @returns {{ allowed: boolean, expectedSha: string, reason: string }}
+     */
+    confirm(currentSha, currentWorkspace = '') {
+      if (inFlight || !pending) {
+        return { allowed: false, expectedSha: '', reason: 'No pending Production confirmation.' };
+      }
+      if (pending.workspace && String(currentWorkspace || '').trim() !== pending.workspace) {
+        pending = null;
+        inFlight = false;
+        return {
+          allowed: false,
+          expectedSha: '',
+          reason: 'Blocked: active workspace changed since confirmation was opened.',
+        };
+      }
+      const cleanCurrent = String(currentSha || '').trim().toLowerCase();
+      if (!cleanCurrent || cleanCurrent !== pending.remoteSha) {
+        pending = null;
+        inFlight = false;
+        return {
+          allowed: false,
+          expectedSha: '',
+          reason: 'Blocked: target commit SHA changed since confirmation was opened.',
+        };
+      }
+      const expectedSha = pending.remoteSha;
+      pending = null;
+      inFlight = true;
+      return { allowed: true, expectedSha, reason: '' };
+    },
+    finish() {
+      inFlight = false;
+    },
+  };
+}

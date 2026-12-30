@@ -4,6 +4,11 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { buildChildEnv, killProcessTree } from './platform.mjs';
 import {
+  classifyLocalBranches,
+  detectPrePushHookFailure,
+  validateStrictConventionalTitle,
+} from './ci-scaffold.mjs';
+import {
   checkPrTitle,
   fillPrTemplate,
   readPrTemplate,
@@ -66,28 +71,73 @@ export function parseGhAuthStatusAccounts(combinedOutput) {
 }
 
 /**
- * Resolves a workspace-scoped `GH_TOKEN` child-process env override for a specific
- * GitHub CLI account without calling `gh auth switch` globally. Token is never logged.
- * @param {string} githubAccount
- * @returns {Record<string, string>}
+ * Resolves the `gh` executable path.
+ * In test mode only (`NODE_ENV === 'test'`), honors an absolute `PIPEGRAVITY_GH_BIN`
+ * so tests can intercept every `gh` invocation deterministically without touching real `gh`.
+ * @returns {string}
  */
-export function resolveGhAccountEnv(githubAccount) {
-  const clean = String(githubAccount || '').trim();
-  if (!clean || !VALID_GH_LOGIN_RE.test(clean)) return {};
+export function resolveGhBin() {
+  if (process.env.NODE_ENV === 'test') {
+    const override = String(process.env.PIPEGRAVITY_GH_BIN || '').trim();
+    if (!override || !path.isAbsolute(override)) {
+      throw new Error(
+        'Refusing to invoke real `gh` in tests: set absolute PIPEGRAVITY_GH_BIN when NODE_ENV=test.',
+      );
+    }
+    return override;
+  }
+  return 'gh';
+}
+
+/**
+ * Strict pinned-account resolver. Never falls back silently to another active `gh` account.
+ * Token is scoped to child-process env only and never logged.
+ * @param {string} githubAccount
+ * @returns {{ ok: boolean, env: Record<string, string>, error?: string }}
+ */
+export function resolveGhAccountEnvStrict(githubAccount) {
+  const clean = String(githubAccount || '').trim().replace(/^@/, '');
+  if (!clean) return { ok: true, env: {} };
+  if (!VALID_GH_LOGIN_RE.test(clean)) {
+    return {
+      ok: false,
+      env: {},
+      error: `Reconnect GitHub: invalid pinned account "${clean}".`,
+    };
+  }
   try {
-    const res = spawnSync('gh', ['auth', 'token', '--user', clean], {
+    const res = spawnSync(resolveGhBin(), ['auth', 'token', '--user', clean], {
       env: buildChildEnv(),
       encoding: 'utf8',
       timeout: 3000,
     });
     if (res.status === 0 && res.stdout) {
       const token = res.stdout.trim();
-      if (token) return { GH_TOKEN: token };
+      if (token) return { ok: true, env: { GH_TOKEN: token } };
     }
   } catch {
-    // ignore and fall back to default active gh auth
+    // handled below
   }
-  return {};
+  return {
+    ok: false,
+    env: {},
+    error: `Reconnect GitHub: could not read token for pinned account @${clean}.`,
+  };
+}
+
+/**
+ * GitHub CLI account without calling `gh auth switch` globally. Token is never logged.
+ * When an account is pinned and its token cannot be read, throws instead of silently
+ * falling back to another active account.
+ * @param {string} githubAccount
+ * @returns {Record<string, string>}
+ */
+export function resolveGhAccountEnv(githubAccount) {
+  const resolved = resolveGhAccountEnvStrict(githubAccount);
+  if (!resolved.ok) {
+    throw new Error(resolved.error || 'Reconnect GitHub.');
+  }
+  return resolved.env;
 }
 
 const STARTER_GITIGNORE = [
@@ -324,14 +374,14 @@ export function normalizeBranchName(rawInput, fallbackPrefix = 'feat') {
 function refreshGhStatusAsync() {
   if (ghRefreshInFlight) return;
   ghRefreshInFlight = true;
-  void runProcessAsync('gh', ['--version'], { env: buildChildEnv(), timeoutMs: 2500 })
+  void runProcessAsync(resolveGhBin(), ['--version'], { env: buildChildEnv(), timeoutMs: 2500 })
     .then(async (ver) => {
       const installed = ver.status === 0;
       let authenticated = false;
       let login = '';
       let accounts = [];
       if (installed) {
-        const auth = await runProcessAsync('gh', ['auth', 'status'], {
+        const auth = await runProcessAsync(resolveGhBin(), ['auth', 'status'], {
           env: buildChildEnv(),
           timeoutMs: 3500,
         });
@@ -367,14 +417,14 @@ export function checkGhStatus(force = false) {
   let accounts = [];
 
   try {
-    const ver = spawnSync('gh', ['--version'], {
+    const ver = spawnSync(resolveGhBin(), ['--version'], {
       env: buildChildEnv(),
       encoding: 'utf8',
       timeout: 2500,
     });
     installed = ver.status === 0;
     if (installed) {
-      const auth = spawnSync('gh', ['auth', 'status'], {
+      const auth = spawnSync(resolveGhBin(), ['auth', 'status'], {
         env: buildChildEnv(),
         encoding: 'utf8',
         timeout: 3500,
@@ -1035,7 +1085,7 @@ export function formatGithubNoreplyIdentity(raw) {
  * @param {string} [githubAccount]
  * @param {{ ghBin?: string, env?: Record<string, string | undefined> }} [opts]
  */
-export function resolveGithubNoreplyIdentity(githubAccount = '', { ghBin = 'gh', env } = {}) {
+export function resolveGithubNoreplyIdentity(githubAccount = '', { ghBin = resolveGhBin(), env } = {}) {
   try {
     const childEnv = env || buildChildEnv(resolveGhAccountEnv(githubAccount));
     const res = spawnSync(ghBin, ['api', 'user', '--jq', '{id,login,name}'], {
@@ -1178,16 +1228,28 @@ export function rewriteUnpushedCommitAuthors(workspaceDir, identity, { log = () 
  * Recovers automatically from GitHub's `GH007` private-email rejection by resolving the account's
  * noreply email, rewriting unpushed commit author(s), and retrying `git push`.
  */
+export function sanitizePushEnvMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || v === undefined || v === null) continue;
+    out[key] = String(v);
+  }
+  return out;
+}
+
 async function recoverFromGh007AndRetryPush(
   workspaceDir,
   {
     branch,
     githubAccount = '',
+    pushEnv = null,
     forceWithLease = false,
     log = () => {},
     signal = null,
     onChild = null,
-    ghBin = 'gh',
+    ghBin = resolveGhBin(),
   },
 ) {
   log('\nDetected GitHub GH007 private email block — resolving GitHub noreply email automatically...\n');
@@ -1203,7 +1265,10 @@ async function recoverFromGh007AndRetryPush(
   if (!rewrite.ok) {
     return { ok: false, error: rewrite.error || 'Failed to update unpushed commit author.' };
   }
-  const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
+  const ghEnv = buildChildEnv({
+    ...resolveGhAccountEnv(githubAccount),
+    ...sanitizePushEnvMap(pushEnv),
+  });
   const retryArgs = forceWithLease
     ? ['push', '--force-with-lease', '-u', 'origin', branch]
     : ['push', '-u', 'origin', branch];
@@ -1516,7 +1581,7 @@ export async function executeGitSync(
   workspaceDir,
   rawCommitMessage = '',
   log = () => {},
-  { signal = null, onChild = null, githubAccount = '', ghBin = 'gh' } = {},
+  { signal = null, onChild = null, githubAccount = '', pushEnv = null, applyPushEnv = false, ghBin = resolveGhBin() } = {},
 ) {
   log('Running PipeGravity pre-stage secret scanner...\n');
   const scan = scanWorkspaceSecrets(workspaceDir);
@@ -1654,13 +1719,17 @@ export async function executeGitSync(
     }
   }
 
+  const pushChildEnv = buildChildEnv({
+    ...resolveGhAccountEnv(githubAccount),
+    ...(applyPushEnv === true ? sanitizePushEnvMap(pushEnv) : {}),
+  });
   const pushArgs = useForceWithLease
     ? ['push', '--force-with-lease', '-u', 'origin', snap.branch]
     : ['push', '-u', 'origin', snap.branch];
   log(`$ git ${pushArgs.join(' ')}\n`);
   const pushRes = await runProcessAsync('git', pushArgs, {
     cwd: workspaceDir,
-    env: ghEnv,
+    env: pushChildEnv,
     timeoutMs: 45000,
     log,
     signal,
@@ -1674,6 +1743,7 @@ export async function executeGitSync(
       const recovered = await recoverFromGh007AndRetryPush(workspaceDir, {
         branch: snap.branch,
         githubAccount,
+        pushEnv: applyPushEnv === true ? pushEnv : null,
         forceWithLease: useForceWithLease,
         log,
         signal,
@@ -1715,6 +1785,9 @@ export async function githubCollabAction(
     visibility = 'private',
     baseBranch = 'main',
     githubAccount = '',
+    pushEnv = null,
+    applyPushEnv = false,
+    requireConventionalTitle = false,
     log = null,
     signal = null,
     onChild = null,
@@ -1784,7 +1857,7 @@ export async function githubCollabAction(
     const visFlag = visibility === 'public' ? '--public' : '--private';
 
     const createRes = await runProcessAsync(
-      'gh',
+      resolveGhBin(),
       ['repo', 'create', safeRepoName, visFlag, '--source=.', '--remote=origin', '--push'],
       {
         cwd: workspaceDir,
@@ -1851,7 +1924,7 @@ export async function githubCollabAction(
       };
     }
 
-    const forkRes = await runProcessAsync('gh', ['repo', 'fork', '--remote=true'], {
+    const forkRes = await runProcessAsync(resolveGhBin(), ['repo', 'fork', '--remote=true'], {
       cwd: workspaceDir,
       env: ghEnv,
       timeoutMs: 45000,
@@ -2267,7 +2340,7 @@ async function fetchOpenMilestones(workspaceDir, repoSlug, githubAccount = '') {
   try {
     const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
     const res = await runProcessAsync(
-      'gh',
+      resolveGhBin(),
       ['api', `repos/${repoSlug}/milestones?state=open&per_page=50`],
       { cwd: workspaceDir, env: ghEnv, timeoutMs: 8000 },
     );
@@ -2303,6 +2376,9 @@ export async function createPullRequest(
     assignee = undefined,
     milestone = '',
     githubAccount = '',
+    pushEnv = null,
+    applyPushEnv = false,
+    requireConventionalTitle = false,
     log = null,
     signal = null,
     onChild = null,
@@ -2399,9 +2475,23 @@ export async function createPullRequest(
     }
   }
 
+  // Pre-validate PR title strictly BEFORE pushing or calling gh pr create/edit
+  const preTitle = String(prTitle || commitMessage || activeBranch).trim();
+  if (requireConventionalTitle) {
+    const strictCheck = validateStrictConventionalTitle(preTitle);
+    if (!strictCheck.ok) {
+      return { ok: false, error: strictCheck.error, titleCheck: strictCheck };
+    }
+  }
+
+  const effectivePushEnv = applyPushEnv === true ? sanitizePushEnvMap(pushEnv) : {};
+  const pushChildEnv = buildChildEnv({
+    ...resolveGhAccountEnv(githubAccount),
+    ...effectivePushEnv,
+  });
   const push = await runProcessAsync('git', ['push', '-u', 'origin', activeBranch], {
     cwd: workspaceDir,
-    env: ghEnv,
+    env: pushChildEnv,
     timeoutMs: 45000,
     log,
     signal,
@@ -2409,10 +2499,12 @@ export async function createPullRequest(
   });
   if (push.status !== 0) {
     const stderr = String(push.stderr || '');
-    if (detectGh007PrivateEmailError(`${stderr}\n${push.stdout || ''}`)) {
+    const combinedPush = `${stderr}\n${push.stdout || ''}`;
+    if (detectGh007PrivateEmailError(combinedPush)) {
       const recovered = await recoverFromGh007AndRetryPush(workspaceDir, {
         branch: activeBranch,
         githubAccount,
+        pushEnv: applyPushEnv === true ? pushEnv : null,
         log: log || (() => {}),
         signal,
         onChild,
@@ -2423,6 +2515,13 @@ export async function createPullRequest(
           error: recovered.error || formatSanitizedGitError(push, 'Failed to push branch to origin.'),
         };
       }
+    } else if (detectPrePushHookFailure(combinedPush).blocked) {
+      const hook = detectPrePushHookFailure(combinedPush);
+      return {
+        ok: false,
+        prePushHookBlocked: true,
+        error: hook.message,
+      };
     } else if (/403|denied|permission/i.test(stderr)) {
       return {
         ok: false,
@@ -2487,7 +2586,7 @@ export async function createPullRequest(
   // (ignore MERGED or CLOSED historical PRs on reused branches!)
   const viewArgs = ['pr', 'view', headSpec, '--json', 'url,state'];
   if (targetSlug) viewArgs.push('--repo', targetSlug);
-  const existingView = await runProcessAsync('gh', viewArgs, {
+  const existingView = await runProcessAsync(resolveGhBin(), viewArgs, {
     cwd: workspaceDir,
     env: ghEnv,
     timeoutMs: 15000,
@@ -2540,7 +2639,7 @@ export async function createPullRequest(
     ghArgs.push('--head', `${forkOwner}:${activeBranch}`);
   }
 
-  const prRes = await runProcessAsync('gh', ghArgs, {
+  const prRes = await runProcessAsync(resolveGhBin(), ghArgs, {
     cwd: workspaceDir,
     env: ghEnv,
     timeoutMs: 30000,
@@ -2740,4 +2839,191 @@ export function manageGitRemote(workspaceDir, { action = 'connect', remoteUrl = 
         ? `Updated "${safeRemote}" remote to ${parsed.url}.`
         : `Connected "${safeRemote}" remote to ${parsed.url}.`,
   };
+}
+
+/**
+ * Merges a PR with `--squash --delete-branch` (unless `skipMerge` is true for already-merged PRs),
+ * switches back to `baseBranch`, runs `git pull --ff-only` and `git fetch --prune`,
+ * and deletes ONLY fully merged local branches (`git branch -d`).
+ * Never force-deletes (`-D`) unmerged branches.
+ */
+export async function mergeAndCleanupPr(
+  workspaceDir,
+  {
+    prNumber = '',
+    baseBranch = 'main',
+    githubAccount = '',
+    skipMerge = false,
+    ghBin = resolveGhBin(),
+    log = null,
+    signal = null,
+    onChild = null,
+  } = {},
+) {
+  const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
+  const safeBase = String(baseBranch || 'main').trim() || 'main';
+
+  if (!skipMerge) {
+    const mergeArgs = ['pr', 'merge', ...(prNumber ? [String(prNumber)] : []), '--squash', '--delete-branch'];
+    const mergeRes = await runProcessAsync(ghBin, mergeArgs, {
+      cwd: workspaceDir,
+      env: ghEnv,
+      timeoutMs: 45000,
+      log,
+      signal,
+      onChild,
+    });
+    if (mergeRes.status !== 0) {
+      return {
+        ok: false,
+        baseBranch: safeBase,
+        deletedBranches: [],
+        unmergedBranches: [],
+        error: formatSanitizedGitError(mergeRes, 'Could not merge Pull Request.'),
+      };
+    }
+  }
+
+  const coRes = runGit(workspaceDir, ['checkout', safeBase]);
+  if (coRes.status !== 0) {
+    return {
+      ok: false,
+      baseBranch: safeBase,
+      deletedBranches: [],
+      unmergedBranches: [],
+      error: formatSanitizedGitError(coRes, `Failed to checkout ${safeBase}.`),
+    };
+  }
+
+  await runProcessAsync('git', ['pull', '--ff-only', 'origin', safeBase], {
+    cwd: workspaceDir,
+    env: ghEnv,
+    timeoutMs: 30000,
+    log,
+    signal,
+    onChild,
+  });
+  await runProcessAsync('git', ['fetch', '--prune'], {
+    cwd: workspaceDir,
+    env: ghEnv,
+    timeoutMs: 30000,
+    log,
+    signal,
+    onChild,
+  });
+
+  const allRes = runGit(workspaceDir, ['branch', '--format=%(refname:short)']);
+  const mergedRes = runGit(workspaceDir, ['branch', '--merged', safeBase, '--format=%(refname:short)']);
+  const curRes = runGit(workspaceDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+
+  const branches = String(allRes.stdout || '').split(/\r?\n/).filter(Boolean);
+  const mergedBranches = String(mergedRes.stdout || '').split(/\r?\n/).filter(Boolean);
+  const currentBranch = String(curRes.stdout || '').trim();
+
+  const { toDelete, unmerged } = classifyLocalBranches({
+    branches,
+    mergedBranches,
+    baseBranch: safeBase,
+    currentBranch,
+  });
+
+  const deletedBranches = [];
+  for (const br of toDelete) {
+    const del = runGit(workspaceDir, ['branch', '-d', br]);
+    if (del.status === 0) deletedBranches.push(br);
+  }
+
+  return {
+    ok: true,
+    baseBranch: safeBase,
+    deletedBranches,
+    unmergedBranches: unmerged,
+  };
+}
+
+/**
+ * Safely deletes ONLY fully merged local branches (`git branch -d`) relative to `baseBranch`.
+ * Never force-deletes (`-D`) unmerged branches and never touches `main`, `master`, `baseBranch`, or HEAD.
+ */
+export function cleanMergedLocalBranches(workspaceDir, baseBranch = 'main') {
+  const safeBase = String(baseBranch || 'main').trim() || 'main';
+  const allRes = runGit(workspaceDir, ['branch', '--format=%(refname:short)']);
+  const mergedRes = runGit(workspaceDir, ['branch', '--merged', safeBase, '--format=%(refname:short)']);
+  const curRes = runGit(workspaceDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+
+  const branches = String(allRes.stdout || '').split(/\r?\n/).filter(Boolean);
+  const mergedBranches = String(mergedRes.stdout || '').split(/\r?\n/).filter(Boolean);
+  const currentBranch = String(curRes.stdout || '').trim();
+
+  const { toDelete, unmerged } = classifyLocalBranches({
+    branches,
+    mergedBranches,
+    baseBranch: safeBase,
+    currentBranch,
+  });
+
+  const deletedBranches = [];
+  for (const br of toDelete) {
+    const del = runGit(workspaceDir, ['branch', '-d', br]);
+    if (del.status === 0) deletedBranches.push(br);
+  }
+
+  return { ok: true, baseBranch: safeBase, deletedBranches, unmergedBranches: unmerged };
+}
+
+/**
+ * Signs a single GitHub account out of `gh` on this machine (`--user <login>`).
+ * Strictly validates `login` against `VALID_GH_LOGIN_RE` to prevent flag injection.
+ */
+export function logoutGithubAccount(login, { ghBin = '' } = {}) {
+  const clean = String(login || '').trim().replace(/^@/, '');
+  if (!clean || !VALID_GH_LOGIN_RE.test(clean)) {
+    return { ok: false, login: clean, error: 'Invalid GitHub username.' };
+  }
+  const res = spawnSync(ghBin || resolveGhBin(), ['auth', 'logout', '--hostname', 'github.com', '--user', clean], {
+    env: buildChildEnv(),
+    encoding: 'utf8',
+    timeout: 15000,
+    input: 'Y\n',
+  });
+  ghStateCache = { checkedAt: 0, installed: false, authenticated: false, login: '', accounts: [] };
+  if (res.status !== 0) {
+    return {
+      ok: false,
+      login: clean,
+      error: (res.stderr || res.stdout || `Could not sign out @${clean}.`).trim().slice(0, 260),
+    };
+  }
+  return { ok: true, login: clean };
+}
+
+/**
+ * Launches `gh auth login --web` non-blockingly so the user can add a GitHub account
+ * in their browser without freezing the MCP server.
+ */
+export function startGithubWebLogin({ ghBin = resolveGhBin() } = {}) {
+  try {
+    const child = spawn(
+      ghBin,
+      ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--web'],
+      {
+        env: buildChildEnv(),
+        stdio: 'ignore',
+        detached: true,
+      },
+    );
+    child.unref();
+    ghStateCache = { checkedAt: 0, installed: false, authenticated: false, login: '', accounts: [] };
+    return {
+      ok: true,
+      started: true,
+      message: 'Launched `gh auth login --web` — complete sign-in in your browser, then click Refresh (↻).',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      started: false,
+      error: err instanceof Error ? err.message : 'Failed to start `gh auth login --web`.',
+    };
+  }
 }

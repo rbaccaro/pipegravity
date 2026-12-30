@@ -770,9 +770,10 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(uiHtml).toContain('publish-popover');
     expect(uiHtml).toContain('pg-history-item');
     expect(uiHtml).toContain('scope-tab-general');
+    expect(uiHtml).toContain('scope-tab-github');
     expect(uiHtml).toContain('scope-tab-hosting');
-    expect(uiHtml).toContain('scope-tab-quality');
-    expect(uiHtml).toContain('scope-tab-help');
+    expect(uiHtml).not.toContain('scope-tab-quality');
+    expect(uiHtml).not.toContain('scope-tab-help');
     expect(uiHtml).not.toContain('data-switch-ws');
     expect(uiHtml).not.toContain('tab-btn-ship');
     expect(uiHtml).not.toContain('panel-publish');
@@ -966,7 +967,7 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     // Verify bundled UI includes app_clone_repo, stage-gated Publish actions, reload/recheck, and focus preservation
     const uiHtml = fs.readFileSync(path.join(REPO_ROOT, 'ui', 'app.html'), 'utf8');
     expect(uiHtml).toContain('app_clone_repo');
-    expect(uiHtml).toContain('btn-open-github');
+    expect(uiHtml).not.toContain('btn-open-github');
     expect(uiHtml).toContain('Deploy to Stage');
     expect(uiHtml).toContain('Promote to Production');
     expect(uiHtml).toContain('Fix preview error');
