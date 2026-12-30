@@ -65,6 +65,7 @@ import {
   githubCollabAction,
   initGitRepository,
   listCheckpoints,
+  listPrMetadata,
   manageBranch,
   manageGitRemote,
   readGitSnapshot,
@@ -1124,6 +1125,24 @@ const TOOLS = [
         commitMessage: { type: 'string' },
         prTitle: { type: 'string' },
         prBody: { type: 'string' },
+        labels: { type: 'array', items: { type: 'string' } },
+        assignee: { type: 'string' },
+        milestone: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_list_pr_metadata',
+    title: 'List PR Metadata Conventions',
+    description: 'Read PR template, allowed labels from .github/labels.yml, open milestones, default assignee, and title check.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        baseBranch: { type: 'string' },
+        title: { type: 'string' },
       },
       additionalProperties: false,
     },
@@ -1141,6 +1160,9 @@ const TOOLS = [
         commitMessage: { type: 'string' },
         prTitle: { type: 'string' },
         prBody: { type: 'string' },
+        labels: { type: 'array', items: { type: 'string' } },
+        assignee: { type: 'string' },
+        milestone: { type: 'string' },
       },
       additionalProperties: false,
     },
@@ -3650,6 +3672,26 @@ async function handleToolCall(name, args = {}) {
         },
       ],
       structuredContent: snap,
+    };
+  }
+
+  if (name === 'app_list_pr_metadata') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const meta = await listPrMetadata(ws, {
+      baseBranch: args.baseBranch || stack.baseBranch,
+      title: args.title || '',
+      githubAccount: stack.githubAccount,
+    });
+    return {
+      isError: !meta.ok,
+      content: [
+        {
+          type: 'text',
+          text: `PR metadata ready (${meta.availableLabels.length} labels, ${meta.openMilestones.length} open milestones).`,
+        },
+      ],
+      structuredContent: meta,
     };
   }
 

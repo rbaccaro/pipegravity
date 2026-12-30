@@ -196,6 +196,11 @@ let rebaseConflictFiles: string[] = [];
 let fetchingRemotes = false;
 let rebasingLatest = false;
 let confirmPushMainSettings = false;
+let prAssigneeDraft = '';
+let prMilestoneDraft = '';
+let prMilestonesList: Array<{ number: number; title: string }> = [];
+let prMilestonesLoadedFor = '';
+let prMetadataDefaultAssignee = '';
 let useFastStageDeploy = false;
 type PublishStepCardId =
   | 'fast_check'
@@ -4696,6 +4701,49 @@ function renderSettingsDrawer() {
                 }
               </div>
               ${
+                !isNonGithubWebHost && g.ghAuthenticated
+                  ? `<details id="gh-pr-options-details" class="pg-details">
+                       <summary>PR Options (Assignee &amp; Milestone)</summary>
+                       <div class="pg-field-grid" style="padding-top:4px;">
+                         <label class="pg-field-label">Assignee
+                           <input id="pr-assignee-input" class="pg-input mono" type="text" placeholder="${escapeHtml(prMetadataDefaultAssignee || '@me or none')}" value="${escapeHtml(prAssigneeDraft)}" />
+                         </label>
+                         <label class="pg-field-label">Milestone (optional)
+                           <select id="pr-milestone-select" class="pg-input">
+                             <option value="">None</option>
+                             ${prMilestonesList
+                               .map(
+                                 (m) =>
+                                   `<option value="${escapeHtml(m.title)}" ${m.title === prMilestoneDraft ? 'selected' : ''}>${escapeHtml(m.title)}</option>`,
+                               )
+                               .join('')}
+                           </select>
+                         </label>
+                       </div>
+                     </details>`
+                  : ''
+              }
+              ${
+                snapshot.draftPrResult?.ok && snapshot.draftPrResult.metadata
+                  ? (() => {
+                      const md = snapshot.draftPrResult.metadata;
+                      const lbls = Array.isArray(md.labels) && md.labels.length > 0 ? md.labels.join(', ') : 'None';
+                      return `<div class="pg-pub-health-strip" style="flex-direction:column;align-items:flex-start;gap:4px;">
+                        <div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:6px;">
+                          <strong style="font-size:11px;">PR Metadata</strong>
+                          ${
+                            md.titleCheck
+                              ? `<span class="pg-badge ${md.titleCheck.ok ? 'success' : 'warning'}" style="font-size:10px;" title="${escapeHtml(md.titleCheck.message)}">${md.titleCheck.ok ? 'Title OK' : 'Title format'}</span>`
+                              : ''
+                          }
+                        </div>
+                        <div class="pg-subtitle" style="font-size:10.5px;">Assignee: <span class="mono">${escapeHtml(md.assignee || 'None')}</span> · Milestone: <span>${escapeHtml(md.milestone || 'None')}</span></div>
+                        <div class="pg-subtitle" style="font-size:10.5px;">Labels: <span class="mono">${escapeHtml(lbls)}</span></div>
+                      </div>`;
+                    })()
+                  : ''
+              }
+              ${
                 confirmPushMainSettings && onDefaultBranchGh
                   ? `<div class="pg-confirm-box" role="alertdialog" aria-label="Confirm direct push to protected branch">
                        <span><strong>⚠ Protected branch (<code>${escapeHtml(g.branch)}</code>)</strong> — pushing directly bypasses Pull Request review.</span>
@@ -4819,10 +4867,49 @@ function renderSettingsDrawer() {
       }
       void triggerStep('git_sync', false, '');
     });
+    document.getElementById('gh-pr-options-details')?.addEventListener('toggle', async (ev) => {
+      const det = ev.currentTarget as HTMLDetailsElement | null;
+      const wsKey = snapshot?.workspace || '';
+      if (!det?.open || !wsKey || prMilestonesLoadedFor === wsKey) return;
+      prMilestonesLoadedFor = wsKey;
+      const res = await callAppTool('app_list_pr_metadata', {});
+      const meta = res.structuredContent as
+        | { openMilestones?: Array<{ number: number; title: string }>; defaultAssignee?: string }
+        | undefined;
+      if (meta) {
+        prMilestonesList = Array.isArray(meta.openMilestones) ? meta.openMilestones : [];
+        prMetadataDefaultAssignee = String(meta.defaultAssignee || '');
+        const sel = document.getElementById('pr-milestone-select') as HTMLSelectElement | null;
+        if (sel) {
+          sel.innerHTML = `<option value="">None</option>${prMilestonesList
+            .map(
+              (m) =>
+                `<option value="${escapeHtml(m.title)}" ${m.title === prMilestoneDraft ? 'selected' : ''}>${escapeHtml(m.title)}</option>`,
+            )
+            .join('')}`;
+        }
+        const assigneeIn = document.getElementById('pr-assignee-input') as HTMLInputElement | null;
+        if (assigneeIn && prMetadataDefaultAssignee) {
+          assigneeIn.placeholder = prMetadataDefaultAssignee;
+        }
+      }
+    });
+    document.getElementById('pr-assignee-input')?.addEventListener('input', (ev) => {
+      prAssigneeDraft = (ev.currentTarget as HTMLInputElement).value.trim();
+    });
+    document.getElementById('pr-milestone-select')?.addEventListener('change', (ev) => {
+      prMilestoneDraft = (ev.currentTarget as HTMLSelectElement).value.trim();
+    });
+
     document.getElementById('gh-switch-to-pr')?.addEventListener('click', async () => {
       confirmPushMainSettings = false;
       renderSettingsDrawer();
-      const res = await callAppTool('app_create_pr', { draft: true, targetRepo: g.isFork ? 'upstream' : 'origin' });
+      const res = await callAppTool('app_create_pr', {
+        draft: true,
+        targetRepo: g.isFork ? 'upstream' : 'origin',
+        ...(prAssigneeDraft ? { assignee: prAssigneeDraft } : {}),
+        ...(prMilestoneDraft ? { milestone: prMilestoneDraft } : {}),
+      });
       const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
       const prRes = nextSnap?.draftPrResult;
       if (nextSnap) applySnapshot(nextSnap);
@@ -4844,7 +4931,12 @@ function renderSettingsDrawer() {
     });
     document.getElementById('btn-jump-publish-pr')?.addEventListener('click', async () => {
       showToast('Opening Draft PR on GitHub…');
-      const res = await callAppTool('app_create_pr', { draft: true, targetRepo: g.isFork ? 'upstream' : 'origin' });
+      const res = await callAppTool('app_create_pr', {
+        draft: true,
+        targetRepo: g.isFork ? 'upstream' : 'origin',
+        ...(prAssigneeDraft ? { assignee: prAssigneeDraft } : {}),
+        ...(prMilestoneDraft ? { milestone: prMilestoneDraft } : {}),
+      });
       const nextSnap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
       const prRes = nextSnap?.draftPrResult;
       if (nextSnap) applySnapshot(nextSnap);
