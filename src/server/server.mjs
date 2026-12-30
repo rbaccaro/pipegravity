@@ -61,6 +61,7 @@ import {
   cloneGitRepository,
   createBranchAndDraftPr,
   createPullRequest,
+  discardLocalBranch,
   ensureEnvGitignored,
   executeGitSync,
   fetchGitRemotesAsync,
@@ -1266,6 +1267,21 @@ const TOOLS = [
         confirmProd: { type: 'boolean' },
         expectedSha: { type: 'string' },
       },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_discard_local_branch',
+    title: 'Discard Single Unmerged Branch',
+    description: 'Explicitly deletes a single unmerged local branch (`git branch -D`) after user confirmation. Refuses protected, current, and worktree branches.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        branchName: { type: 'string' },
+      },
+      required: ['branchName'],
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -4084,6 +4100,25 @@ async function handleToolCall(name, args = {}) {
         },
       ],
       structuredContent: { ...snap, cleanupResult: res },
+    };
+  }
+
+  if (name === 'app_discard_local_branch') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const res = discardLocalBranch(ws, String(args.branchName || ''), {
+      baseBranch: stack.baseBranch || 'main',
+    });
+    const snap = await buildSnapshot(ws);
+    return {
+      isError: !res.ok,
+      content: [
+        {
+          type: 'text',
+          text: res.ok ? `Discarded branch "${res.branch}".` : res.error || 'Could not discard branch.',
+        },
+      ],
+      structuredContent: { ...snap, discardResult: res },
     };
   }
 
