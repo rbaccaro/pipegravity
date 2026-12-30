@@ -13,6 +13,7 @@ import {
   evaluatePreflightOutcome,
   extractPrePushEnvHint,
   getCliInstallCommand,
+  groupBranchesForDropdown,
   resolveAdaptivePublishState,
   resolveCloudConnectionState,
   resolveDeployRows,
@@ -212,8 +213,15 @@ let prMilestonesList: Array<{ number: number; title: string }> = [];
 let prMilestonesLoadedFor = '';
 let prMetadataDefaultAssignee = '';
 let openGithubDetails = new Set<string>();
-let leftoverBranches: Array<{ name: string; reason: string }> = [];
-let confirmDiscardBranch = '';
+let leftoverBranches: Array<{
+  name: string;
+  reason: string;
+  lastCommitDate?: string;
+  lastCommitSubject?: string;
+  hasRemote?: boolean;
+}> = [];
+let selectedDiscardBranches = new Set<string>();
+let confirmBatchDiscard = false;
 let ghLoginCode = '';
 let ghLoginUrl = '';
 let ghLoginPollTimer: number | null = null;
@@ -228,6 +236,41 @@ function stopGhLoginPolling() {
     window.clearInterval(ghLoginPollTimer);
     ghLoginPollTimer = null;
   }
+}
+
+async function maybeAutoSyncMergedBranch(): Promise<boolean> {
+  if (!snapshot?.git.isRepo || !snapshot.git.remoteUrl) return false;
+  if (snapshot.git.remoteHostType && snapshot.git.remoteHostType !== 'github') return false;
+  const curBranch = snapshot.git.branch || '';
+  const baseBranch = snapshot.stack.baseBranch || snapshot.git.defaultBranch || 'main';
+  if (!curBranch || curBranch === baseBranch || curBranch === 'main' || curBranch === 'master') return false;
+  if ((snapshot.git.dirtyCount || 0) > 0) return false;
+  try {
+    const res = await callAppTool('app_sync_merged_branch', {});
+    const data = res.structuredContent as
+      | (PipeGravitySnapshot & {
+          postMergeSync?: {
+            ok?: boolean;
+            synced?: boolean;
+            previousBranch?: string;
+            baseBranch?: string;
+            deletedBranches?: string[];
+          };
+        })
+      | undefined;
+    if (data?.postMergeSync?.synced) {
+      applySnapshot(data);
+      const del = data.postMergeSync.deletedBranches || [];
+      showToast(
+        `PR merged — switched to ${data.postMergeSync.baseBranch || baseBranch}${del.length ? ` & removed ${del.join(', ')}` : ''}.`,
+      );
+      renderSettingsDrawer();
+      return true;
+    }
+  } catch {
+    // non-fatal best-effort auto-sync
+  }
+  return false;
 }
 let ciStatusCache: {
   workspace: string;
@@ -2597,6 +2640,7 @@ function renderPublishPopover() {
     if (data) {
       ciStatusCache = { workspace: snapshot.workspace, checkedAt: Date.now(), ...data };
     }
+    await maybeAutoSyncMergedBranch();
     renderPublishPopover();
   });
 
@@ -3368,7 +3412,8 @@ async function loadCloudAccounts(force = false) {
         cloudReauthRequired = Boolean(data.reauthRequired);
       } else {
         leftoverBranches = [];
-  confirmDiscardBranch = '';
+  selectedDiscardBranches = new Set<string>();
+  confirmBatchDiscard = false;
   cloudSkipServiceLink = false;
   cloudAuthError = '';
       }
@@ -3400,7 +3445,8 @@ async function loadCloudProjects(
   cloudProjectsLoading = true;
   cloudProjectsLoadingAccount = clean;
   leftoverBranches = [];
-  confirmDiscardBranch = '';
+  selectedDiscardBranches = new Set<string>();
+  confirmBatchDiscard = false;
   cloudSkipServiceLink = false;
   cloudAuthError = '';
   cloudReauthRequired = false;
@@ -3418,7 +3464,8 @@ async function loadCloudProjects(
         if (reqToken === cloudProjectsReqToken) {
           cloudReauthRequired = false;
           leftoverBranches = [];
-  confirmDiscardBranch = '';
+  selectedDiscardBranches = new Set<string>();
+  confirmBatchDiscard = false;
   cloudSkipServiceLink = false;
   cloudAuthError = '';
         }
@@ -3654,7 +3701,8 @@ async function disconnectCloudFromWorkspace(clearUrls = false) {
   showAllCloudRegions = false;
   cloudReauthRequired = false;
   leftoverBranches = [];
-  confirmDiscardBranch = '';
+  selectedDiscardBranches = new Set<string>();
+  confirmBatchDiscard = false;
   cloudSkipServiceLink = false;
   cloudAuthError = '';
   cloudResourcesError = '';
@@ -3700,7 +3748,8 @@ async function applyCompletedCloudLoginResult(data: CloudAuthResult, fallbackAcc
   }
   if (data.status === 'cancelled') {
     leftoverBranches = [];
-  confirmDiscardBranch = '';
+  selectedDiscardBranches = new Set<string>();
+  confirmBatchDiscard = false;
   cloudSkipServiceLink = false;
   cloudAuthError = '';
     showToast('Cancelled Google Cloud sign-in.');
@@ -3764,7 +3813,8 @@ async function cancelCloudLogin() {
   cloudLoginInFlight = false;
   cloudLoginAuthUrl = '';
   leftoverBranches = [];
-  confirmDiscardBranch = '';
+  selectedDiscardBranches = new Set<string>();
+  confirmBatchDiscard = false;
   cloudSkipServiceLink = false;
   cloudAuthError = '';
   refreshActiveCloudViews();
@@ -3782,7 +3832,8 @@ async function revokeCloudAccount(account: string) {
   cloudRevokeInFlight = true;
   confirmRevokeCloudAccount = '';
   leftoverBranches = [];
-  confirmDiscardBranch = '';
+  selectedDiscardBranches = new Set<string>();
+  confirmBatchDiscard = false;
   cloudSkipServiceLink = false;
   cloudAuthError = '';
   refreshActiveCloudViews();
@@ -3837,7 +3888,8 @@ async function triggerCloudLogin(account = '') {
   cloudLoginAuthUrl = '';
   confirmRevokeCloudAccount = '';
   leftoverBranches = [];
-  confirmDiscardBranch = '';
+  selectedDiscardBranches = new Set<string>();
+  confirmBatchDiscard = false;
   cloudSkipServiceLink = false;
   cloudAuthError = '';
   refreshActiveCloudViews();
@@ -3944,7 +3996,8 @@ async function createCloudProjectAndSave(account: string, projectId: string, pro
   }
   cloudCreateProjectInFlight = true;
   leftoverBranches = [];
-  confirmDiscardBranch = '';
+  selectedDiscardBranches = new Set<string>();
+  confirmBatchDiscard = false;
   cloudSkipServiceLink = false;
   cloudAuthError = '';
   refreshActiveCloudViews();
@@ -4569,6 +4622,7 @@ function renderSettingsDrawer() {
                     <strong style="font-size:12.5px;">Account</strong>
                     <div class="pg-actions-row" style="gap:4px;">
                       <span class="pg-badge ${draft.githubAccount ? 'success' : g.ghAuthenticated ? 'success' : 'warning'}">${draft.githubAccount ? 'Isolated ✓' : g.ghAuthenticated ? `@${escapeHtml(g.ghLogin || 'signed in')}` : 'Sign in needed'}</span>
+                      <button id="btn-gh-refresh-accounts" class="pg-header-icon-btn" type="button" title="Refresh GitHub accounts" aria-label="Refresh GitHub accounts">${ICONS.reload}</button>
                     </div>
                   </div>
                   <select id="set-gh-account" class="pg-input mono" style="width:100%;height:28px;font-size:11.5px;" title="Auto-saves for this workspace only — never changes global gh auth">
@@ -4597,7 +4651,6 @@ function renderSettingsDrawer() {
                         ? `<button id="btn-gh-req-remove" class="pg-btn" ${ghLogoutInFlight ? 'disabled' : ''} type="button" title="Sign this account out of gh on this computer">Remove</button>`
                         : ''
                     }
-                    <button id="btn-gh-refresh-accounts" class="pg-btn" style="flex:0 0 30px;" type="button" title="Refresh GitHub accounts">↻</button>
                   </div>
                   ${
                     !g.ghInstalled
@@ -4760,21 +4813,26 @@ function renderSettingsDrawer() {
                 }
               </div>
             </div>
-            ${
-              g.localBranches.length > 1
-                ? `<select id="pop-branch-select" class="pg-input mono" style="width:100%;height:28px;font-size:11.5px;" aria-label="Switch active branch">
-                    ${g.localBranches
-                      .map(
-                        (b) =>
-                          `<option value="${escapeHtml(b)}" ${b === g.branch ? 'selected' : ''}>${escapeHtml(b)}</option>`,
-                      )
-                      .join('')}
-                  </select>`
-                : `<input class="pg-input mono" style="width:100%;height:28px;font-size:11.5px;opacity:0.9;" type="text" readonly value="${escapeHtml(g.branch)}" aria-label="Active branch" />`
-            }
-            <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:wrap;">
-              <button id="btn-toggle-new-branch" class="pg-btn" type="button">${showNewBranchForm ? 'Close' : '+ New'}</button>
-            </div>
+            ${(() => {
+              const grouped = groupBranchesForDropdown({
+                branches: g.localBranches,
+                activeBranch: g.branch,
+                baseBranch: defaultBranchName,
+                openPrBranches: g.openPrBranches || [],
+              });
+              const totalShown =
+                grouped.activeDefault.length + grouped.openPr.length + grouped.localOnly.length;
+              if (totalShown <= 1) {
+                return `<input class="pg-input mono" style="width:100%;height:28px;font-size:11.5px;opacity:0.9;" type="text" readonly value="${escapeHtml(g.branch)}" aria-label="Active branch" />`;
+              }
+              const opt = (b: string) =>
+                `<option value="${escapeHtml(b)}" ${b === g.branch ? 'selected' : ''}>${escapeHtml(b)}</option>`;
+              return `<select id="pop-branch-select" class="pg-input mono" style="width:100%;height:28px;font-size:11.5px;" aria-label="Switch active branch">
+                ${grouped.activeDefault.length > 0 ? `<optgroup label="Active / Default">${grouped.activeDefault.map(opt).join('')}</optgroup>` : ''}
+                ${grouped.openPr.length > 0 ? `<optgroup label="Open PR">${grouped.openPr.map(opt).join('')}</optgroup>` : ''}
+                ${grouped.localOnly.length > 0 ? `<optgroup label="Local Only">${grouped.localOnly.map(opt).join('')}</optgroup>` : ''}
+              </select>`;
+            })()}
             ${
               showNewBranchForm
                 ? `<div class="pg-field-grid" style="padding:8px 10px;border:1px solid var(--pg-border);border-radius:8px;background:var(--pg-bg-muted,rgba(255,255,255,0.02));">
@@ -4800,6 +4858,7 @@ function renderSettingsDrawer() {
                   : ''
               }
               <div class="pg-actions-row nowrap">
+                <button id="btn-toggle-new-branch" class="pg-btn" type="button">${showNewBranchForm ? 'Close' : '+ New'}</button>
                 <button id="btn-gh-rebase-latest" class="pg-btn ${totalBehind > 0 ? 'primary' : ''}" ${isRunning || rebasingLatest ? 'disabled' : ''} type="button" aria-label="Pull & Rebase" title="Fetch and rebase onto latest remote commits (autostashes local edits)">
                   ${rebasingLatest ? 'Rebasing…' : totalBehind > 0 ? `↓ Pull (${totalBehind})` : '↓ Pull'}
                 </button>
@@ -4826,29 +4885,38 @@ function renderSettingsDrawer() {
               </div>
               ${
                 leftoverBranches.length > 0
-                  ? `<div style="display:flex;flex-direction:column;gap:5px;padding-top:6px;border-top:1px solid var(--pg-border);">
+                  ? `<div class="pg-subcard" role="dialog" aria-label="Unmerged local branches" style="background:var(--pg-bg-elevated);padding:8px 10px;gap:6px;margin-top:2px;">
                        <div class="pg-card-head">
-                         <strong style="font-size:11px;">Unmerged branches kept (${leftoverBranches.length})</strong>
-                         <button id="btn-dismiss-leftover" class="pg-pub-link-btn" type="button" style="font-size:10.5px;">Dismiss</button>
+                         <strong style="font-size:11.5px;">Unmerged local-only branches (${leftoverBranches.length})</strong>
+                         <button id="btn-dismiss-leftover" class="pg-pub-link-btn" type="button" style="font-size:10.5px;">Close</button>
                        </div>
+                       <div class="pg-subtitle" style="font-size:10.5px;">Merged branches were removed automatically. Check only the branches you want to force-delete (<code>git branch -D</code>).</div>
                        ${leftoverBranches
-                         .map(
-                           (b) => `<div style="display:flex;align-items:center;gap:6px;font-size:11px;padding:3px 6px;border-radius:6px;background:var(--pg-bg-elevated);">
-                             <span class="mono" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(`${b.name} — ${b.reason}`)}">${escapeHtml(b.name)}</span>
-                             <button class="pg-btn" data-req-discard-branch="${escapeHtml(b.name)}" type="button" style="height:22px;padding:0 7px;font-size:10.5px;">Discard</button>
-                           </div>`,
-                         )
+                         .map((b) => {
+                           const checked = selectedDiscardBranches.has(b.name);
+                           const metaLine = [b.lastCommitDate, b.lastCommitSubject].filter(Boolean).join(' · ') || b.reason;
+                           return `<label style="display:flex;align-items:flex-start;gap:7px;font-size:11px;padding:5px 7px;border-radius:6px;background:var(--pg-bg);border:1px solid var(--pg-border);cursor:pointer;">
+                             <input type="checkbox" data-check-discard-branch="${escapeHtml(b.name)}" ${checked ? 'checked' : ''} style="margin-top:2px;" />
+                             <span style="flex:1;min-width:0;display:flex;flex-direction:column;gap:1px;">
+                               <span class="mono" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(b.name)}</span>
+                               <span class="pg-subtitle" style="font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(metaLine)}">${escapeHtml(metaLine)}</span>
+                             </span>
+                           </label>`;
+                         })
                          .join('')}
                        ${
-                         confirmDiscardBranch
+                         confirmBatchDiscard && selectedDiscardBranches.size > 0
                            ? `<div class="pg-confirm-box">
-                                <span>Permanently discard unmerged branch <strong class="mono">${escapeHtml(confirmDiscardBranch)}</strong>?</span>
-                                <div class="pg-actions-row">
-                                  <button id="btn-confirm-discard-branch" class="pg-btn danger" type="button">Discard</button>
-                                  <button id="btn-cancel-discard-branch" class="pg-btn" type="button">Cancel</button>
+                                <span>Permanently force-delete <strong>${selectedDiscardBranches.size}</strong> checked branch${selectedDiscardBranches.size === 1 ? '' : 'es'}?</span>
+                                <div class="pg-actions-row nowrap">
+                                  <button id="btn-confirm-batch-discard" class="pg-btn danger" type="button">Confirm Delete</button>
+                                  <button id="btn-cancel-batch-discard" class="pg-btn" type="button">Cancel</button>
                                 </div>
                               </div>`
-                           : ''
+                           : `<div class="pg-actions-row nowrap">
+                                <button id="btn-req-batch-discard" class="pg-btn danger" ${selectedDiscardBranches.size === 0 ? 'disabled' : ''} type="button">Delete Selected (${selectedDiscardBranches.size})</button>
+                                <button id="btn-cancel-leftover" class="pg-btn" type="button">Keep All</button>
+                              </div>`
                        }
                      </div>`
                   : ''
@@ -4890,7 +4958,9 @@ function renderSettingsDrawer() {
                   : ''
               }
               ${showGitRun && run ? renderRunConsoleBlock(run) : ''}`
-                : ''
+                : `<div class="pg-actions-row nowrap">
+                     <button id="btn-toggle-new-branch" class="pg-btn" type="button">${showNewBranchForm ? 'Close' : '+ New'}</button>
+                   </div>`
             }
           </div>
 
@@ -5002,8 +5072,11 @@ function renderSettingsDrawer() {
         const res = await callAppTool('app_github_collab', { action: 'fetch_remotes' });
         const snap = res.structuredContent as unknown as PipeGravitySnapshot | undefined;
         if (snap) applySnapshot(snap);
-        const cr = snap?.collabResult as { ok?: boolean; message?: string; error?: string } | undefined;
-        showToast(cr?.ok ? cr.message || 'Checked GitHub for updates.' : cr?.error || 'Fetch failed.');
+        const synced = await maybeAutoSyncMergedBranch();
+        if (!synced) {
+          const cr = snap?.collabResult as { ok?: boolean; message?: string; error?: string } | undefined;
+          showToast(cr?.ok ? cr.message || 'Checked GitHub for updates.' : cr?.error || 'Fetch failed.');
+        }
       } finally {
         fetchingRemotes = false;
         renderSettingsDrawer();
@@ -5189,51 +5262,85 @@ function renderSettingsDrawer() {
               deletedBranches: string[];
               unmergedBranches: string[];
               keptReasons?: Record<string, string>;
+              unmergedDetails?: Array<{
+                name: string;
+                reason: string;
+                lastCommitDate?: string;
+                lastCommitSubject?: string;
+                hasRemote?: boolean;
+              }>;
             };
           })
         | undefined;
       if (data) applySnapshot(data);
       const cr = data?.cleanupResult;
-      leftoverBranches = (cr?.unmergedBranches || []).map((name) => ({
-        name,
-        reason: cr?.keptReasons?.[name] || 'unmerged',
-      }));
-      confirmDiscardBranch = '';
+      const details = Array.isArray(cr?.unmergedDetails) && cr!.unmergedDetails.length > 0
+        ? cr!.unmergedDetails
+        : (cr?.unmergedBranches || []).map((name) => ({
+            name,
+            reason: cr?.keptReasons?.[name] || 'unmerged',
+            lastCommitDate: data?.git?.branchMeta?.[name]?.lastCommitDate || '',
+            lastCommitSubject: data?.git?.branchMeta?.[name]?.lastCommitSubject || '',
+            hasRemote: Boolean(data?.git?.branchMeta?.[name]?.hasRemote),
+          }));
+      leftoverBranches = details;
+      selectedDiscardBranches = new Set<string>();
+      confirmBatchDiscard = false;
       renderSettingsDrawer();
-      const keptSummary = cr?.unmergedBranches?.length
-        ? ` Kept ${cr.unmergedBranches.length} unmerged — review below to discard.`
+      const keptSummary = leftoverBranches.length
+        ? ` ${leftoverBranches.length} unmerged branch${leftoverBranches.length === 1 ? '' : 'es'} left — select any to discard.`
         : '';
       showToast(`Deleted merged: ${cr?.deletedBranches?.join(', ') || 'none'}.${keptSummary}`);
     });
-    document.getElementById('btn-dismiss-leftover')?.addEventListener('click', () => {
+    const closeLeftoverModal = () => {
       leftoverBranches = [];
-      confirmDiscardBranch = '';
+      selectedDiscardBranches = new Set<string>();
+      confirmBatchDiscard = false;
       renderSettingsDrawer();
-    });
-    body.querySelectorAll<HTMLButtonElement>('[data-req-discard-branch]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        confirmDiscardBranch = btn.dataset.reqDiscardBranch || '';
+    };
+    document.getElementById('btn-dismiss-leftover')?.addEventListener('click', closeLeftoverModal);
+    document.getElementById('btn-cancel-leftover')?.addEventListener('click', closeLeftoverModal);
+    body.querySelectorAll<HTMLInputElement>('[data-check-discard-branch]').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const bName = chk.dataset.checkDiscardBranch || '';
+        if (!bName) return;
+        if (chk.checked) selectedDiscardBranches.add(bName);
+        else selectedDiscardBranches.delete(bName);
+        confirmBatchDiscard = false;
         renderSettingsDrawer();
       });
     });
-    document.getElementById('btn-cancel-discard-branch')?.addEventListener('click', () => {
-      confirmDiscardBranch = '';
+    document.getElementById('btn-req-batch-discard')?.addEventListener('click', () => {
+      if (selectedDiscardBranches.size === 0) return;
+      confirmBatchDiscard = true;
       renderSettingsDrawer();
     });
-    document.getElementById('btn-confirm-discard-branch')?.addEventListener('click', async () => {
-      const target = confirmDiscardBranch;
-      confirmDiscardBranch = '';
-      if (!target) return;
-      const res = await callAppTool('app_discard_local_branch', { branchName: target });
+    document.getElementById('btn-cancel-batch-discard')?.addEventListener('click', () => {
+      confirmBatchDiscard = false;
+      renderSettingsDrawer();
+    });
+    document.getElementById('btn-confirm-batch-discard')?.addEventListener('click', async () => {
+      const targets = Array.from(selectedDiscardBranches);
+      confirmBatchDiscard = false;
+      if (targets.length === 0) return;
+      const res = await callAppTool('app_discard_local_branch', {
+        branchNames: targets,
+        confirmed: true,
+      });
       const data = res.structuredContent as
-        | (PipeGravitySnapshot & { discardResult?: { ok: boolean; branch: string; error?: string } })
+        | (PipeGravitySnapshot & {
+            discardResult?: { ok: boolean; deletedBranches?: string[]; error?: string };
+          })
         | undefined;
       if (data) applySnapshot(data);
-      if (data?.discardResult?.ok) {
-        leftoverBranches = leftoverBranches.filter((b) => b.name !== target);
-        showToast(`Discarded branch "${target}".`);
+      const deleted = data?.discardResult?.deletedBranches || [];
+      if (deleted.length > 0) {
+        const delSet = new Set(deleted);
+        leftoverBranches = leftoverBranches.filter((b) => !delSet.has(b.name));
+        for (const d of deleted) selectedDiscardBranches.delete(d);
+        showToast(`Discarded ${deleted.length} branch${deleted.length === 1 ? '' : 'es'}: ${deleted.join(', ')}.`);
       } else {
-        showToast(data?.discardResult?.error || `Could not discard "${target}".`);
+        showToast(data?.discardResult?.error || 'Could not discard selected branches.');
       }
       renderSettingsDrawer();
     });
@@ -6381,7 +6488,8 @@ function renderSettingsDrawer() {
       confirmUnbindUrlTarget = '';
       cloudReauthRequired = false;
       leftoverBranches = [];
-  confirmDiscardBranch = '';
+  selectedDiscardBranches = new Set<string>();
+  confirmBatchDiscard = false;
   cloudSkipServiceLink = false;
   cloudAuthError = '';
       cloudResourcesError = '';
@@ -7173,7 +7281,8 @@ function resetPreviewStateForWorkspaceSwitch(nextWs: string) {
   showAllCloudRegions = false;
   newGcpProjectIdDraft = '';
   leftoverBranches = [];
-  confirmDiscardBranch = '';
+  selectedDiscardBranches = new Set<string>();
+  confirmBatchDiscard = false;
   cloudSkipServiceLink = false;
   cloudAuthError = '';
   cloudResourcesError = '';

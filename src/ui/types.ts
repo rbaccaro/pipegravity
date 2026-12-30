@@ -200,6 +200,12 @@ export interface ChangedFileItem {
   fileUri: string;
 }
 
+export interface BranchMetaItem {
+  lastCommitDate: string;
+  lastCommitSubject: string;
+  hasRemote: boolean;
+}
+
 export interface GitSnapshot {
   isRepo: boolean;
   hasGitIdentity: boolean;
@@ -208,6 +214,9 @@ export interface GitSnapshot {
   branch: string;
   defaultBranch: string;
   localBranches: string[];
+  localOnlyBranches?: string[];
+  openPrBranches?: string[];
+  branchMeta?: Record<string, BranchMetaItem>;
   dirtyCount: number;
   aheadCount: number;
   behindCount: number;

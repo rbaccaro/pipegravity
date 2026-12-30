@@ -497,6 +497,9 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
   let branch = 'uninitialized';
   let defaultBranch = preferredBaseBranch || 'main';
   let localBranches = [];
+  let localOnlyBranches = [];
+  /** @type {Record<string, { lastCommitDate: string, lastCommitSubject: string, hasRemote: boolean }>} */
+  const branchMeta = {};
   let dirtyCount = 0;
   let aheadCount = 0;
   let behindCount = 0;
@@ -517,6 +520,8 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
         branch: 'uninitialized',
         defaultBranch,
         localBranches: [],
+        localOnlyBranches: [],
+        branchMeta: /** @type {Record<string, { lastCommitDate: string, lastCommitSubject: string, hasRemote: boolean }>} */ ({}),
         dirtyCount: 0,
         aheadCount: 0,
         behindCount: 0,
@@ -546,14 +551,36 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
 
     const refs = runGit(
       workspaceDir,
-      ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'],
+      ['for-each-ref', '--format=%(refname:short)\t%(upstream:short)\t%(committerdate:short)\t%(subject)', 'refs/heads/'],
       3000,
     );
+    const remoteOriginBranches = new Set();
+    const remoteRefs = runGit(
+      workspaceDir,
+      ['for-each-ref', '--format=%(refname:short)', 'refs/remotes/origin/'],
+      2500,
+    );
+    if (remoteRefs.status === 0 && remoteRefs.stdout) {
+      for (const raw of remoteRefs.stdout.split(/\r?\n/)) {
+        const cleaned = raw.trim().replace(/^origin\//, '');
+        if (cleaned && cleaned !== 'HEAD') remoteOriginBranches.add(cleaned);
+      }
+    }
     if (refs.status === 0 && refs.stdout) {
-      localBranches = refs.stdout
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
+      for (const raw of refs.stdout.split(/\r?\n/)) {
+        if (!raw.trim()) continue;
+        const [nameRaw = '', upstreamRaw = '', dateRaw = '', ...subjectParts] = raw.split('\t');
+        const name = nameRaw.trim();
+        if (!name) continue;
+        localBranches.push(name);
+        const hasRemote = Boolean(upstreamRaw.trim()) || remoteOriginBranches.has(name);
+        branchMeta[name] = {
+          lastCommitDate: dateRaw.trim(),
+          lastCommitSubject: subjectParts.join('\t').trim().slice(0, 120),
+          hasRemote,
+        };
+        if (!hasRemote) localOnlyBranches.push(name);
+      }
     }
     if (localBranches.length === 0 && branch && !branch.startsWith('HEAD@')) {
       localBranches = [branch];
@@ -644,6 +671,8 @@ export function readGitSnapshot(workspaceDir, preferredBaseBranch = 'main') {
     branch,
     defaultBranch,
     localBranches,
+    localOnlyBranches,
+    branchMeta,
     dirtyCount,
     aheadCount,
     behindCount,
@@ -3027,21 +3056,77 @@ export function listWorktreeBranches(workspaceDir) {
 }
 
 /**
+ * Reads open GitHub PR branch names using the workspace's pinned account.
+ * Fails soft to `[]` if offline, unauthenticated, or `gh` is unavailable.
+ * @param {string} workspaceDir
+ * @param {{ githubAccount?: string, ghBin?: string }} [opts]
+ * @returns {string[]}
+ */
+export function listOpenPrBranches(workspaceDir, { githubAccount = '', ghBin = '' } = {}) {
+  try {
+    const bin = ghBin || resolveGhBin();
+    const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
+    const res = spawnSync(bin, ['pr', 'list', '--state', 'open', '--json', 'headRefName', '--limit', '100'], {
+      cwd: workspaceDir,
+      env: ghEnv,
+      encoding: 'utf8',
+      timeout: 8000,
+    });
+    if (res.status !== 0 || !res.stdout) return [];
+    const parsed = JSON.parse(res.stdout);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item) => String(item?.headRefName || '').trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Safely deletes local branches that were merged normally (`git branch -d`) OR squash-merged
  * ONLY when their PR is confirmed `MERGED` into `baseBranch`, not checked out in any worktree,
  * and still pointing to the exact verified 40-char SHA (`git update-ref -d refs/heads/<br> <sha>`).
+ * Runs `git fetch --prune` first when `prune` is enabled.
  * Uses ONE `gh pr list --state merged` call. If GitHub is unavailable, deletes only normally merged branches.
  * @param {string} workspaceDir
- * @param {{ baseBranch?: string, githubAccount?: string, ghBin?: string }} [opts]
+ * @param {{ baseBranch?: string, githubAccount?: string, ghBin?: string, prune?: boolean }} [opts]
  */
 export function cleanSquashMergedBranches(
   workspaceDir,
-  { baseBranch = 'main', githubAccount = '', ghBin = '' } = {},
+  { baseBranch = 'main', githubAccount = '', ghBin = '', prune = true } = {},
 ) {
   const safeBase = String(baseBranch || 'main').trim() || 'main';
+  if (prune) {
+    const hasOrigin = runGit(workspaceDir, ['remote', 'get-url', 'origin'], 2500);
+    if (hasOrigin.status === 0 && hasOrigin.stdout.trim()) {
+      runGit(workspaceDir, ['fetch', '--prune'], 12000);
+    }
+  }
   const allRes = runGit(workspaceDir, ['branch', '--format=%(refname:short)']);
   const mergedRes = runGit(workspaceDir, ['branch', '--merged', safeBase, '--format=%(refname:short)']);
   const curRes = runGit(workspaceDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+
+  const metaRes = runGit(
+    workspaceDir,
+    ['for-each-ref', '--format=%(refname:short)\t%(upstream:short)\t%(committerdate:short)\t%(subject)', 'refs/heads/'],
+    3000,
+  );
+  /** @type {Record<string, { lastCommitDate: string, lastCommitSubject: string, hasRemote: boolean }>} */
+  const metaMap = {};
+  if (metaRes.status === 0 && metaRes.stdout) {
+    for (const raw of metaRes.stdout.split(/\r?\n/)) {
+      if (!raw.trim()) continue;
+      const [nameRaw = '', upstreamRaw = '', dateRaw = '', ...subjectParts] = raw.split('\t');
+      const name = nameRaw.trim();
+      if (!name) continue;
+      metaMap[name] = {
+        lastCommitDate: dateRaw.trim(),
+        lastCommitSubject: subjectParts.join('\t').trim().slice(0, 120),
+        hasRemote: Boolean(upstreamRaw.trim()),
+      };
+    }
+  }
 
   const branches = String(allRes.stdout || '').split(/\r?\n/).filter(Boolean);
   const mergedBranches = String(mergedRes.stdout || '').split(/\r?\n/).filter(Boolean);
@@ -3151,7 +3236,130 @@ export function cleanSquashMergedBranches(
       : `no merged PR into ${safeBase}`;
   }
 
-  return { ok: true, baseBranch: safeBase, deletedBranches, unmergedBranches: keptUnmerged, keptReasons };
+  const unmergedDetails = keptUnmerged.map((name) => ({
+    name,
+    reason: keptReasons[name] || 'unmerged',
+    lastCommitDate: metaMap[name]?.lastCommitDate || '',
+    lastCommitSubject: metaMap[name]?.lastCommitSubject || '',
+    hasRemote: Boolean(metaMap[name]?.hasRemote),
+  }));
+
+  return {
+    ok: true,
+    baseBranch: safeBase,
+    deletedBranches,
+    unmergedBranches: keptUnmerged,
+    keptReasons,
+    unmergedDetails,
+  };
+}
+
+/**
+ * Force-deletes ONLY the unmerged local branches explicitly checked and confirmed by the user.
+ * Requires `confirmed: true` and refuses to delete current branch, `baseBranch`, `main`, `master`,
+ * or any branch checked out in a worktree.
+ * @param {string} workspaceDir
+ * @param {string[]} branchNames
+ * @param {{ baseBranch?: string, confirmed?: boolean }} [opts]
+ */
+export function discardLocalBranches(
+  workspaceDir,
+  branchNames,
+  { baseBranch = 'main', confirmed = false } = {},
+) {
+  if (!confirmed) {
+    return {
+      ok: false,
+      deletedBranches: [],
+      failed: [],
+      error: 'Explicit confirmation required before force-deleting unmerged branches.',
+    };
+  }
+  const unique = Array.from(
+    new Set(
+      (Array.isArray(branchNames) ? branchNames : [])
+        .map((b) => String(b || '').trim())
+        .filter(Boolean),
+    ),
+  );
+  if (unique.length === 0) {
+    return { ok: false, deletedBranches: [], failed: [], error: 'No branches selected.' };
+  }
+  const deletedBranches = [];
+  const failed = [];
+  for (const br of unique) {
+    const res = discardLocalBranch(workspaceDir, br, { baseBranch });
+    if (res.ok) deletedBranches.push(br);
+    else failed.push({ branch: br, error: res.error || 'Could not discard branch.' });
+  }
+  return {
+    ok: failed.length === 0,
+    deletedBranches,
+    failed,
+    error: failed.length > 0 ? failed.map((f) => `${f.branch}: ${f.error}`).join('; ') : '',
+  };
+}
+
+/**
+ * Checks if the currently checked-out branch's PR was merged on GitHub.
+ * When merged into `baseBranch` AND the working tree is clean, switches to `baseBranch`,
+ * runs `git pull --ff-only`, `git fetch --prune`, and safely deletes the merged local branch.
+ * @param {string} workspaceDir
+ * @param {{ baseBranch?: string, githubAccount?: string, ghBin?: string }} [opts]
+ */
+export function postMergeAutoSync(
+  workspaceDir,
+  { baseBranch = 'main', githubAccount = '', ghBin = '' } = {},
+) {
+  const safeBase = String(baseBranch || 'main').trim() || 'main';
+  const curRes = runGit(workspaceDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const currentBranch = String(curRes.stdout || '').trim();
+  if (!currentBranch || currentBranch === 'HEAD' || currentBranch === safeBase || currentBranch === 'main' || currentBranch === 'master') {
+    return { ok: true, synced: false, reason: 'Already on base branch.' };
+  }
+  const statusRes = runGit(workspaceDir, ['status', '--porcelain'], 4000);
+  if (statusRes.status !== 0 || String(statusRes.stdout || '').trim().length > 0) {
+    return { ok: true, synced: false, reason: 'Working tree has uncommitted changes — skipped auto-sync.' };
+  }
+  try {
+    const bin = ghBin || resolveGhBin();
+    const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
+    const viewRes = spawnSync(
+      bin,
+      ['pr', 'view', currentBranch, '--json', 'state,baseRefName,headRefOid,mergeCommit'],
+      { cwd: workspaceDir, env: ghEnv, encoding: 'utf8', timeout: 10000 },
+    );
+    if (viewRes.status !== 0 || !viewRes.stdout) {
+      return { ok: true, synced: false, reason: 'No merged PR detected for current branch.' };
+    }
+    const pr = JSON.parse(viewRes.stdout);
+    const prState = String(pr?.state || '').toUpperCase();
+    const prBase = String(pr?.baseRefName || '').trim();
+    if (prState !== 'MERGED' || prBase !== safeBase) {
+      return { ok: true, synced: false, reason: 'PR is not merged into base branch.' };
+    }
+    const coRes = runGit(workspaceDir, ['checkout', safeBase], 10000);
+    if (coRes.status !== 0) {
+      return { ok: false, synced: false, reason: formatSanitizedGitError(coRes, `Failed to checkout ${safeBase}.`) };
+    }
+    runGit(workspaceDir, ['pull', '--ff-only', 'origin', safeBase], 20000);
+    runGit(workspaceDir, ['fetch', '--prune'], 15000);
+    const cleaned = cleanSquashMergedBranches(workspaceDir, {
+      baseBranch: safeBase,
+      githubAccount,
+      ghBin: bin,
+      prune: false,
+    });
+    return {
+      ok: true,
+      synced: true,
+      previousBranch: currentBranch,
+      baseBranch: safeBase,
+      deletedBranches: cleaned.deletedBranches,
+    };
+  } catch (err) {
+    return { ok: false, synced: false, reason: err instanceof Error ? err.message : 'Auto-sync failed.' };
+  }
 }
 
 /**
