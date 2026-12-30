@@ -334,6 +334,63 @@ export function resolveDeployRows({
 }
 
 /**
+ * Returns true for automated bot-managed branch names that should not clutter local dropdowns.
+ * @param {string} branch
+ * @returns {boolean}
+ */
+export function isBotManagedBranch(branch) {
+  const clean = String(branch || '').trim().replace(/^origin\//, '');
+  if (!clean) return false;
+  return /^(?:release-please--|dependabot\/|renovate\/)/i.test(clean);
+}
+
+/**
+ * Groups local branches for the Branch dropdown into three distinct sections:
+ * - `activeDefault`: current branch and `baseBranch`
+ * - `openPr`: branches matching an open GitHub PR
+ * - `localOnly`: remaining branches (no remote tracking branch / no open PR)
+ * Filters out bot-managed branches unless literally checked out as `activeBranch`.
+ * @param {{
+ *   branches?: string[],
+ *   activeBranch?: string,
+ *   baseBranch?: string,
+ *   openPrBranches?: string[],
+ * }} [options]
+ */
+export function groupBranchesForDropdown({
+  branches = [],
+  activeBranch = '',
+  baseBranch = 'main',
+  openPrBranches = [],
+} = {}) {
+  const cur = String(activeBranch || '').trim();
+  const base = String(baseBranch || 'main').trim() || 'main';
+  const openSet = new Set(openPrBranches.map((b) => String(b || '').trim()).filter(Boolean));
+  const seen = new Set();
+  /** @type {string[]} */
+  const activeDefault = [];
+  /** @type {string[]} */
+  const openPr = [];
+  /** @type {string[]} */
+  const localOnly = [];
+
+  for (const raw of branches) {
+    const name = String(raw || '').trim();
+    if (!name || seen.has(name)) continue;
+    if (isBotManagedBranch(name) && name !== cur) continue;
+    seen.add(name);
+    if (name === cur || name === base) {
+      activeDefault.push(name);
+    } else if (openSet.has(name)) {
+      openPr.push(name);
+    } else {
+      localOnly.push(name);
+    }
+  }
+  return { activeDefault, openPr, localOnly };
+}
+
+/**
  * Pure 2-step confirmation controller for Production workflow dispatch.
  * Guarantees:
  * - First click (`request`) only opens pending state, never dispatches.

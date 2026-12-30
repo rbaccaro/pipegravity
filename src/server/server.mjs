@@ -62,6 +62,7 @@ import {
   createBranchAndDraftPr,
   createPullRequest,
   discardLocalBranch,
+  discardLocalBranches,
   ensureEnvGitignored,
   executeGitSync,
   fetchGitRemotesAsync,
@@ -69,11 +70,13 @@ import {
   githubCollabAction,
   initGitRepository,
   listCheckpoints,
+  listOpenPrBranches,
   listPrMetadata,
   logoutGithubAccount,
   manageBranch,
   manageGitRemote,
   mergeAndCleanupPr,
+  postMergeAutoSync,
   readGitSnapshot,
   resolveGhAccountEnvStrict,
   resolveGhBin,
@@ -1378,15 +1381,29 @@ const TOOLS = [
   },
   {
     name: 'app_discard_local_branch',
-    title: 'Discard Single Unmerged Branch',
-    description: 'Explicitly deletes a single unmerged local branch (`git branch -D`) after user confirmation. Refuses protected, current, and worktree branches.',
+    title: 'Discard Unmerged Local Branch(es)',
+    description: 'Explicitly deletes unmerged local branch(es) (`git branch -D`) after user confirmation. Batch deletes require `confirmed: true`. Refuses protected, current, and worktree branches.',
     inputSchema: {
       type: 'object',
       properties: {
         workspacePath: { type: 'string' },
         branchName: { type: 'string' },
+        branchNames: { type: 'array', items: { type: 'string' } },
+        confirmed: { type: 'boolean' },
       },
-      required: ['branchName'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_sync_merged_branch',
+    title: 'Post-Merge Auto-Sync',
+    description: 'When the currently checked-out branch PR was merged on GitHub and the tree is clean, switches to baseBranch, runs git pull --ff-only && git fetch --prune, and deletes the merged local branch.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+      },
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -1767,6 +1784,8 @@ const TOOLS = [
   },
 ];
 
+const openPrBranchesCache = new Map();
+
 async function buildSnapshot(ws, extra = {}) {
   const isUnbound = Boolean(extra.unbound || isUnboundWorkspaceDir(ws));
   if (isUnbound) {
@@ -1923,6 +1942,19 @@ async function buildSnapshot(ws, extra = {}) {
   const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
   const effectivePort = getEffectiveDevPort(session, stack);
   const git = readGitSnapshot(ws, stack.baseBranch);
+  if (git.isRepo && git.remoteUrl && git.remoteHostType === 'github' && git.ghAuthenticated) {
+    const cacheKey = `${ws}::${stack.githubAccount || ''}`;
+    const cached = openPrBranchesCache.get(cacheKey);
+    if (cached && Date.now() - cached.checkedAt < 20_000) {
+      git.openPrBranches = cached.branches;
+    } else {
+      const branches = listOpenPrBranches(ws, { githubAccount: stack.githubAccount || '' });
+      openPrBranchesCache.set(cacheKey, { checkedAt: Date.now(), branches });
+      git.openPrBranches = branches;
+    }
+  } else {
+    git.openPrBranches = [];
+  }
   const agentContext = inspectAgentContext(ws);
   const managed = Boolean(session.previewChild || session.staticPreviewServer);
   const devListening = managed
@@ -4288,9 +4320,11 @@ async function handleToolCall(name, args = {}) {
   if (name === 'app_clean_merged_branches') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    openPrBranchesCache.delete(`${ws}::${stack.githubAccount || ''}`);
     const res = cleanSquashMergedBranches(ws, {
       baseBranch: String(args.baseBranch || stack.baseBranch || 'main'),
       githubAccount: stack.githubAccount || '',
+      prune: true,
     });
     const snap = await buildSnapshot(ws);
     return {
@@ -4308,19 +4342,53 @@ async function handleToolCall(name, args = {}) {
   if (name === 'app_discard_local_branch') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-    const res = discardLocalBranch(ws, String(args.branchName || ''), {
-      baseBranch: stack.baseBranch || 'main',
-    });
+    openPrBranchesCache.delete(`${ws}::${stack.githubAccount || ''}`);
+    const isBatch = Array.isArray(args.branchNames);
+    const res = isBatch
+      ? discardLocalBranches(ws, args.branchNames, {
+          baseBranch: stack.baseBranch || 'main',
+          confirmed: args.confirmed === true,
+        })
+      : discardLocalBranch(ws, String(args.branchName || ''), {
+          baseBranch: stack.baseBranch || 'main',
+        });
     const snap = await buildSnapshot(ws);
     return {
       isError: !res.ok,
       content: [
         {
           type: 'text',
-          text: res.ok ? `Discarded branch "${res.branch}".` : res.error || 'Could not discard branch.',
+          text: res.ok
+            ? isBatch
+              ? `Discarded ${res.deletedBranches.length} branch(es).`
+              : `Discarded branch "${res.branch}".`
+            : res.error || 'Could not discard branch.',
         },
       ],
       structuredContent: { ...snap, discardResult: res },
+    };
+  }
+
+  if (name === 'app_sync_merged_branch') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    openPrBranchesCache.delete(`${ws}::${stack.githubAccount || ''}`);
+    const syncResult = postMergeAutoSync(ws, {
+      baseBranch: stack.baseBranch || 'main',
+      githubAccount: stack.githubAccount || '',
+    });
+    const snap = await buildSnapshot(ws);
+    return {
+      isError: !syncResult.ok,
+      content: [
+        {
+          type: 'text',
+          text: syncResult.synced
+            ? `Synced merged branch "${syncResult.previousBranch}" → "${syncResult.baseBranch}".`
+            : syncResult.reason || 'No auto-sync needed.',
+        },
+      ],
+      structuredContent: { ...snap, postMergeSync: syncResult },
     };
   }
 

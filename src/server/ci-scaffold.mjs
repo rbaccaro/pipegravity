@@ -578,6 +578,8 @@ export function evaluateWorkflowPreflight({
   };
 }
 
+export { isBotManagedBranch, groupBranchesForDropdown } from './connection-model.mjs';
+
 /**
  * Pure classifier for safe local branch cleanup after a PR merge.
  * Never marks `baseBranch`, `main`, `master`, or `currentBranch` for deletion.
