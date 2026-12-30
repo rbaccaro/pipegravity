@@ -533,33 +533,49 @@ export function parseGhCiStatus(rawJson) {
 /**
  * Extracts referenced GitHub Actions `vars.<NAME>` and `secrets.<NAME>` names from workflow YAML.
  * Names only — never values. Always ignores built-in `GITHUB_TOKEN`.
+ * Classifies smoke-test / `if:`-guarded secrets as `optionalSecrets` so they warn
+ * without blocking deploy dispatches.
  * @param {string} yamlText
- * @returns {{ requiredVars: string[], requiredSecrets: string[] }}
+ * @returns {{ requiredVars: string[], requiredSecrets: string[], optionalSecrets: string[] }}
  */
 export function parseWorkflowRequiredEnv(yamlText) {
   const text = String(yamlText || '');
   const vars = new Set();
-  const secrets = new Set();
+  const requiredSecrets = new Set();
+  const optionalSecrets = new Set();
+  const optionalNameRe = /^(?:SMOKE_|E2E_TEST_|TEST_USER_)/i;
+  const guardedSecrets = new Set();
+  for (const m of text.matchAll(/^\s*if\s*:.*?\bsecrets\.([A-Z_][A-Z0-9_]*)\b/gm)) {
+    guardedSecrets.add(m[1]);
+  }
   for (const m of text.matchAll(/\bvars\.([A-Z_][A-Z0-9_]*)\b/g)) {
     vars.add(m[1]);
   }
   for (const m of text.matchAll(/\bsecrets\.([A-Z_][A-Z0-9_]*)\b/g)) {
-    if (m[1] === 'GITHUB_TOKEN') continue;
-    secrets.add(m[1]);
+    const name = m[1];
+    if (name === 'GITHUB_TOKEN') continue;
+    if (optionalNameRe.test(name) || guardedSecrets.has(name)) {
+      optionalSecrets.add(name);
+    } else {
+      requiredSecrets.add(name);
+    }
   }
   return {
     requiredVars: Array.from(vars).sort(),
-    requiredSecrets: Array.from(secrets).sort(),
+    requiredSecrets: Array.from(requiredSecrets).sort(),
+    optionalSecrets: Array.from(optionalSecrets).sort(),
   };
 }
 
 /**
  * Evaluates whether required workflow variables/secrets exist by NAME ONLY.
- * @param {{ requiredVars?: string[], requiredSecrets?: string[], presentVars?: string[], presentSecrets?: string[], repoUrl?: string }} input
+ * Missing `optionalSecrets` are reported for transparency but never block deploy (`ok`).
+ * @param {{ requiredVars?: string[], requiredSecrets?: string[], optionalSecrets?: string[], presentVars?: string[], presentSecrets?: string[], repoUrl?: string }} input
  */
 export function evaluateWorkflowPreflight({
   requiredVars = [],
   requiredSecrets = [],
+  optionalSecrets = [],
   presentVars = [],
   presentSecrets = [],
   repoUrl = '',
@@ -568,12 +584,14 @@ export function evaluateWorkflowPreflight({
   const secSet = new Set(presentSecrets.map((s) => String(s || '').trim()).filter(Boolean));
   const missingVars = requiredVars.filter((v) => !varSet.has(v));
   const missingSecrets = requiredSecrets.filter((s) => !secSet.has(s));
+  const missingOptionalSecrets = optionalSecrets.filter((s) => !secSet.has(s));
   const cleanRepo = String(repoUrl || '').replace(/\.git$/i, '').replace(/\/+$/, '');
   const settingsUrl = cleanRepo ? `${cleanRepo}/settings/secrets/actions` : '';
   return {
     ok: missingVars.length === 0 && missingSecrets.length === 0,
     missingVars,
     missingSecrets,
+    missingOptionalSecrets,
     settingsUrl,
   };
 }

@@ -390,6 +390,358 @@ export function groupBranchesForDropdown({
   return { activeDefault, openPr, localOnly };
 }
 
+const CORE_WIF_VARS = ['GCP_WIF_PROVIDER', 'GCP_DEPLOY_SA', 'GCP_PROJECT_ID'];
+
+/**
+ * Pure 3-state resolver for the "Link GitHub -> Google Cloud (Keyless WIF)" card.
+ * Compares names only for secrets — never accepts, reads, or returns secret values.
+ * @param {{
+ *   repoSlug?: string,
+ *   projectId?: string,
+ *   region?: string,
+ *   existingVars?: Record<string, string>,
+ *   existingSecrets?: string[],
+ *   requiredVars?: string[],
+ *   requiredSecrets?: string[],
+ *   secretsSettingsUrl?: string,
+ * }} [options]
+ */
+export function resolveWifLinkCardState({
+  repoSlug = '',
+  projectId = '',
+  region = '',
+  existingVars = {},
+  existingSecrets = [],
+  requiredVars = [],
+  requiredSecrets = [],
+  secretsSettingsUrl = '',
+} = {}) {
+  const varsMap = existingVars && typeof existingVars === 'object' ? existingVars : {};
+  const varNameSet = new Set(Object.keys(varsMap).map((k) => String(k || '').trim()).filter(Boolean));
+  const secretNameSet = new Set(
+    (Array.isArray(existingSecrets) ? existingSecrets : [])
+      .map((s) => String(s || '').trim())
+      .filter(Boolean),
+  );
+
+  const hasCoreWifVars = CORE_WIF_VARS.every((v) => varNameSet.has(v));
+  const allRequiredVars = Array.from(
+    new Set([...CORE_WIF_VARS, ...(Array.isArray(requiredVars) ? requiredVars : [])].filter(Boolean)),
+  );
+  const missingVars = allRequiredVars.filter((v) => !varNameSet.has(v));
+  const missingSecrets = Array.from(
+    new Set((Array.isArray(requiredSecrets) ? requiredSecrets : []).map((s) => String(s || '').trim()).filter(Boolean)),
+  ).filter((s) => !secretNameSet.has(s));
+
+  /** @type {string[]} */
+  const driftWarnings = [];
+  if (projectId && varsMap.GCP_PROJECT_ID && varsMap.GCP_PROJECT_ID !== projectId) {
+    driftWarnings.push(
+      `Existing GCP_PROJECT_ID (${varsMap.GCP_PROJECT_ID}) differs from selected project (${projectId}).`,
+    );
+  }
+  if (region && varsMap.GCP_REGION && varsMap.GCP_REGION !== region) {
+    driftWarnings.push(
+      `Existing GCP_REGION (${varsMap.GCP_REGION}) differs from selected region (${region}).`,
+    );
+  }
+
+  /** @type {'unlinked' | 'missing_secrets' | 'linked'} */
+  const state = !hasCoreWifVars
+    ? 'unlinked'
+    : missingSecrets.length > 0
+      ? 'missing_secrets'
+      : 'linked';
+
+  const cleanRepo = String(repoSlug || '').trim();
+  const fallbackSettingsUrl =
+    cleanRepo && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanRepo)
+      ? `https://github.com/${cleanRepo}/settings/secrets/actions`
+      : '';
+
+  return {
+    state,
+    hasCoreWifVars,
+    repoSlug: cleanRepo,
+    projectId: String(varsMap.GCP_PROJECT_ID || projectId || '').trim(),
+    region: String(varsMap.GCP_REGION || region || '').trim(),
+    deploySa: String(varsMap.GCP_DEPLOY_SA || '').trim(),
+    wifProvider: String(varsMap.GCP_WIF_PROVIDER || '').trim(),
+    missingVars,
+    missingSecrets,
+    driftWarnings,
+    secretsSettingsUrl: String(secretsSettingsUrl || fallbackSettingsUrl).trim(),
+  };
+}
+
+/**
+ * Pure preview model for the one-time "Link GitHub -> Google Cloud (Keyless WIF)" confirmation card.
+ * Enforces strict repo scoping (`attribute.repository == "<owner>/<repo>"`), zero JSON keys,
+ * and excludes `roles/owner` and `roles/editor`.
+ * @param {{
+ *   repoSlug?: string,
+ *   projectId?: string,
+ *   region?: string,
+ *   baseBranch?: string,
+ *   deploySaName?: string,
+ *   extraVars?: string[],
+ * }} [options]
+ */
+export function buildRepoScopedWifPreview({
+  repoSlug = '',
+  projectId = '',
+  region = '',
+  baseBranch = 'main',
+  deploySaName = '',
+  extraVars = [],
+} = {}) {
+  const cleanRepo = String(repoSlug || '').trim();
+  const validRepo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanRepo);
+  const cleanProject = String(projectId || '').trim();
+  const cleanRegion = String(region || '').trim();
+  const cleanBase = String(baseBranch || 'main').trim() || 'main';
+  if (!validRepo) {
+    return {
+      ok: false,
+      error: 'Connect a valid GitHub repository (owner/repo) first.',
+      usesJsonKeys: false,
+      forbiddenRolesExcluded: ['roles/owner', 'roles/editor'],
+      oidcCondition: '',
+      variables: [],
+      items: [],
+    };
+  }
+  const slugSuffix =
+    cleanRepo
+      .split('/')[1]
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 14) || 'app';
+  const saName = String(deploySaName || `pg-deploy-${slugSuffix}`).trim();
+  const oidcCondition = `attribute.repository == "${cleanRepo}"`;
+  const variables = Array.from(
+    new Set([
+      ...CORE_WIF_VARS,
+      ...(cleanRegion ? ['GCP_REGION'] : []),
+      ...(Array.isArray(extraVars) ? extraVars.map((v) => String(v || '').trim()).filter(Boolean) : []),
+    ]),
+  );
+
+  return {
+    ok: true,
+    repoSlug: cleanRepo,
+    projectId: cleanProject,
+    region: cleanRegion,
+    baseBranch: cleanBase,
+    deploySaName: saName,
+    usesJsonKeys: false,
+    forbiddenRolesExcluded: ['roles/owner', 'roles/editor'],
+    oidcCondition,
+    variables,
+    items: [
+      `Workload Identity Pool + GitHub OIDC Provider restricted strictly to ${oidcCondition}`,
+      `Dedicated least-privilege deploy Service Account (${saName}) — no roles/owner, no roles/editor, zero JSON keys`,
+      `roles/iam.workloadIdentityUser binding locked strictly to ${cleanRepo}`,
+      `Non-secret GitHub Actions Variables: ${variables.join(', ')}`,
+    ],
+  };
+}
+
+const STRICT_CONVENTIONAL_TITLE_RE =
+  /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._-]+\))?!?: [a-z0-9].*/;
+const CONVENTIONAL_PREFIX_RE =
+  /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(?:\/|$)/i;
+
+/**
+ * Generates a strict lowercase Conventional Commit PR title automatically from the
+ * latest commit subject or branch name so the user never has to type it manually.
+ * @param {{ branch?: string, baseBranch?: string, headCommit?: string }} [input]
+ * @returns {string}
+ */
+export function suggestConventionalPrTitle({
+  branch = '',
+  baseBranch = 'main',
+  headCommit = '',
+} = {}) {
+  const cleanCommit = String(headCommit || '')
+    .trim()
+    .replace(/^[0-9a-f]{7,40}\s+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (STRICT_CONVENTIONAL_TITLE_RE.test(cleanCommit)) {
+    return cleanCommit;
+  }
+
+  const lowerCommit = cleanCommit
+    .replace(/^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?(!)?:\s*/i, (_, t, s, b) => {
+      const scope = s ? String(s).toLowerCase().replace(/[^a-z0-9._()-]/g, '-') : '';
+      return `${String(t).toLowerCase()}${scope}${b || ''}: `;
+    });
+  if (STRICT_CONVENTIONAL_TITLE_RE.test(lowerCommit)) {
+    return lowerCommit;
+  }
+
+  const cleanBranch = String(branch || '').trim();
+  const cleanBase = String(baseBranch || 'main').trim() || 'main';
+  if (
+    cleanBranch &&
+    cleanBranch !== cleanBase &&
+    cleanBranch !== 'main' &&
+    cleanBranch !== 'master' &&
+    cleanBranch !== 'uninitialized' &&
+    !cleanBranch.startsWith('HEAD@')
+  ) {
+    const m = cleanBranch.match(CONVENTIONAL_PREFIX_RE);
+    const type = m ? m[1].toLowerCase() : 'feat';
+    const rest = cleanBranch
+      .replace(/^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)\//i, '')
+      .replace(/[-_/]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (rest && /^[a-z0-9]/.test(rest)) {
+      return `${type}: ${rest}`;
+    }
+  }
+
+  if (cleanCommit) {
+    const normalized = cleanCommit.toLowerCase().replace(/^[^a-z0-9]+/, '');
+    if (normalized) {
+      return `chore: ${normalized}`;
+    }
+  }
+
+  return 'chore: update changes';
+}
+
+/**
+ * Extracts the exact failing job name, step name, and error line(s) from
+ * `gh run view <id> --log-failed` output without leaking unrelated noise.
+ * Handles GitHub Actions tab-separated `<job>\t<step>\t<timestamp> <message>` lines.
+ * @param {string} rawLog
+ */
+export function parseGhFailedRunLog(rawLog) {
+  const lines = String(rawLog || '')
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0);
+
+  let jobName = '';
+  let stepName = '';
+  /** @type {string[]} */
+  const errorLines = [];
+  /** @type {string[]} */
+  const fallbackLines = [];
+
+  for (const raw of lines) {
+    const parts = raw.split('\t');
+    let j = '';
+    let s = '';
+    let msg = raw;
+    if (parts.length >= 3) {
+      j = parts[0].trim();
+      s = parts[1].trim();
+      msg = parts.slice(2).join('\t').trim();
+    }
+    // Strip leading ISO timestamp if present
+    msg = msg.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s*/, '').trim();
+    if (!msg) continue;
+    // Ignore harmless shell cleanup / teardown markers
+    if (/^##\[(group|endgroup|command)\]/i.test(msg)) continue;
+    if (/^Post job cleanup/i.test(s)) continue;
+    if (/57P01|terminating connection due to administrator command/i.test(msg)) continue;
+
+    if (!jobName && j) jobName = j;
+    if (!stepName && s) stepName = s;
+
+    const isErrorLine =
+      /##\[error\]/i.test(msg) ||
+      /\b(error|failed|failure|fatal|exception|not found|denied|missing|exit code [1-9])\b/i.test(msg);
+
+    if (isErrorLine) {
+      if (j) jobName = j;
+      if (s) stepName = s;
+      const cleaned = msg.replace(/^##\[error\]\s*/i, '').trim();
+      if (cleaned && !errorLines.includes(cleaned)) {
+        errorLines.push(cleaned);
+      }
+    } else {
+      fallbackLines.push(msg);
+    }
+  }
+
+  const picked = (errorLines.length > 0 ? errorLines : fallbackLines.slice(-6)).slice(0, 10);
+  const summary = picked[0] || 'Workflow run failed (no error lines extracted).';
+  return { jobName, stepName, errorLines: picked, summary };
+}
+
+/**
+ * Builds the structured "Fix in Chat" prompt for a failed GitHub Actions CI or Deploy run.
+ * Includes run metadata, failing step/error lines, re-trigger instructions, and strict safety boundaries.
+ * Never includes or requests secret values.
+ * @param {{
+ *   workflowName?: string,
+ *   runId?: string | number,
+ *   runUrl?: string,
+ *   jobName?: string,
+ *   stepName?: string,
+ *   errorLines?: string[],
+ *   fastCheck?: string,
+ *   missingSecrets?: string[],
+ *   secretsSettingsUrl?: string,
+ * }} [input]
+ * @returns {string}
+ */
+export function buildWorkflowFixInChatPrompt({
+  workflowName = 'workflow',
+  runId = '',
+  runUrl = '',
+  jobName = '',
+  stepName = '',
+  errorLines = [],
+  fastCheck = '',
+  missingSecrets = [],
+  secretsSettingsUrl = '',
+} = {}) {
+  const cleanId = String(runId || '').trim();
+  const cleanUrl = String(runUrl || '').trim();
+  const headerLines = [
+    `GitHub Actions run failed — please fix the root cause and re-trigger.`,
+    `- **Workflow:** ${workflowName || 'workflow'}`,
+    ...(cleanId ? [`- **Run ID:** \`${cleanId}\``] : []),
+    ...(cleanUrl ? [`- **Run URL:** ${cleanUrl}`] : []),
+    ...(jobName ? [`- **Job:** ${jobName}`] : []),
+    ...(stepName ? [`- **Failing Step:** ${stepName}`] : []),
+  ];
+
+  const errBlock =
+    Array.isArray(errorLines) && errorLines.length > 0
+      ? `\n### Extracted Error Lines\n\`\`\`\n${errorLines.slice(0, 10).join('\n')}\n\`\`\``
+      : '';
+
+  const secretNotice =
+    Array.isArray(missingSecrets) && missingSecrets.length > 0
+      ? `\n### Missing Secret Names (add in GitHub Settings — never paste values in chat)\n- ${missingSecrets.join(', ')}${secretsSettingsUrl ? `\n- Link: ${secretsSettingsUrl}` : ''}`
+      : '';
+
+  const rerunCmd = cleanId
+    ? `\`gh run rerun ${cleanId} --failed\``
+    : `\`gh workflow run ${workflowName || '<workflow>'}\``;
+  const checkInstruction = fastCheck
+    ? `Run \`${fastCheck}\` after code edits`
+    : 'Run the repo’s configured fast check after code edits';
+
+  return `${headerLines.join('\n')}${errBlock}${secretNotice}
+
+### Required Steps
+1. Read and follow \`AGENTS.md\` and matching \`.agents/skills/*/SKILL.md\` before editing.
+2. Fix the root cause. **NEVER read, print, or ask for secret values in chat** — if a secret is missing, stop and link the user to GitHub Settings → Secrets and variables → Actions.
+3. ${checkInstruction}, commit and push to the branch (if code changed), and **re-trigger the failed workflow/job** (${rerunCmd} once prerequisites exist).
+4. **STOP and ask for explicit owner approval** before modifying security approvals, hash-pinned baselines, RLS policies, coverage thresholds, or lint/TS rules.`;
+}
+
 /**
  * Pure 2-step confirmation controller for Production workflow dispatch.
  * Guarantees:
