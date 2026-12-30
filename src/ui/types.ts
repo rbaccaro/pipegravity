@@ -415,6 +415,16 @@ export interface PipeGravitySnapshot {
     baseBranch?: string;
     prUrl?: string;
     error?: string;
+    metadata?: {
+      assignee?: string;
+      labels?: string[];
+      milestone?: string;
+      titleCheck?: {
+        ok: boolean;
+        type?: string;
+        message: string;
+      };
+    };
   };
   checkpointResult?: {
     ok: boolean;

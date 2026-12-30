@@ -3,6 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { buildChildEnv, killProcessTree } from './platform.mjs';
+import {
+  checkPrTitle,
+  fillPrTemplate,
+  readPrTemplate,
+  readRepoLabels,
+  suggestPrLabels,
+} from './pr-metadata.mjs';
 import { scanWorkspaceSecrets } from './secret-scanner.mjs';
 
 let ghStateCache = { checkedAt: 0, installed: false, authenticated: false, login: '', accounts: [] };
@@ -2183,6 +2190,102 @@ export function parseOpenPrFromGhViewJson(raw) {
 }
 
 /**
+ * Collects PR metadata conventions from the workspace (template, allowed labels,
+ * suggested labels, default assignee for personal repos, and open GitHub milestones).
+ */
+export async function listPrMetadata(
+  workspaceDir,
+  { baseBranch = '', title = '', githubAccount = '' } = {},
+) {
+  const snap = readGitSnapshot(workspaceDir, baseBranch || 'main');
+  const resolvedBase = String(baseBranch || snap.defaultBranch || 'main').trim();
+  const changedFiles = listChangedFilesForPr(workspaceDir, resolvedBase);
+  const template = readPrTemplate(workspaceDir);
+  const labelsInfo = readRepoLabels(workspaceDir);
+  const suggestedLabels = suggestPrLabels({
+    allowedLabels: labelsInfo.labels,
+    title,
+    changedFiles,
+  });
+  const gh = checkGhStatus(false);
+  const originSlug = parseGithubRepoSlug(snap.remoteUrl);
+  const originOwner = originSlug.split('/')[0] || '';
+  const isPersonalRepo =
+    Boolean(gh.login) &&
+    Boolean(originOwner) &&
+    originOwner.toLowerCase() === gh.login.toLowerCase();
+  const defaultAssignee = isPersonalRepo ? '@me' : '';
+  const openMilestones = originSlug
+    ? await fetchOpenMilestones(workspaceDir, originSlug, githubAccount)
+    : [];
+
+  return {
+    ok: true,
+    hasTemplate: template.found,
+    templatePath: template.relPath,
+    suggestedBody: fillPrTemplate(template.content, {
+      title,
+      branch: snap.branch,
+      baseBranch: resolvedBase,
+      changedFiles,
+    }),
+    hasLabelsFile: labelsInfo.found,
+    labelsPath: labelsInfo.relPath,
+    availableLabels: labelsInfo.labels,
+    suggestedLabels,
+    openMilestones,
+    defaultAssignee,
+    isPersonalRepo,
+    titleCheck: checkPrTitle(title),
+  };
+}
+
+function listChangedFilesForPr(workspaceDir, baseBranch) {
+  const files = new Set();
+  for (const baseRef of [`origin/${baseBranch}`, baseBranch]) {
+    const diffRes = runGit(workspaceDir, ['diff', '--name-only', `${baseRef}...HEAD`]);
+    if (diffRes.status === 0) {
+      for (const line of String(diffRes.stdout || '').split(/\r?\n/)) {
+        const clean = line.trim();
+        if (clean) files.add(clean);
+      }
+      break;
+    }
+  }
+  const stRes = runGit(workspaceDir, ['status', '--porcelain']);
+  if (stRes.status === 0) {
+    for (const line of String(stRes.stdout || '').split(/\r?\n/)) {
+      const rel = line.slice(3).replace(/^"|"$/g, '').split(' -> ').pop()?.trim();
+      if (rel) files.add(rel);
+    }
+  }
+  return Array.from(files);
+}
+
+async function fetchOpenMilestones(workspaceDir, repoSlug, githubAccount = '') {
+  if (!repoSlug || !/^[^/\s]+\/[^/\s]+$/.test(repoSlug)) return [];
+  try {
+    const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
+    const res = await runProcessAsync(
+      'gh',
+      ['api', `repos/${repoSlug}/milestones?state=open&per_page=50`],
+      { cwd: workspaceDir, env: ghEnv, timeoutMs: 8000 },
+    );
+    if (res.status !== 0 || !res.stdout.trim()) return [];
+    const parsed = JSON.parse(res.stdout);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((m) => m && typeof m.title === 'string' && m.title.trim())
+      .map((m) => ({
+        number: Number(m.number) || 0,
+        title: m.title.trim(),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Creates or uses a safe feature branch, commits changes (after secret scan), pushes to `origin`,
  * and opens (or updates an existing) Draft or Ready-for-Review Pull Request asynchronously.
  */
@@ -2196,6 +2299,9 @@ export async function createPullRequest(
     commitMessage = '',
     prTitle = '',
     prBody = '',
+    labels = undefined,
+    assignee = undefined,
+    milestone = '',
     githubAccount = '',
     log = null,
     signal = null,
@@ -2339,6 +2445,44 @@ export async function createPullRequest(
   const forkOwner = originSlug.split('/')[0] || gh.login;
   const headSpec = targetingUpstream && forkOwner ? `${forkOwner}:${activeBranch}` : activeBranch;
 
+  const title = String(prTitle || commitMessage || activeBranch).trim();
+  const changedFiles = listChangedFilesForPr(workspaceDir, resolvedBase);
+  const template = readPrTemplate(workspaceDir);
+  const labelsInfo = readRepoLabels(workspaceDir);
+  const allowedLabelSet = new Map(labelsInfo.labels.map((l) => [l.toLowerCase(), l]));
+  const titleCheck = checkPrTitle(title);
+
+  // Never invent labels not present in `.github/labels.yml`
+  const resolvedLabels = Array.isArray(labels)
+    ? labels
+        .map((l) => allowedLabelSet.get(String(l || '').trim().toLowerCase()) || '')
+        .filter(Boolean)
+    : suggestPrLabels({
+        allowedLabels: labelsInfo.labels,
+        title,
+        changedFiles,
+      });
+
+  // Default assignee to `@me` on personal repos unless explicitly overridden (`'none'` skips)
+  const originOwner = originSlug.split('/')[0] || '';
+  const isPersonalRepo =
+    Boolean(gh.login) &&
+    Boolean(originOwner) &&
+    originOwner.toLowerCase() === gh.login.toLowerCase();
+  const rawAssignee = assignee !== undefined ? String(assignee).trim() : '';
+  const resolvedAssignee =
+    rawAssignee.toLowerCase() === 'none'
+      ? ''
+      : rawAssignee || (isPersonalRepo ? '@me' : '');
+
+  const resolvedMilestone = String(milestone || '').trim();
+  const metadata = {
+    assignee: resolvedAssignee,
+    labels: resolvedLabels,
+    milestone: resolvedMilestone,
+    titleCheck,
+  };
+
   // Check if an OPEN PR already exists for this branch after pushing new commits
   // (ignore MERGED or CLOSED historical PRs on reused branches!)
   const viewArgs = ['pr', 'view', headSpec, '--json', 'url,state'];
@@ -2360,20 +2504,34 @@ export async function createPullRequest(
         branch: activeBranch,
         baseBranch: resolvedBase,
         prUrl: openPrUrl,
+        metadata,
       };
     }
   }
 
-  const title = String(prTitle || commitMessage || activeBranch).trim();
   const body =
     String(prBody || '').trim() ||
-    'Opened via **PipeGravity** inside Google Antigravity.';
+    fillPrTemplate(template.content, {
+      title,
+      branch: activeBranch,
+      baseBranch: resolvedBase,
+      changedFiles,
+    });
 
   const ghArgs = ['pr', 'create'];
   if (draft !== false) {
     ghArgs.push('--draft');
   }
   ghArgs.push('--base', resolvedBase, '--title', title, '--body', body);
+  for (const lbl of resolvedLabels) {
+    ghArgs.push('--label', lbl);
+  }
+  if (resolvedAssignee) {
+    ghArgs.push('--assignee', resolvedAssignee);
+  }
+  if (resolvedMilestone) {
+    ghArgs.push('--milestone', resolvedMilestone);
+  }
 
   if (targetSlug) {
     ghArgs.push('--repo', targetSlug);
@@ -2402,6 +2560,7 @@ export async function createPullRequest(
         branch: activeBranch,
         baseBranch: resolvedBase,
         prUrl: existingUrlMatch[0],
+        metadata,
       };
     }
     return {
@@ -2418,6 +2577,7 @@ export async function createPullRequest(
     branch: activeBranch,
     baseBranch: resolvedBase,
     prUrl,
+    metadata,
   };
 }
 
