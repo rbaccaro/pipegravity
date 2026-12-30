@@ -726,8 +726,16 @@ export function parseCombinedCommitStatus(rawJson) {
       else if (st === 'failure' || st === 'error') failed += 1;
     }
     const state = String(parsed.state || '').toLowerCase();
+    const totalCount =
+      typeof parsed.total_count === 'number' && Number.isFinite(parsed.total_count)
+        ? parsed.total_count
+        : statuses.length;
+    // GitHub returns { state: "pending", total_count: 0, statuses: [] } when NO commit statuses exist at all.
+    if (statuses.length === 0 && totalCount === 0 && (state === '' || state === 'pending' || state === 'success')) {
+      return { ok: true, state: 'none', failed: 0, pending: 0, passed: 0, total: 0 };
+    }
     const ok = failed === 0 && pending === 0 && state !== 'failure' && state !== 'error' && state !== 'pending';
-    return { ok, state, failed, pending, passed, total: statuses.length };
+    return { ok, state, failed, pending, passed, total: totalCount };
   } catch {
     return { ok: false, state: '', failed: 0, pending: 0, passed: 0, total: 0 };
   }
@@ -741,11 +749,18 @@ export function parseCombinedCommitStatus(rawJson) {
 export function verifySameContentProof({
   merged = false,
   prChecksPassed = false,
+  prCombinedStatusOk = true,
+  mergedCommitChecksOk = true,
+  mergedCommitReason = '',
   prHeadTreeSha = '',
   mergeCommitTreeSha = '',
 } = {}) {
   if (!merged) return { allowed: false, reason: 'No merged PR matched this commit SHA.' };
   if (!prChecksPassed) return { allowed: false, reason: 'Merged PR checks did not pass.' };
+  if (!prCombinedStatusOk) return { allowed: false, reason: 'Merged PR commit status failed, is pending, or is unreadable.' };
+  if (!mergedCommitChecksOk) {
+    return { allowed: false, reason: mergedCommitReason || 'Merged commit has a failing or pending check or status.' };
+  }
   const h = String(prHeadTreeSha || '').trim().toLowerCase();
   const m = String(mergeCommitTreeSha || '').trim().toLowerCase();
   if (!FULL_SHA_RE.test(h) || !FULL_SHA_RE.test(m) || h !== m) {
@@ -756,16 +771,16 @@ export function verifySameContentProof({
 
 /**
  * Proof 2 (checks on the commit itself):
- * Verifies pagination completeness, combined status, ignored deploy-workflow runs (by ID, not display name),
+ * Verifies pagination completeness, combined status, ignored deploy-workflow runs (matched by check_suite_id),
  * PR check-name parity when a merged PR exists, and `event=push` requirement when no PR exists.
  * @param {{
- *   checkRuns?: Array<{ name?: string, status?: string, conclusion?: string | null, workflowRunId?: number | string | null }>,
+ *   checkRuns?: Array<{ name?: string, status?: string, conclusion?: string | null, checkSuiteId?: number | string | null, check_suite?: { id?: number | string | null } }>,
  *   totalCheckCount?: number,
  *   combinedStatus?: { ok: boolean, state?: string, failed?: number, pending?: number },
- *   ignoredWorkflowRunIds?: Array<number | string>,
+ *   ignoredCheckSuiteIds?: Array<number | string>,
  *   hasMergedPr?: boolean,
  *   prPassedCheckNames?: string[],
- *   pushRunIds?: Array<number | string>,
+ *   pushCheckSuiteIds?: Array<number | string>,
  *   baseBranch?: string,
  * }} input
  */
@@ -773,10 +788,10 @@ export function evaluateCommitChecksProof({
   checkRuns = [],
   totalCheckCount = 0,
   combinedStatus = { ok: false, state: '', failed: 0, pending: 0 },
-  ignoredWorkflowRunIds = [],
+  ignoredCheckSuiteIds = [],
   hasMergedPr = false,
   prPassedCheckNames = [],
-  pushRunIds = [],
+  pushCheckSuiteIds = [],
   baseBranch = 'base',
 } = {}) {
   const safeBase = String(baseBranch || 'base').trim() || 'base';
@@ -786,14 +801,14 @@ export function evaluateCommitChecksProof({
       reason: `Blocked: incomplete check-runs read (${Array.isArray(checkRuns) ? checkRuns.length : 0}/${totalCheckCount}).`,
     };
   }
-  const ignoreSet = new Set(ignoredWorkflowRunIds.map((id) => String(id)));
-  const pushSet = new Set(pushRunIds.map((id) => String(id)));
+  const ignoreSet = new Set(ignoredCheckSuiteIds.map((id) => String(id)));
+  const pushSet = new Set(pushCheckSuiteIds.map((id) => String(id)));
   const relevant = checkRuns.filter((r) => {
-    const wid = r?.workflowRunId ?? r?.workflow_run_id;
-    return wid === undefined || wid === null || !ignoreSet.has(String(wid));
+    const sid = r?.checkSuiteId ?? r?.check_suite?.id;
+    return sid === undefined || sid === null || !ignoreSet.has(String(sid));
   });
 
-  if (relevant.length === 0 && (!combinedStatus || !combinedStatus.state || combinedStatus.state === '')) {
+  if (relevant.length === 0 && (!combinedStatus || !combinedStatus.state || combinedStatus.state === '' || combinedStatus.state === 'none')) {
     return {
       allowed: false,
       reason: `CI has not run on this commit. Update the branch before merging, or run CI on ${safeBase}.`,
@@ -818,8 +833,8 @@ export function evaluateCommitChecksProof({
     if (conclusion === 'success') {
       realPassed += 1;
       passedNames.add(String(r?.name || '').trim());
-      const wid = r?.workflowRunId ?? r?.workflow_run_id;
-      if (wid !== undefined && wid !== null && pushSet.has(String(wid))) {
+      const sid = r?.checkSuiteId ?? r?.check_suite?.id;
+      if (sid !== undefined && sid !== null && pushSet.has(String(sid))) {
         hasPushSuccess = true;
       }
     } else if (conclusion === 'skipped' || conclusion === 'neutral') {
