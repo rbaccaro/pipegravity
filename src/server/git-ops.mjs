@@ -6,6 +6,8 @@ import { buildChildEnv, killProcessTree } from './platform.mjs';
 import {
   classifyLocalBranches,
   detectPrePushHookFailure,
+  isSafeToDeleteSquashMergedBranch,
+  parseGhCiStatus,
   validateStrictConventionalTitle,
 } from './ci-scaffold.mjs';
 import {
@@ -2851,21 +2853,83 @@ export async function mergeAndCleanupPr(
   workspaceDir,
   {
     prNumber = '',
+    expectedHeadSha = '',
     baseBranch = 'main',
     githubAccount = '',
     skipMerge = false,
-    ghBin = resolveGhBin(),
+    ghBin = '',
     log = null,
     signal = null,
     onChild = null,
   } = {},
 ) {
+  const bin = ghBin || resolveGhBin();
   const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
   const safeBase = String(baseBranch || 'main').trim() || 'main';
 
   if (!skipMerge) {
-    const mergeArgs = ['pr', 'merge', ...(prNumber ? [String(prNumber)] : []), '--squash', '--delete-branch'];
-    const mergeRes = await runProcessAsync(ghBin, mergeArgs, {
+    // Require open, non-draft PR with green checks on exact expectedHeadSha
+    const viewArgs = ['pr', 'view', ...(prNumber ? [String(prNumber)] : []), '--json', 'state,isDraft,headRefOid,url'];
+    const viewRes = spawnSync(bin, viewArgs, { cwd: workspaceDir, env: ghEnv, encoding: 'utf8', timeout: 10000 });
+    if (viewRes.status !== 0 || !viewRes.stdout) {
+      return {
+        ok: false,
+        baseBranch: safeBase,
+        deletedBranches: [],
+        unmergedBranches: [],
+        error: 'Blocked: no open Pull Request found to merge.',
+      };
+    }
+    let prView = null;
+    try {
+      prView = JSON.parse(viewRes.stdout);
+    } catch {
+      prView = null;
+    }
+    if (!prView || String(prView.state || '').toUpperCase() !== 'OPEN') {
+      return { ok: false, baseBranch: safeBase, deletedBranches: [], unmergedBranches: [], error: 'Blocked: PR is not open.' };
+    }
+    if (prView.isDraft === true) {
+      return { ok: false, baseBranch: safeBase, deletedBranches: [], unmergedBranches: [], error: 'Blocked: cannot merge a draft Pull Request.' };
+    }
+    const actualHead = String(prView.headRefOid || '').trim().toLowerCase();
+    const expected = String(expectedHeadSha || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(expected) || actualHead !== expected) {
+      return {
+        ok: false,
+        baseBranch: safeBase,
+        deletedBranches: [],
+        unmergedBranches: [],
+        error: `Blocked: PR head SHA changed (expected ${expected ? expected.slice(0, 7) : 'missing'}, now ${actualHead ? actualHead.slice(0, 7) : 'unknown'}).`,
+      };
+    }
+    const checksRes = spawnSync(
+      bin,
+      ['pr', 'checks', ...(prNumber ? [String(prNumber)] : []), '--json', 'name,state,bucket,link'],
+      { cwd: workspaceDir, env: ghEnv, encoding: 'utf8', timeout: 10000 },
+    );
+    const checksOut = String(checksRes.stdout || '');
+    const ci = parseGhCiStatus(checksOut);
+    if (!ci.ok || !ci.ciPassed) {
+      return {
+        ok: false,
+        baseBranch: safeBase,
+        deletedBranches: [],
+        unmergedBranches: [],
+        error: 'Blocked: PR checks have not passed.',
+      };
+    }
+
+    const mergeArgs = [
+      'pr',
+      'merge',
+      ...(prNumber ? [String(prNumber)] : []),
+      '--squash',
+      '--delete-branch',
+      '--match-head-commit',
+      expected,
+    ];
+    const mergeRes = await runProcessAsync(bin, mergeArgs, {
       cwd: workspaceDir,
       env: ghEnv,
       timeoutMs: 45000,
@@ -2912,33 +2976,7 @@ export async function mergeAndCleanupPr(
     onChild,
   });
 
-  const allRes = runGit(workspaceDir, ['branch', '--format=%(refname:short)']);
-  const mergedRes = runGit(workspaceDir, ['branch', '--merged', safeBase, '--format=%(refname:short)']);
-  const curRes = runGit(workspaceDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
-
-  const branches = String(allRes.stdout || '').split(/\r?\n/).filter(Boolean);
-  const mergedBranches = String(mergedRes.stdout || '').split(/\r?\n/).filter(Boolean);
-  const currentBranch = String(curRes.stdout || '').trim();
-
-  const { toDelete, unmerged } = classifyLocalBranches({
-    branches,
-    mergedBranches,
-    baseBranch: safeBase,
-    currentBranch,
-  });
-
-  const deletedBranches = [];
-  for (const br of toDelete) {
-    const del = runGit(workspaceDir, ['branch', '-d', br]);
-    if (del.status === 0) deletedBranches.push(br);
-  }
-
-  return {
-    ok: true,
-    baseBranch: safeBase,
-    deletedBranches,
-    unmergedBranches: unmerged,
-  };
+  return cleanSquashMergedBranches(workspaceDir, { baseBranch: safeBase, githubAccount, ghBin: bin });
 }
 
 /**
@@ -2969,6 +3007,142 @@ export function cleanMergedLocalBranches(workspaceDir, baseBranch = 'main') {
   }
 
   return { ok: true, baseBranch: safeBase, deletedBranches, unmergedBranches: unmerged };
+}
+
+/**
+ * Lists all local branch names currently checked out in any git worktree.
+ * @param {string} workspaceDir
+ * @returns {string[]}
+ */
+export function listWorktreeBranches(workspaceDir) {
+  const res = runGit(workspaceDir, ['worktree', 'list', '--porcelain']);
+  if (res.status !== 0 || !res.stdout) return [];
+  const out = [];
+  for (const line of String(res.stdout).split(/\r?\n/)) {
+    const m = line.match(/^branch refs\/heads\/(.+)$/);
+    if (m && m[1]) out.push(m[1].trim());
+  }
+  return out;
+}
+
+/**
+ * Safely deletes local branches that were merged normally (`git branch -d`) OR squash-merged
+ * ONLY when their PR is confirmed `MERGED` into `baseBranch`, not checked out in any worktree,
+ * and still pointing to the exact verified 40-char SHA (`git update-ref -d refs/heads/<br> <sha>`).
+ * Uses ONE `gh pr list --state merged` call. If GitHub is unavailable, deletes only normally merged branches.
+ * @param {string} workspaceDir
+ * @param {{ baseBranch?: string, githubAccount?: string, ghBin?: string }} [opts]
+ */
+export function cleanSquashMergedBranches(
+  workspaceDir,
+  { baseBranch = 'main', githubAccount = '', ghBin = '' } = {},
+) {
+  const safeBase = String(baseBranch || 'main').trim() || 'main';
+  const allRes = runGit(workspaceDir, ['branch', '--format=%(refname:short)']);
+  const mergedRes = runGit(workspaceDir, ['branch', '--merged', safeBase, '--format=%(refname:short)']);
+  const curRes = runGit(workspaceDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+
+  const branches = String(allRes.stdout || '').split(/\r?\n/).filter(Boolean);
+  const mergedBranches = String(mergedRes.stdout || '').split(/\r?\n/).filter(Boolean);
+  const currentBranch = String(curRes.stdout || '').trim();
+  const worktreeSet = new Set(listWorktreeBranches(workspaceDir));
+
+  const { toDelete, unmerged } = classifyLocalBranches({
+    branches,
+    mergedBranches,
+    baseBranch: safeBase,
+    currentBranch,
+  });
+
+  const deletedBranches = [];
+  const keptReasons = {};
+  for (const br of toDelete) {
+    if (worktreeSet.has(br)) {
+      keptReasons[br] = 'checked out in an active worktree';
+      continue;
+    }
+    const del = runGit(workspaceDir, ['branch', '-d', br]);
+    if (del.status === 0) deletedBranches.push(br);
+  }
+
+  let mergedPrs = null;
+  let ghUnavailableReason = '';
+  if (unmerged.length > 0) {
+    try {
+      const bin = ghBin || resolveGhBin();
+      const ghEnv = buildChildEnv(resolveGhAccountEnv(githubAccount));
+      const res = spawnSync(
+        bin,
+        [
+          'pr',
+          'list',
+          '--state',
+          'merged',
+          '--base',
+          safeBase,
+          '--json',
+          'state,headRefName,baseRefName,headRefOid',
+          '--limit',
+          '200',
+        ],
+        { cwd: workspaceDir, env: ghEnv, encoding: 'utf8', timeout: 12000 },
+      );
+      if (res.status === 0 && res.stdout) {
+        const parsed = JSON.parse(res.stdout);
+        mergedPrs = Array.isArray(parsed) ? parsed : null;
+      } else {
+        ghUnavailableReason = 'GitHub unavailable';
+      }
+    } catch {
+      ghUnavailableReason = 'GitHub unavailable';
+    }
+  }
+
+  const keptUnmerged = [];
+  for (const br of unmerged) {
+    if (worktreeSet.has(br)) {
+      keptUnmerged.push(br);
+      keptReasons[br] = 'checked out in an active worktree';
+      continue;
+    }
+    if (!mergedPrs) {
+      keptUnmerged.push(br);
+      keptReasons[br] = ghUnavailableReason || 'GitHub unavailable';
+      continue;
+    }
+    const localSha = String(runGit(workspaceDir, ['rev-parse', br]).stdout || '').trim();
+    const match = mergedPrs.find(
+      (pr) =>
+        pr &&
+        String(pr.headRefName || '').trim() === br &&
+        String(pr.baseRefName || '').trim() === safeBase,
+    );
+    if (
+      match &&
+      isSafeToDeleteSquashMergedBranch({
+        prState: match.state,
+        prBase: match.baseRefName,
+        expectedBase: safeBase,
+        prHeadSha: match.headRefOid,
+        localBranchSha: localSha,
+        isWorktreeBranch: worktreeSet.has(br),
+        isCurrentBranch: br === currentBranch,
+        isBaseBranch: br === safeBase || br === 'main' || br === 'master',
+      })
+    ) {
+      const del = runGit(workspaceDir, ['update-ref', '-d', `refs/heads/${br}`, localSha]);
+      if (del.status === 0) {
+        deletedBranches.push(br);
+        continue;
+      }
+    }
+    keptUnmerged.push(br);
+    keptReasons[br] = match
+      ? 'local branch has newer commits than merged PR'
+      : `no merged PR into ${safeBase}`;
+  }
+
+  return { ok: true, baseBranch: safeBase, deletedBranches, unmergedBranches: keptUnmerged, keptReasons };
 }
 
 /**

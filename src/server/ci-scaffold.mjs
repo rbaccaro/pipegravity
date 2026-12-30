@@ -609,6 +609,290 @@ export function classifyLocalBranches({
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 
 /**
+ * Parses `gh pr view --json state,url,headRefOid,mergeCommit` output for merge tracking.
+ * @param {string} rawJson
+ */
+export function parseMergedPrInfo(rawJson) {
+  try {
+    const parsed = JSON.parse(String(rawJson || ''));
+    if (!parsed || typeof parsed !== 'object') {
+      return { merged: false, state: '', url: '', headRefOid: '', mergeCommitSha: '' };
+    }
+    const state = String(parsed.state || '').trim().toUpperCase();
+    const headRefOid = String(parsed.headRefOid || '').trim().toLowerCase();
+    const mergeCommitSha = String(parsed.mergeCommit?.oid || '').trim().toLowerCase();
+    return {
+      merged: state === 'MERGED' && FULL_SHA_RE.test(mergeCommitSha),
+      state,
+      url: typeof parsed.url === 'string' ? parsed.url.trim() : '',
+      headRefOid: FULL_SHA_RE.test(headRefOid) ? headRefOid : '',
+      mergeCommitSha: FULL_SHA_RE.test(mergeCommitSha) ? mergeCommitSha : '',
+    };
+  } catch {
+    return { merged: false, state: '', url: '', headRefOid: '', mergeCommitSha: '' };
+  }
+}
+
+/**
+ * Fail-closed parser for GitHub commit check-runs API (`repos/:owner/:repo/commits/<sha>/check-runs`).
+ * Normalizes into the same shape as `parseGhCiStatus` and requires at least one real `success` run.
+ * @param {string} rawJson
+ */
+export function parseCommitCheckRuns(rawJson) {
+  try {
+    const parsed = JSON.parse(String(rawJson || ''));
+    const runs = Array.isArray(parsed?.check_runs) ? parsed.check_runs : null;
+    if (!runs) {
+      return {
+        ok: false,
+        ciPassed: false,
+        passed: 0,
+        failed: 0,
+        pending: 0,
+        total: 0,
+        failingChecks: [],
+        passingChecks: [],
+        pendingChecks: [],
+        error: 'Invalid check-runs payload',
+      };
+    }
+    const normalized = runs.map((r) => {
+      const status = String(r?.status || '').toLowerCase();
+      const conclusion = String(r?.conclusion || '').toLowerCase();
+      const bucket =
+        status !== 'completed'
+          ? 'pending'
+          : conclusion === 'success'
+            ? 'pass'
+            : conclusion === 'skipped'
+              ? 'skipping'
+              : conclusion === 'neutral'
+                ? 'neutral'
+                : 'fail';
+      return {
+        name: String(r?.name || 'check').trim(),
+        state: conclusion || status || 'pending',
+        bucket,
+        link: String(r?.html_url || '').trim(),
+      };
+    });
+    return parseGhCiStatus(JSON.stringify(normalized));
+  } catch {
+    return {
+      ok: false,
+      ciPassed: false,
+      passed: 0,
+      failed: 0,
+      pending: 0,
+      total: 0,
+      failingChecks: [],
+      passingChecks: [],
+      pendingChecks: [],
+      error: 'Could not parse commit check-runs',
+    };
+  }
+}
+
+const HARMLESS_RESIZE_OBSERVER_RE =
+  /^ResizeObserver loop (?:completed with undelivered notifications|limit exceeded)\.?$/i;
+
+/**
+ * Matches ONLY the two benign Chromium ResizeObserver warnings.
+ * All other errors return false and are handled normally.
+ * @param {string} message
+ */
+export function isHarmlessResizeObserverError(message) {
+  return HARMLESS_RESIZE_OBSERVER_RE.test(String(message || '').trim());
+}
+
+/**
+ * Fail-closed parser for GitHub combined commit status API (`repos/:owner/:repo/commits/<sha>/status`).
+ * @param {string} rawJson
+ */
+export function parseCombinedCommitStatus(rawJson) {
+  try {
+    const parsed = JSON.parse(String(rawJson || ''));
+    if (!parsed || typeof parsed !== 'object') {
+      return { ok: false, state: '', failed: 0, pending: 0, passed: 0, total: 0 };
+    }
+    const statuses = Array.isArray(parsed.statuses) ? parsed.statuses : [];
+    let failed = 0;
+    let pending = 0;
+    let passed = 0;
+    for (const s of statuses) {
+      const st = String(s?.state || '').toLowerCase();
+      if (st === 'success') passed += 1;
+      else if (st === 'pending') pending += 1;
+      else if (st === 'failure' || st === 'error') failed += 1;
+    }
+    const state = String(parsed.state || '').toLowerCase();
+    const ok = failed === 0 && pending === 0 && state !== 'failure' && state !== 'error' && state !== 'pending';
+    return { ok, state, failed, pending, passed, total: statuses.length };
+  } catch {
+    return { ok: false, state: '', failed: 0, pending: 0, passed: 0, total: 0 };
+  }
+}
+
+/**
+ * Proof 1 (same content, zero extra CI):
+ * Merged PR checks passed AND PR head tree SHA equals merge commit tree SHA.
+ * @param {{ merged?: boolean, prChecksPassed?: boolean, prHeadTreeSha?: string, mergeCommitTreeSha?: string }} input
+ */
+export function verifySameContentProof({
+  merged = false,
+  prChecksPassed = false,
+  prHeadTreeSha = '',
+  mergeCommitTreeSha = '',
+} = {}) {
+  if (!merged) return { allowed: false, reason: 'No merged PR matched this commit SHA.' };
+  if (!prChecksPassed) return { allowed: false, reason: 'Merged PR checks did not pass.' };
+  const h = String(prHeadTreeSha || '').trim().toLowerCase();
+  const m = String(mergeCommitTreeSha || '').trim().toLowerCase();
+  if (!FULL_SHA_RE.test(h) || !FULL_SHA_RE.test(m) || h !== m) {
+    return { allowed: false, reason: 'Merged commit tree differs from PR head tree.' };
+  }
+  return { allowed: true, reason: '' };
+}
+
+/**
+ * Proof 2 (checks on the commit itself):
+ * Verifies pagination completeness, combined status, ignored deploy-workflow runs (by ID, not display name),
+ * PR check-name parity when a merged PR exists, and `event=push` requirement when no PR exists.
+ * @param {{
+ *   checkRuns?: Array<{ name?: string, status?: string, conclusion?: string | null, workflowRunId?: number | string | null }>,
+ *   totalCheckCount?: number,
+ *   combinedStatus?: { ok: boolean, state?: string, failed?: number, pending?: number },
+ *   ignoredWorkflowRunIds?: Array<number | string>,
+ *   hasMergedPr?: boolean,
+ *   prPassedCheckNames?: string[],
+ *   pushRunIds?: Array<number | string>,
+ *   baseBranch?: string,
+ * }} input
+ */
+export function evaluateCommitChecksProof({
+  checkRuns = [],
+  totalCheckCount = 0,
+  combinedStatus = { ok: false, state: '', failed: 0, pending: 0 },
+  ignoredWorkflowRunIds = [],
+  hasMergedPr = false,
+  prPassedCheckNames = [],
+  pushRunIds = [],
+  baseBranch = 'base',
+} = {}) {
+  const safeBase = String(baseBranch || 'base').trim() || 'base';
+  if (!Array.isArray(checkRuns) || checkRuns.length !== totalCheckCount) {
+    return {
+      allowed: false,
+      reason: `Blocked: incomplete check-runs read (${Array.isArray(checkRuns) ? checkRuns.length : 0}/${totalCheckCount}).`,
+    };
+  }
+  const ignoreSet = new Set(ignoredWorkflowRunIds.map((id) => String(id)));
+  const pushSet = new Set(pushRunIds.map((id) => String(id)));
+  const relevant = checkRuns.filter((r) => {
+    const wid = r?.workflowRunId ?? r?.workflow_run_id;
+    return wid === undefined || wid === null || !ignoreSet.has(String(wid));
+  });
+
+  if (relevant.length === 0 && (!combinedStatus || !combinedStatus.state || combinedStatus.state === '')) {
+    return {
+      allowed: false,
+      reason: `CI has not run on this commit. Update the branch before merging, or run CI on ${safeBase}.`,
+    };
+  }
+  if (!combinedStatus || !combinedStatus.ok) {
+    return {
+      allowed: false,
+      reason: `Blocked: commit status is ${combinedStatus?.state || 'unavailable'}.`,
+    };
+  }
+
+  let realPassed = 0;
+  let hasPushSuccess = false;
+  const passedNames = new Set();
+  for (const r of relevant) {
+    const status = String(r?.status || '').toLowerCase();
+    const conclusion = String(r?.conclusion || '').toLowerCase();
+    if (status !== 'completed') {
+      return { allowed: false, reason: `Blocked: check "${r?.name || 'check'}" is still pending.` };
+    }
+    if (conclusion === 'success') {
+      realPassed += 1;
+      passedNames.add(String(r?.name || '').trim());
+      const wid = r?.workflowRunId ?? r?.workflow_run_id;
+      if (wid !== undefined && wid !== null && pushSet.has(String(wid))) {
+        hasPushSuccess = true;
+      }
+    } else if (conclusion === 'skipped' || conclusion === 'neutral') {
+      // allowed individually, but does not count as realPassed
+    } else {
+      return { allowed: false, reason: `Blocked: check "${r?.name || 'check'}" failed (${conclusion || 'failure'}).` };
+    }
+  }
+
+  if (realPassed === 0) {
+    return {
+      allowed: false,
+      reason: `CI has not run on this commit. Update the branch before merging, or run CI on ${safeBase}.`,
+    };
+  }
+
+  if (hasMergedPr) {
+    for (const reqName of prPassedCheckNames) {
+      const clean = String(reqName || '').trim();
+      if (clean && !passedNames.has(clean)) {
+        return {
+          allowed: false,
+          reason: `Blocked: check "${clean}" passed on the merged PR but did not pass on this commit.`,
+        };
+      }
+    }
+  } else if (!hasPushSuccess) {
+    return {
+      allowed: false,
+      reason: `Blocked: no successful check came from a push workflow run on ${safeBase}.`,
+    };
+  }
+
+  return { allowed: true, reason: '' };
+}
+
+/**
+ * Returns true ONLY when a branch's PR is confirmed `MERGED` into `expectedBase`,
+ * the local branch points to the exact same full 40-char commit SHA as the PR head,
+ * and it is not protected or checked out in any worktree.
+ * @param {{
+ *   prState?: string,
+ *   prBase?: string,
+ *   expectedBase?: string,
+ *   prHeadSha?: string,
+ *   localBranchSha?: string,
+ *   isWorktreeBranch?: boolean,
+ *   isCurrentBranch?: boolean,
+ *   isBaseBranch?: boolean,
+ * }} input
+ */
+export function isSafeToDeleteSquashMergedBranch({
+  prState = '',
+  prBase = '',
+  expectedBase = '',
+  prHeadSha = '',
+  localBranchSha = '',
+  isWorktreeBranch = false,
+  isCurrentBranch = false,
+  isBaseBranch = false,
+} = {}) {
+  if (isWorktreeBranch || isCurrentBranch || isBaseBranch) return false;
+  if (String(prState || '').trim().toUpperCase() !== 'MERGED') return false;
+  if (expectedBase && String(prBase || '').trim() !== String(expectedBase || '').trim()) {
+    return false;
+  }
+  const cleanPrHead = String(prHeadSha || '').trim().toLowerCase();
+  const cleanLocal = String(localBranchSha || '').trim().toLowerCase();
+  if (!FULL_SHA_RE.test(cleanPrHead) || !FULL_SHA_RE.test(cleanLocal)) return false;
+  return cleanPrHead === cleanLocal;
+}
+
+/**
  * Verifies a Staging workflow run succeeded on the EXACT full 40-char commit SHA.
  * Zero prefix matching — partial, empty, or mismatched SHAs all fail closed.
  */
