@@ -4551,21 +4551,21 @@ function renderSettingsDrawer() {
                       <span class="pg-badge ${draft.githubAccount ? 'success' : g.ghAuthenticated ? 'success' : 'warning'}">${draft.githubAccount ? 'Isolated ✓' : g.ghAuthenticated ? `@${escapeHtml(g.ghLogin || 'signed in')}` : 'Sign in needed'}</span>
                     </div>
                   </div>
-                  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-                    <select id="set-gh-account" class="pg-input mono" style="flex:1;min-width:120px;height:28px;font-size:11.5px;" title="Auto-saves for this workspace only — never changes global gh auth">
-                      <option value="">${g.ghAuthenticated ? `Default active gh (@${escapeHtml(g.ghLogin || 'auto')})` : 'No GitHub account signed in'}</option>
-                      ${Array.from(
-                        new Set([
-                          ...(g.ghAccounts || []).map((a) => a.login),
-                          ...(draft.githubAccount ? [draft.githubAccount] : []),
-                        ]),
+                  <select id="set-gh-account" class="pg-input mono" style="width:100%;height:28px;font-size:11.5px;" title="Auto-saves for this workspace only — never changes global gh auth">
+                    <option value="">${g.ghAuthenticated ? `Default active gh (@${escapeHtml(g.ghLogin || 'auto')})` : 'No GitHub account signed in'}</option>
+                    ${Array.from(
+                      new Set([
+                        ...(g.ghAccounts || []).map((a) => a.login),
+                        ...(draft.githubAccount ? [draft.githubAccount] : []),
+                      ]),
+                    )
+                      .map(
+                        (login) =>
+                          `<option value="${escapeHtml(login)}" ${login === draft.githubAccount ? 'selected' : ''}>@${escapeHtml(login)}</option>`,
                       )
-                        .map(
-                          (login) =>
-                            `<option value="${escapeHtml(login)}" ${login === draft.githubAccount ? 'selected' : ''}>@${escapeHtml(login)}</option>`,
-                        )
-                        .join('')}
-                    </select>
+                      .join('')}
+                  </select>
+                  <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:wrap;">
                     <button id="btn-gh-login-web" class="pg-btn" ${ghLoginInFlight ? 'disabled' : ''} type="button" title="Sign in to GitHub in your browser (requests workflow scope)">${ghLoginInFlight ? 'Waiting…' : '+ Add'}</button>
                     ${
                       draft.githubAccount
@@ -4641,55 +4641,43 @@ function renderSettingsDrawer() {
         <div class="pg-subcard">
           <div class="pg-card-head">
             <strong style="font-size:12.5px;">Repository</strong>
-            ${
-              g.remoteUrl
-                ? clickableRepoUrl
-                  ? `<button class="pg-file-chip" data-ext-url="${escapeHtml(clickableRepoUrl)}" type="button" title="${escapeHtml(clickableRepoUrl)}">${ICONS.github}<span>${escapeHtml(displayRepoHost)} ↗</span></button>`
-                  : `<strong class="mono" style="font-size:12px;" title="${escapeHtml(g.remoteUrl)}">${escapeHtml(displayRepoHost)}</strong>`
-                : `<span class="pg-badge">Not linked</span>`
-            }
+            <div class="pg-actions-row" style="gap:4px;">
+              ${g.isFork ? '<span class="pg-badge">Fork</span>' : ''}
+              <span class="pg-badge ${g.remoteUrl ? 'success' : ''}">${g.remoteUrl ? 'Linked ✓' : 'Not linked'}</span>
+            </div>
           </div>
           ${
             g.remoteUrl
-              ? `
-            <details class="pg-details" data-gh-details="url" ${showRemoteForm || confirmDisconnectRemote || openGithubDetails.has('url') ? 'open' : ''}>
-              <summary>Manage URL &amp; Forks</summary>
-              <div class="pg-actions-row" style="margin-bottom:${showRemoteForm || confirmDisconnectRemote ? '8px' : '0'};">
-                <button id="btn-toggle-remote-url" class="pg-btn" type="button">Change URL</button>
-                <button id="btn-req-disconnect-remote" class="pg-btn" type="button">Unlink Repo</button>
-                ${
-                  !isNonGithubWebHost
-                    ? g.isFork
-                      ? `<button id="btn-sync-upstream" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button">Sync Upstream</button>`
-                      : `<button id="btn-fork-repo" class="pg-btn" type="button">Fork to My GitHub</button>`
-                    : ''
-                }
-              </div>
-              ${
-                confirmDisconnectRemote
-                  ? `<div class="pg-confirm-box">
-                       <span>Disconnect <strong>origin</strong> remote? Local files &amp; history stay safe.</span>
-                       <div class="pg-actions-row">
-                         <button id="btn-confirm-disconnect-remote" class="pg-btn danger" type="button">Unlink Repo</button>
-                         <button id="btn-cancel-disconnect-remote" class="pg-btn" type="button">Cancel</button>
-                       </div>
-                     </div>`
-                  : ''
-              }
-              ${
-                showRemoteForm
-                  ? `<div class="pg-field-grid" style="padding-top:4px;">
-                       <label class="pg-field-label">Git Remote URL (origin)
-                         <input id="remote-url-input" class="pg-input mono" type="text" placeholder="owner/repo or https://github.com/owner/repo" value="${escapeHtml(remoteUrlDraft || g.remoteUrl)}" />
-                       </label>
-                       <div class="pg-actions-row">
-                         <button id="btn-save-remote-url" class="pg-btn primary" ${isRunning ? 'disabled' : ''} type="button">Update Remote</button>
-                         <button id="btn-cancel-remote-url" class="pg-btn" type="button">Cancel</button>
-                       </div>
-                     </div>`
-                  : ''
-              }
-            </details>`
+              ? showRemoteForm
+                ? `<input id="remote-url-input" class="pg-input mono" style="width:100%;height:28px;font-size:11.5px;" type="text" placeholder="owner/repo or https://github.com/owner/repo" value="${escapeHtml(remoteUrlDraft || g.remoteUrl)}" />
+                   <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:wrap;">
+                     <button id="btn-save-remote-url" class="pg-btn primary" ${isRunning ? 'disabled' : ''} type="button">Save</button>
+                     <button id="btn-cancel-remote-url" class="pg-btn" type="button">Cancel</button>
+                   </div>`
+                : `<input class="pg-input mono" style="width:100%;height:28px;font-size:11.5px;opacity:0.9;" type="text" readonly value="${escapeHtml(displayRepoHost)}" title="${escapeHtml(clickableRepoUrl || g.remoteUrl)}" />
+                   <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:wrap;">
+                     ${clickableRepoUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(clickableRepoUrl)}" type="button" title="Open on GitHub">Open ↗</button>` : ''}
+                     <button id="btn-toggle-remote-url" class="pg-btn" type="button">Change</button>
+                     <button id="btn-req-disconnect-remote" class="pg-btn" type="button">Unlink</button>
+                     ${
+                       !isNonGithubWebHost
+                         ? g.isFork
+                           ? `<button id="btn-sync-upstream" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button">Sync</button>`
+                           : `<button id="btn-fork-repo" class="pg-btn" type="button">Fork</button>`
+                         : ''
+                     }
+                   </div>
+                   ${
+                     confirmDisconnectRemote
+                       ? `<div class="pg-confirm-box">
+                            <span>Unlink <strong>origin</strong> remote? Local files &amp; history stay safe.</span>
+                            <div class="pg-actions-row">
+                              <button id="btn-confirm-disconnect-remote" class="pg-btn danger" type="button">Unlink</button>
+                              <button id="btn-cancel-disconnect-remote" class="pg-btn" type="button">Cancel</button>
+                            </div>
+                          </div>`
+                       : ''
+                   }`
               : `
             <div class="pg-subtitle">Not connected to a remote repository yet. Create a private GitHub backup or link an existing repo URL.</div>
             <div class="pg-actions-row">
@@ -4752,19 +4740,19 @@ function renderSettingsDrawer() {
                 }
               </div>
             </div>
-            <div class="pg-actions-row">
-              ${
-                g.localBranches.length > 1
-                  ? `<select id="pop-branch-select" class="pg-input mono" style="flex:1;" aria-label="Switch active branch">
-                      ${g.localBranches
-                        .map(
-                          (b) =>
-                            `<option value="${escapeHtml(b)}" ${b === g.branch ? 'selected' : ''}>${escapeHtml(b)}</option>`,
-                        )
-                        .join('')}
-                    </select>`
-                  : `<span class="pg-badge ${onDefaultBranchGh ? 'warning' : 'success'} mono" style="flex:1;justify-content:flex-start;height:30px;padding:0 10px;font-size:12px;">${escapeHtml(g.branch)}</span>`
-              }
+            ${
+              g.localBranches.length > 1
+                ? `<select id="pop-branch-select" class="pg-input mono" style="width:100%;height:28px;font-size:11.5px;" aria-label="Switch active branch">
+                    ${g.localBranches
+                      .map(
+                        (b) =>
+                          `<option value="${escapeHtml(b)}" ${b === g.branch ? 'selected' : ''}>${escapeHtml(b)}</option>`,
+                      )
+                      .join('')}
+                  </select>`
+                : `<input class="pg-input mono" style="width:100%;height:28px;font-size:11.5px;opacity:0.9;" type="text" readonly value="${escapeHtml(g.branch)}" aria-label="Active branch" />`
+            }
+            <div class="pg-actions-row" style="justify-content:flex-start;flex-wrap:wrap;">
               <button id="btn-toggle-new-branch" class="pg-btn" type="button">${showNewBranchForm ? 'Close' : '+ New'}</button>
             </div>
             ${
@@ -4869,9 +4857,7 @@ function renderSettingsDrawer() {
               ).join('')}
             </select>
           </label>
-          <details class="pg-details" data-gh-details="pr-options" ${openGithubDetails.has('pr-options') ? 'open' : ''} style="margin-bottom:6px;">
-            <summary>Pull Request Options</summary>
-            <div style="display:flex;flex-direction:column;gap:8px;padding-top:6px;">
+            <div style="display:flex;flex-direction:column;gap:8px;padding-top:4px;border-top:1px solid var(--pg-border);">
               <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--pg-text-secondary);cursor:pointer;">
                 <input id="set-use-pr-template" type="checkbox" ${s.github?.prTemplate ? 'checked' : ''} />
                 <span>Fill PR description from template automatically</span>
@@ -4889,7 +4875,6 @@ function renderSettingsDrawer() {
                   : `<div class="pg-subtitle" style="font-size:10.5px;">If a repo blocks pushes with a local hook, a 1-click button appears right in Publish.</div>`
               }
             </div>
-          </details>
 
           </div>
       `
