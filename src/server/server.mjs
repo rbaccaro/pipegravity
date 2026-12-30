@@ -4033,7 +4033,7 @@ async function handleToolCall(name, args = {}) {
         : action === 'cancel'
           ? cancelGithubWebLogin()
           : startGithubWebLogin();
-    const snap = loginRes.status === 'completed' ? buildSnapshot(resolveRequestWorkspace(args)) : undefined;
+    const snap = loginRes.status === 'completed' ? await buildSnapshot(resolveRequestWorkspace(args)) : undefined;
     return {
       isError: !loginRes.ok,
       content: [{ type: 'text', text: loginRes.ok ? loginRes.message : loginRes.error }],
@@ -4432,6 +4432,17 @@ async function handleToolCall(name, args = {}) {
         return {
           allowed: false,
           reason: mergedCommitReason || p1.reason,
+          proof: '',
+          ciSha: cleanSha,
+          ci: { ...prChecks, ok: false, ciPassed: false },
+        };
+      }
+      // Item 6: If the merged PR's own check failed, name the failing check instead of saying "CI has not run"
+      if (Array.isArray(prChecks.failingChecks) && prChecks.failingChecks.length > 0) {
+        const failedNames = prChecks.failingChecks.map((c) => c.name || 'check').join(', ');
+        return {
+          allowed: false,
+          reason: `Blocked: merged PR check failed (${failedNames}).`,
           proof: '',
           ciSha: cleanSha,
           ci: { ...prChecks, ok: false, ciPassed: false },

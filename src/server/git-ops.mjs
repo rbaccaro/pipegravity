@@ -3094,8 +3094,8 @@ export function cleanSquashMergedBranches(
       } else {
         ghUnavailableReason = 'GitHub unavailable';
       }
-    } catch {
-      ghUnavailableReason = 'GitHub unavailable';
+    } catch (err) {
+      ghUnavailableReason = err instanceof Error ? err.message : 'GitHub unavailable';
     }
   }
 
@@ -3112,12 +3112,20 @@ export function cleanSquashMergedBranches(
       continue;
     }
     const localSha = String(runGit(workspaceDir, ['rev-parse', br]).stdout || '').trim();
-    const match = mergedPrs.find(
-      (pr) =>
-        pr &&
-        String(pr.headRefName || '').trim() === br &&
-        String(pr.baseRefName || '').trim() === safeBase,
-    );
+    const match =
+      mergedPrs.find(
+        (pr) =>
+          pr &&
+          String(pr.headRefName || '').trim() === br &&
+          String(pr.baseRefName || '').trim() === safeBase &&
+          String(pr.headRefOid || '').trim().toLowerCase() === localSha.toLowerCase(),
+      ) ||
+      mergedPrs.find(
+        (pr) =>
+          pr &&
+          String(pr.headRefName || '').trim() === br &&
+          String(pr.baseRefName || '').trim() === safeBase,
+      );
     if (
       match &&
       isSafeToDeleteSquashMergedBranch({

@@ -1696,7 +1696,7 @@ html[data-theme='light'] .pg-pub-link-btn {
 
 .pg-drawer-tabs.pg-scope-tabs {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 3px;
   padding: 6px 10px;
   background: var(--pg-bg-elevated);
