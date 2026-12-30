@@ -15,7 +15,7 @@
   - Step 5 Production actions (`deploy_prod`, `rollback_prod`) always enforce `confirmProd: true` in both UI and MCP server layers.
 - **Preview-First PR Workflow (Mandatory):**
   - **Never commit, push, or open a GitHub PR before the user previews and explicitly approves the change locally.**
-  - **Never run `gh pr merge`, `gh pr ready`, `gh workflow run`, or any equivalent API call — even when checks are green.** Only the user merges PRs, marks them ready, and triggers deploys on GitHub. `"approved"` means commit, push, and open or update a Draft PR — nothing more.
+  - **Never run `gh pr merge`, `gh pr ready`, `gh workflow run`, or any equivalent API call unless the user explicitly instructs you to do so for that specific PR.** `"approved"` alone means commit, push, and open or update a Draft PR — nothing more.
   - For UI/plugin changes: build & install locally (`bash scripts/install.sh --archive dist/pipegravity.zip`) so the user can inspect it in the Side Pane first.
   - For copy/docs/config changes: show the exact rendered text/diff in chat and wait for explicit approval before creating a PR or tagging a release.
 - **Verification & Local Plugin Sync:**
