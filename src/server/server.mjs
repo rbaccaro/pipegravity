@@ -495,6 +495,14 @@ function hasWorkspaceOverrides(ws) {
   return Boolean(ov && Object.keys(ov).length > 0);
 }
 
+function setWorkspaceOverrides(ws, nextOverrides) {
+  const pState = getProjectState(ws);
+  pState.overrides = nextOverrides && typeof nextOverrides === 'object' ? nextOverrides : {};
+  persistProjectState(ws, pState);
+  savePersistedState(persistedState);
+  return pState.overrides;
+}
+
 function getWorkspaceAutoHeal(ws) {
   return Boolean(getProjectState(ws).autoHeal);
 }
