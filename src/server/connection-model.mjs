@@ -834,6 +834,9 @@ export function parseGhFailedRunLog(rawLog) {
  *   workflowName?: string,
  *   runId?: string | number,
  *   runUrl?: string,
+ *   branch?: string,
+ *   prNumber?: string | number,
+ *   commitSha?: string,
  *   jobName?: string,
  *   stepName?: string,
  *   errorLines?: string[],
@@ -847,6 +850,9 @@ export function buildWorkflowFixInChatPrompt({
   workflowName = 'workflow',
   runId = '',
   runUrl = '',
+  branch = '',
+  prNumber = '',
+  commitSha = '',
   jobName = '',
   stepName = '',
   errorLines = [],
@@ -856,9 +862,13 @@ export function buildWorkflowFixInChatPrompt({
 } = {}) {
   const cleanId = String(runId || '').trim();
   const cleanUrl = String(runUrl || '').trim();
+  const cleanSha = String(commitSha || '').trim();
   const headerLines = [
     `GitHub Actions run failed — please fix the root cause and re-trigger.`,
     `- **Workflow:** ${workflowName || 'workflow'}`,
+    ...(branch ? [`- **Branch:** \`${branch}\``] : []),
+    ...(prNumber ? [`- **PR:** #${String(prNumber).replace(/^#/, '')}`] : []),
+    ...(cleanSha ? [`- **Commit:** \`${cleanSha.slice(0, 7)}\``] : []),
     ...(cleanId ? [`- **Run ID:** \`${cleanId}\``] : []),
     ...(cleanUrl ? [`- **Run URL:** ${cleanUrl}`] : []),
     ...(jobName ? [`- **Job:** ${jobName}`] : []),
@@ -879,16 +889,16 @@ export function buildWorkflowFixInChatPrompt({
     ? `\`gh run rerun ${cleanId} --failed\``
     : `\`gh workflow run ${workflowName || '<workflow>'}\``;
   const checkInstruction = fastCheck
-    ? `Run \`${fastCheck}\` after code edits`
-    : 'Run the repo’s configured fast check after code edits';
+    ? `Run \`${fastCheck}\` locally after code edits`
+    : 'Run the repo’s configured fast check locally after code edits';
 
   return `${headerLines.join('\n')}${errBlock}${secretNotice}
 
 ### Required Steps
 1. Read and follow \`AGENTS.md\` and matching \`.agents/skills/*/SKILL.md\` before editing.
-2. Fix the root cause. **NEVER read, print, or ask for secret values in chat** — if a secret is missing, stop and link the user to GitHub Settings → Secrets and variables → Actions.
-3. ${checkInstruction}, commit and push to the branch (if code changed), and **re-trigger the failed workflow/job** (${rerunCmd} once prerequisites exist).
-4. **STOP and ask for explicit owner approval** before modifying security approvals, hash-pinned baselines, RLS policies, coverage thresholds, or lint/TS rules.`;
+2. Fix the root cause cleanly. **NEVER read, print, or ask for secret values in chat** — if a secret is missing, stop and link the user to GitHub Settings → Secrets and variables → Actions.
+3. ${checkInstruction}, show the exact diff before pushing, and **re-run only failed jobs** once approved (${rerunCmd}).
+4. **STOP and ask for explicit owner approval** before modifying security approvals, hash-pinned baselines, RLS policies, coverage thresholds, lint/TS rules, or Production.`;
 }
 
 /**
@@ -898,6 +908,7 @@ export function buildWorkflowFixInChatPrompt({
  *   stageRun?: { status?: string, conclusion?: string } | null,
  *   prodRun?: { status?: string, conclusion?: string } | null,
  *   ci?: { pending?: number } | null,
+ *   releaseState?: { activeGlobalRun?: { target?: string } | null, steps?: { target_ci?: { status?: string }, deploy_stage?: { badge?: string } } } | null,
  * } | null | undefined} status
  * @returns {boolean}
  */
@@ -910,6 +921,9 @@ export function shouldAutoPollCiRun(status) {
   if (isActive(status.stageRun?.status)) return true;
   if (isActive(status.prodRun?.status)) return true;
   if (Number(status.ci?.pending || 0) > 0) return true;
+  if (status.releaseState?.activeGlobalRun?.target === 'ci') return true;
+  if (status.releaseState?.steps?.target_ci?.status === 'running') return true;
+  if (status.releaseState?.steps?.deploy_stage?.badge === 'Waiting for CI') return true;
   return false;
 }
 

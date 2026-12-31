@@ -255,6 +255,31 @@ export function formatDeployRunHeaderLabel(environment, wfFile = '', runId = '')
 }
 
 /**
+ * Plain-English "Next Step" hint for any pipeline step card (single SOT).
+ * @param {Pick<ReleaseStepState, 'status' | 'badge' | 'primaryCta' | 'reason'> | null | undefined} step
+ * @returns {string}
+ */
+export function getStepNextStepHint(step) {
+  if (!step) return '';
+  if (step.status === 'up_to_date') {
+    return 'Everything here matches the latest release. No action needed.';
+  }
+  if (step.status === 'running') {
+    return 'Deployment is running on GitHub Actions. Keep working — status updates automatically.';
+  }
+  if (step.status === 'waiting' && step.badge === 'Waiting for CI') {
+    return 'GitHub Actions is still checking this commit. The button unlocks automatically when checks pass.';
+  }
+  if (step.status === 'failed') {
+    return "Click 'Fix in chat' to pull the logs and repair it.";
+  }
+  if (step.status === 'idle' && step.badge === 'Update available') {
+    return `New verified changes are ready to deploy. Click ${step.primaryCta || 'Deploy'} when ready.`;
+  }
+  return String(step.reason || '').trim();
+}
+
+/**
  * Determines the contributor's effective PipeGravity role strictly from real
  * GitHub and cloud credentials — zero extra config required.
  *
@@ -743,13 +768,13 @@ export function computeReleasePipelineState(input = {}) {
       return {
         id: 'deploy_stage',
         label: 'Deploy to Staging',
-        status: ciStatus === 'failure' ? 'blocked' : 'waiting',
+        status: ciStatus === 'failure' || ciStatus === 'cancelled' ? 'blocked' : 'waiting',
         badge: 'Locked',
         enabled: false,
         primaryCta: 'Deploy',
         reason:
-          ciStatus === 'failure'
-            ? `CI failed on ${baseBranch}${targetShort ? `@${targetShort}` : ''} — fix before deploying.`
+          ciStatus === 'failure' || ciStatus === 'cancelled'
+            ? `Fix failing CI on ${baseBranch} first`
             : ciStatus === 'missing'
               ? `No CI run reported for ${baseBranch}${targetShort ? `@${targetShort}` : ''}.`
               : `Waiting for green CI on ${baseBranch}${targetShort ? `@${targetShort}` : ''}.`,

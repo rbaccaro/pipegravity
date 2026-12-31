@@ -366,7 +366,7 @@ let ciStatusCache: {
     canReview?: boolean;
     nextAction?: { id: string; label: string; reason: string; blocked: boolean };
     steps: {
-      deploy_stage?: { status: string; badge: string; enabled: boolean; primaryCta: string; secondaryCta?: string; reason: string; imageDigest?: string };
+      deploy_stage?: { status: string; badge: string; enabled: boolean; primaryCta: string; secondaryCta?: string; reason: string; imageDigest?: string; runUrl?: string };
       deploy_prod?: { status: string; badge: string; enabled: boolean; primaryCta: string; secondaryCta?: string; reason: string; imageDigest?: string };
       rollback_prod?: { status: string; badge: string; enabled: boolean; primaryCta: string; secondaryCta?: string; reason: string };
     };
@@ -3036,7 +3036,7 @@ function renderPublishPopover() {
                         <button id="btn-ci-deploy-stage" class="pg-pub-stage-run-btn" type="button" ${stageUpToDate || stageDisabled ? 'disabled' : ''} title="${escapeHtml(rsStage?.reason || stageBtnState?.reason || `Dispatch ${deployRows.stageRow.workflowFile}`)}">${ICONS.play}<span>${escapeHtml(stageRunning ? 'Deploying…' : stageUpToDate ? 'Up to Date' : 'Deploy')}</span></button>
                       </summary>
                       <div style="display:flex;flex-direction:column;gap:4px;padding:6px 4px 2px;border-top:1px solid var(--pg-border);margin-top:4px;">
-                        ${rsStage?.reason || stageBtnState?.reason ? `<div class="pg-subtitle" style="font-size:10px;${stageFailed ? 'color:var(--pg-danger);' : ''}">${escapeHtml(rsStage?.reason || stageBtnState?.reason || '')}</div>` : ''}
+                        ${rsStage?.reason || stageBtnState?.reason ? `<div class="pg-subtitle" style="font-size:10px;${stageFailed ? 'color:var(--pg-danger);' : ''}">${escapeHtml(rsStage?.reason || stageBtnState?.reason || '')}${rsStage?.badge === 'Waiting for CI' && rsStage?.runUrl ? ` <button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(rsStage.runUrl)}">Live CI ↗</button>` : ''}</div>` : ''}
                         ${renderRunMetaStrip(
                           stageFooterRun,
                           deployRows.stageRow.workflowFile,
