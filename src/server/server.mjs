@@ -4312,9 +4312,10 @@ async function handleToolCall(name, args = {}) {
         structuredContent: { ok: false, error: built.error },
       };
     }
-    const cloudEnv = buildChildEnv(buildWorkspaceCloudEnv(stack.cloud || {}));
+    const cloudEnv = buildChildEnv(buildCloudStepEnv(stack.cloud || {}));
+    const gcloudBin = String(process.env.PIPEGRAVITY_GCLOUD_BIN || 'gcloud').trim() || 'gcloud';
     try {
-      execFileSync('gcloud', built.args, {
+      execFileSync(gcloudBin, built.args, {
         cwd: ws,
         env: cloudEnv,
         encoding: 'utf8',
