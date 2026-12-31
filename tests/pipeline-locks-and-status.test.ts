@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import {
   aggregatePaginatedCheckRuns,
   buildActiveProcessList,
+  classifyMissingRequiredCheckError,
+  parseDbPermissionDeniedError,
   parseGhFailedRunLog,
   resolvePrMergeStatusPill,
   resolveStagingLockState,
@@ -30,7 +32,8 @@ describe('Strict pipeline locks, status pills, pending-process guard & paginatio
       ],
     });
     expect(running.locked).toBe(true);
-    expect(running.reason).toBe('Waiting for main CI (2/4 done, 2 running)…');
+    expect(running.reason).toBe('Waiting for CI on main (2/4 checks passed · running: tests, build)');
+    expect(running.runningCheckNames).toEqual(['tests', 'build']);
 
     const failed = resolveStagingLockState({
       baseBranch: 'main',
@@ -148,5 +151,53 @@ describe('Strict pipeline locks, status pills, pending-process guard & paginatio
     );
     expect(parsed.warnings).toEqual(['Optional smoke check skipped']);
     expect(parsed.errorLines).toEqual(['ERROR: Build failed']);
+  });
+
+  it('classifies Required check missing as waiting_for_ci while CI is running, and missing_ci_check otherwise', () => {
+    const waiting = classifyMissingRequiredCheckError(
+      "ERROR: Required check 'Verify Core' is missing on main.",
+      {
+        baseBranch: 'main',
+        headSha: '7572b639aaaa',
+        activeCiRun: { status: 'in_progress', url: 'https://github.com/acme/demo/actions/runs/42' },
+      },
+    );
+    expect(waiting.matched).toBe(true);
+    expect(waiting.classification).toBe('waiting_for_ci');
+    expect(waiting.title).toBe('Waiting for CI — not a code error');
+    expect(waiting.runUrl).toBe('https://github.com/acme/demo/actions/runs/42');
+    expect(waiting.actionLabel).toBe('Open CI Run');
+
+    const missing = classifyMissingRequiredCheckError(
+      "ERROR: Required check 'Verify Core' is missing on main.",
+      { baseBranch: 'main', headSha: '7572b639aaaa', activeCiRun: null },
+    );
+    expect(missing.matched).toBe(true);
+    expect(missing.classification).toBe('missing_ci_check');
+    expect(missing.message).toContain("No CI run produced 'Verify Core'");
+
+    const other = classifyMissingRequiredCheckError('ERROR: Out of memory');
+    expect(other.matched).toBe(false);
+    expect(other.classification).toBe('other');
+  });
+
+  it('detects PostgreSQL 42501 permission denied errors for inline Fix DB Grant card', () => {
+    const tableErr = parseDbPermissionDeniedError('error: permission denied for table schema_patches');
+    expect(tableErr).toEqual({
+      matched: true,
+      kind: 'table',
+      target: 'schema_patches',
+      code: '42501',
+    });
+
+    const schemaErr = parseDbPermissionDeniedError('\x1b[31mERROR: permission denied for schema public\x1b[0m');
+    expect(schemaErr).toEqual({
+      matched: true,
+      kind: 'schema',
+      target: 'public',
+      code: '42501',
+    });
+
+    expect(parseDbPermissionDeniedError('ERROR: connection refused').matched).toBe(false);
   });
 });

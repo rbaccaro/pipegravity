@@ -96,9 +96,16 @@ export function detectWorkspaceCiStack(workspaceDir) {
     const commands = {
       install: installCmd,
       lint: pick(['lint', 'check:lint']),
+      format: pick(['format:check', 'check:format']),
       types: pick(['typecheck', 'check-types', 'types']),
       test: pick(['test', 'test:unit']),
+      coverage: pick(['test:coverage', 'coverage']),
       build: pick(['build']),
+      bundle: pick(['check:bundle', 'bundle:check', 'size']),
+      deadCode: pick(['check:dead-code', 'knip', 'dead-code']),
+      sast: pick(['check:sast', 'sast', 'semgrep']),
+      i18n: pick(['check:i18n', 'i18n:check', 'i18n:parity', 'check:locales', 'lint:i18n']),
+      db: pick(['db:test', 'db:check', 'test:db']),
       e2e: pick(['test:e2e', 'e2e', 'check:smoke']),
       audit: pm === 'npm' ? 'npm audit --audit-level=high || true' : pm === 'pnpm' ? 'pnpm audit --audit-level=high || true' : '',
     };
@@ -126,9 +133,16 @@ export function detectWorkspaceCiStack(workspaceDir) {
       commands: {
         install: installCmd,
         lint: hasRuff ? 'ruff check .' : '',
+        format: hasRuff ? 'ruff format --check .' : '',
         types: hasMypy ? 'mypy .' : '',
         test: hasPytest ? 'pytest' : '',
+        coverage: hasPytest ? 'pytest --cov' : '',
         build: exists(ws, 'pyproject.toml') ? 'python -m compileall -q .' : '',
+        bundle: '',
+        deadCode: '',
+        sast: exists(ws, '.semgrep') ? 'pip install semgrep && semgrep scan --config .semgrep --error .' : '',
+        i18n: '',
+        db: '',
         e2e: '',
         audit: 'pip install pip-audit && pip-audit || true',
       },
@@ -144,9 +158,16 @@ export function detectWorkspaceCiStack(workspaceDir) {
       commands: {
         install: 'go mod download',
         lint: 'go vet ./...',
+        format: 'test -z "$(gofmt -l .)"',
         types: '',
         test: 'go test ./...',
+        coverage: 'go test -cover ./...',
         build: 'go build ./...',
+        bundle: '',
+        deadCode: '',
+        sast: '',
+        i18n: '',
+        db: '',
         e2e: '',
         audit: '',
       },
@@ -162,9 +183,16 @@ export function detectWorkspaceCiStack(workspaceDir) {
       commands: {
         install: 'cargo fetch',
         lint: 'cargo clippy -- -D warnings',
+        format: 'cargo fmt --check',
         types: '',
         test: 'cargo test',
+        coverage: '',
         build: 'cargo build',
+        bundle: '',
+        deadCode: '',
+        sast: '',
+        i18n: '',
+        db: '',
         e2e: '',
         audit: 'command -v cargo-audit >/dev/null 2>&1 && cargo audit || echo "cargo-audit not installed"',
       },
@@ -193,6 +221,40 @@ function buildSecretScanStep() {
     '            echo "::error::Potential secret pattern detected in tracked files."',
     '            exit 1',
     '          fi',
+  ].join('\n');
+}
+
+function buildI18nParityStep() {
+  return [
+    '      - name: Localization / i18n key parity',
+    '        run: |',
+    '          node -e \'',
+    '          const fs = require("node:fs");',
+    '          const path = require("node:path");',
+    '          const dirs = ["locales", "src/locales", "src/i18n", "public/locales", "i18n", "messages"];',
+    '          const flatten = (obj, prefix = "") => Object.entries(obj || {}).flatMap(([k, v]) => {',
+    '            const key = prefix ? `${prefix}.${k}` : k;',
+    '            return v && typeof v === "object" && !Array.isArray(v) ? flatten(v, key) : [key];',
+    '          });',
+    '          let found = 0, failed = 0;',
+    '          for (const d of dirs) {',
+    '            if (!fs.existsSync(d) || !fs.statSync(d).isDirectory()) continue;',
+    '            const files = fs.readdirSync(d).filter((f) => f.endsWith(".json")).sort();',
+    '            if (files.length < 2) continue;',
+    '            found++;',
+    '            const sets = files.map((f) => [f, new Set(flatten(JSON.parse(fs.readFileSync(path.join(d, f), "utf8"))))]);',
+    '            const union = new Set(sets.flatMap(([, s]) => [...s]));',
+    '            for (const [f, s] of sets) {',
+    '              const missing = [...union].filter((k) => !s.has(k));',
+    '              if (missing.length) {',
+    '                console.error(`::error::Missing ${missing.length} i18n key(s) in ${d}/${f}: ${missing.slice(0, 10).join(", ")}`);',
+    '                failed = 1;',
+    '              }',
+    '            }',
+    '          }',
+    '          if (!found) console.log("::notice::No locale JSON directory with 2+ files found — skipping i18n parity check.");',
+    '          process.exit(failed);',
+    '          \'',
   ].join('\n');
 }
 
@@ -239,6 +301,7 @@ function buildSetupSteps(stackInfo) {
  *   strategy?: 'keep_existing' | 'basic' | 'standard' | 'strict',
  *   baseBranch?: string,
  *   addons?: { secretScan?: boolean, depAudit?: boolean },
+ *   selectedChecks?: string[] | null,
  * }} opts
  */
 export function buildPipegravityCiWorkflow({
@@ -246,11 +309,16 @@ export function buildPipegravityCiWorkflow({
   strategy = 'keep_existing',
   baseBranch = 'main',
   addons = {},
+  selectedChecks = null,
 }) {
+  const hasExplicitChecks = Array.isArray(selectedChecks);
+  const pickedSet = hasExplicitChecks
+    ? new Set(selectedChecks.map((c) => String(c || '').trim()).filter(Boolean))
+    : null;
   const safeStrategy = VALID_STRATEGIES.has(strategy) ? strategy : 'keep_existing';
   const safeBase = String(baseBranch || 'main').trim() || 'main';
 
-  if (safeStrategy === 'keep_existing') {
+  if (!hasExplicitChecks && safeStrategy === 'keep_existing') {
     return {
       ok: true,
       skipped: true,
@@ -259,6 +327,17 @@ export function buildPipegravityCiWorkflow({
       yaml: '',
       jobs: [],
       message: 'Keeping existing repository CI workflows.',
+    };
+  }
+  if (hasExplicitChecks && pickedSet && pickedSet.size === 0) {
+    return {
+      ok: true,
+      skipped: true,
+      strategy: 'keep_existing',
+      stack: stackInfo?.stack || 'unsupported',
+      yaml: '',
+      jobs: [],
+      message: 'No checks selected — keeping existing repository CI workflows.',
     };
   }
 
@@ -282,35 +361,86 @@ export function buildPipegravityCiWorkflow({
   if (cmds.install) {
     steps.push(`      - name: Install dependencies\n        run: ${cmds.install}`);
   }
-  // basic: lint, types, unit tests
-  if (cmds.lint) {
-    steps.push(`      - name: Lint\n        run: ${cmds.lint}`);
-  }
-  if (cmds.types) {
-    steps.push(`      - name: Type check\n        run: ${cmds.types}`);
-  }
-  if (cmds.test) {
-    steps.push(`      - name: Unit tests\n        run: ${cmds.test}`);
-  }
-
+  const want = (id, fallback) => (pickedSet ? pickedSet.has(id) : fallback);
   const includeStandard = safeStrategy === 'standard' || safeStrategy === 'strict';
   const includeStrict = safeStrategy === 'strict';
-  const includeSecretScan = includeStandard || Boolean(addons.secretScan);
-  const includeDepAudit = includeStrict || Boolean(addons.depAudit);
 
-  // standard: + build, secret scan
-  if (includeStandard && cmds.build) {
+  if (want('lint', true) && cmds.lint) {
+    steps.push(`      - name: Lint\n        run: ${cmds.lint}`);
+  }
+  if (want('format', false)) {
+    steps.push(
+      cmds.format
+        ? `      - name: Code format check\n        run: ${cmds.format}`
+        : '      - name: Code format check\n        run: echo "::notice::No format check script detected — skipping."',
+    );
+  }
+  if (want('typecheck', true) && cmds.types) {
+    steps.push(`      - name: Type check\n        run: ${cmds.types}`);
+  }
+  if (want('test', true) && cmds.test) {
+    steps.push(`      - name: Unit tests\n        run: ${cmds.test}`);
+  }
+  if (want('coverage', false)) {
+    steps.push(
+      cmds.coverage
+        ? `      - name: Test coverage\n        run: ${cmds.coverage}`
+        : '      - name: Test coverage\n        run: echo "::notice::No coverage script detected — skipping."',
+    );
+  }
+  if (want('build', includeStandard) && cmds.build) {
     steps.push(`      - name: Build\n        run: ${cmds.build}`);
   }
-  if (includeSecretScan) {
+  if (want('bundle', false)) {
+    steps.push(
+      cmds.bundle
+        ? `      - name: Bundle size budget\n        run: ${cmds.bundle}`
+        : '      - name: Bundle size budget\n        run: echo "::notice::No bundle budget script detected — skipping."',
+    );
+  }
+  if (want('dead_code', false)) {
+    steps.push(
+      cmds.deadCode
+        ? `      - name: Dead code / unused deps\n        run: ${cmds.deadCode}`
+        : '      - name: Dead code / unused deps\n        run: echo "::notice::No dead-code script detected — skipping."',
+    );
+  }
+  if (want('secret_scan', includeStandard || Boolean(addons.secretScan))) {
     steps.push(buildSecretScanStep());
   }
-
-  // strict: + browser smoke test, dependency audit
-  if (includeStrict && cmds.e2e) {
+  if (want('sast', false)) {
+    steps.push(
+      cmds.sast
+        ? `      - name: Static security scan (SAST)\n        run: ${cmds.sast}`
+        : [
+            '      - name: Static security scan (SAST)',
+            '        run: |',
+            '          if [ -d ".semgrep" ] && command -v python3 >/dev/null 2>&1; then',
+            '            python3 -m pip install --disable-pip-version-check semgrep && semgrep scan --config .semgrep --error .',
+            '          else',
+            '            echo "::notice::No .semgrep config or SAST script detected — skipping."',
+            '          fi',
+          ].join('\n'),
+    );
+  }
+  if (want('i18n', false)) {
+    steps.push(
+      cmds.i18n
+        ? `      - name: Localization / i18n key parity\n        run: ${cmds.i18n}`
+        : buildI18nParityStep(),
+    );
+  }
+  if (want('db', false)) {
+    steps.push(
+      cmds.db
+        ? `      - name: Database schema & tests\n        run: ${cmds.db}`
+        : '      - name: Database schema & tests\n        run: echo "::notice::No database check script detected — skipping."',
+    );
+  }
+  if (want('smoke', includeStrict) && cmds.e2e) {
     steps.push(`      - name: Smoke / E2E tests\n        run: ${cmds.e2e}`);
   }
-  if (includeDepAudit && cmds.audit) {
+  if (want('audit', includeStrict || Boolean(addons.depAudit)) && cmds.audit) {
     steps.push(`      - name: Dependency audit\n        run: ${cmds.audit}`);
   }
 
@@ -377,14 +507,15 @@ export function buildPipegravityCiWorkflow({
  *   baseBranch?: string,
  *   addons?: { secretScan?: boolean, depAudit?: boolean },
  *   overwrite?: boolean,
+ *   selectedChecks?: string[] | null,
  * }} opts
  */
 export function writePipegravityCiWorkflow(
   workspaceDir,
-  { strategy = 'keep_existing', baseBranch = 'main', addons = {}, overwrite = false } = {},
+  { strategy = 'keep_existing', baseBranch = 'main', addons = {}, overwrite = false, selectedChecks = null } = {},
 ) {
   const stackInfo = detectWorkspaceCiStack(workspaceDir);
-  const built = buildPipegravityCiWorkflow({ stackInfo, strategy, baseBranch, addons });
+  const built = buildPipegravityCiWorkflow({ stackInfo, strategy, baseBranch, addons, selectedChecks });
   if (built.skipped) {
     return { ...built, status: 'skipped', path: PIPEGRAVITY_CI_REL_PATH };
   }
@@ -410,9 +541,17 @@ export function writePipegravityCiWorkflow(
 
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   fs.writeFileSync(targetPath, built.yaml, 'utf8');
+  const duplicateWorkflows = ['ci.yml', 'ci.yaml']
+    .filter((f) => exists(workspaceDir, `.github/workflows/${f}`))
+    .map((f) => `.github/workflows/${f}`);
+  const dupNote = duplicateWorkflows.length
+    ? ` Note: ${duplicateWorkflows.join(', ')} also exists — both will run on PRs/pushes until you remove or merge the older workflow.`
+    : '';
   return {
     ...built,
     status: 'written',
     path: PIPEGRAVITY_CI_REL_PATH,
+    duplicateWorkflows,
+    message: `${built.message}${dupNote}`,
   };
 }

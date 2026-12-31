@@ -9,7 +9,9 @@ import {
   buildCloudRunUpdateEnvArgs,
   isGcloudReauthError,
   isSecretLikeEnvName,
+  parseCloudRunServiceTrace,
   parseMissingCloudRunEnvVar,
+  suggestStageAndProdServices,
 } from '../src/server/connection-model.mjs';
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -237,5 +239,47 @@ describe('Google Cloud re-auth detection and non-secret env var fix guardrails',
       });
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('suggests Staging and Production pair generically from Cloud Run services', () => {
+    const pair = suggestStageAndProdServices([
+      { name: 'acme-api', region: 'us-west1', url: 'https://acme-api.run.app' },
+      { name: 'acme-api-stage', region: 'us-west1', url: 'https://acme-api-stage.run.app' },
+    ]);
+    expect(pair.hasSuggestion).toBe(true);
+    expect(pair.stage?.name).toBe('acme-api-stage');
+    expect(pair.prod?.name).toBe('acme-api');
+  });
+
+  it('traces non-secret Cloud Run dependencies and ignores secretKeyRef env entries', () => {
+    const trace = parseCloudRunServiceTrace({
+      metadata: { name: 'demo-stage', labels: { 'cloud.googleapis.com/location': 'us-west1' } },
+      status: { url: 'https://demo-stage.run.app' },
+      spec: {
+        template: {
+          metadata: {
+            annotations: { 'run.googleapis.com/cloudsql-instances': 'demo-proj:us-west1:demo-db' },
+          },
+          spec: {
+            serviceAccountName: 'runtime@demo-proj.iam.gserviceaccount.com',
+            containers: [
+              {
+                image: 'us-west1-docker.pkg.dev/demo-proj/app/web:1f6d52c6',
+                env: [
+                  { name: 'PGDATABASE', value: 'demo_stage_db' },
+                  { name: 'API_KEY', valueFrom: { secretKeyRef: { name: 'api-key', key: 'latest' } } },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    });
+    expect(trace.ok).toBe(true);
+    expect(trace.service).toBe('demo-stage');
+    expect(trace.cloudSqlInstances).toEqual(['demo-proj:us-west1:demo-db']);
+    expect(trace.databaseName).toBe('demo_stage_db');
+    expect(trace.runtimeServiceAccount).toBe('runtime@demo-proj.iam.gserviceaccount.com');
+    expect(trace.imageTag).toBe('1f6d52c6');
   });
 });

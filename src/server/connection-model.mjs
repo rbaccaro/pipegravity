@@ -251,6 +251,7 @@ export function evaluatePreflightOutcome(res) {
  *   gates?: { fullVerify?: string, fastCheck?: string, e2eTest?: string, deployStage?: string, deployStageFast?: string, stageE2e?: string, deployProd?: string, rollbackProd?: string },
  *   steps?: Record<string, { status?: string } | undefined>,
  *   gateResult?: { stage?: { allowed: boolean, reason: string }, prod?: { allowed: boolean, reason: string } } | null,
+ *   releaseState?: { steps?: { deploy_prod?: { enabled?: boolean, reason?: string } } } | null,
  * }} input
  */
 export function resolveDeployRows({
@@ -259,6 +260,7 @@ export function resolveDeployRows({
   gates = {},
   steps = {},
   gateResult = null,
+  releaseState = null,
 } = {}) {
   const cleanStageWf = String(stageWf || '').trim();
   const cleanProdWf = String(prodWf || '').trim();
@@ -286,10 +288,14 @@ export function resolveDeployRows({
         }
       : null;
 
-  // Previous Production lock (minus githubGate): require configured checks/stage/stage_e2e to pass
+  // SOT: when remote releaseState is available, NEVER lock Production behind a local
+  // `full_verify` / `fast_check` laptop run — promote strictly on remote verified state.
+  const rsProd = releaseState?.steps?.deploy_prod;
   const checksStep = gates.fullVerify ? 'full_verify' : gates.fastCheck ? 'fast_check' : '';
   let productionLockedReason = '';
-  if (checksStep && steps[checksStep]?.status !== 'passed') {
+  if (rsProd && typeof rsProd.enabled === 'boolean') {
+    productionLockedReason = rsProd.enabled ? '' : String(rsProd.reason || 'Production promotion is currently locked.');
+  } else if (checksStep && steps[checksStep]?.status !== 'passed') {
     productionLockedReason = `Pass ${checksStep === 'full_verify' ? 'Verify & Build' : 'Fast Check'} first`;
   } else if (gates.e2eTest && steps.e2e_test?.status !== 'passed') {
     productionLockedReason = 'Pass Playwright E2E first';
@@ -627,6 +633,87 @@ export function stripLogAnsi(text) {
     .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')
     .replace(/\^\[\[[0-9;?]*[A-Za-z]/g, '')
     .replace(/\r/g, '');
+}
+
+/**
+ * Detects PostgreSQL permission-denied errors (`42501`) in deploy logs so PipeGravity
+ * can show a clear inline card and a least-privilege "Fix DB Grant in Chat" prompt
+ * (100% project-agnostic — no hardcoded DBs, roles, or tables).
+ *
+ * @param {string} errorText
+ * @returns {{ matched: boolean, kind: string, target: string, code: string }}
+ */
+export function parseDbPermissionDeniedError(errorText) {
+  const clean = stripLogAnsi(String(errorText || ''));
+  const m = clean.match(/permission denied for\s+(table|schema|relation|sequence|database|function)\s+["'`]?([a-zA-Z0-9_.-]+)["'`]?/i);
+  if (!m) {
+    return { matched: false, kind: '', target: '', code: '' };
+  }
+  return {
+    matched: true,
+    kind: m[1].toLowerCase(),
+    target: m[2],
+    code: '42501',
+  };
+}
+
+/**
+ * Classifies `Required check '<name>' is missing` / `not found` / `still pending` deploy
+ * errors so PipeGravity shows "Waiting for CI — not a code error" instead of a generic
+ * failure when CI on the same commit is still queued or running.
+ *
+ * @param {string} errorText
+ * @param {{
+ *   baseBranch?: string,
+ *   headSha?: string,
+ *   activeCiRun?: { status?: string, url?: string, databaseId?: number | string } | null,
+ * }} [ctx]
+ */
+export function classifyMissingRequiredCheckError(errorText, ctx = {}) {
+  const clean = stripLogAnsi(String(errorText || ''));
+  const m = clean.match(
+    /Required\s+check\s+['"`]?([^'"`\n]+?)['"`]?\s+(?:is\s+missing|was\s+not\s+found|not\s+found|is\s+still\s+pending|still\s+pending)/i,
+  );
+  if (!m || !m[1]) {
+    return {
+      matched: false,
+      classification: /** @type {'other'} */ ('other'),
+      checkName: '',
+      title: '',
+      message: '',
+      actionLabel: '',
+      runUrl: '',
+    };
+  }
+  const checkName = m[1].trim();
+  const branch = String(ctx.baseBranch || 'main').trim() || 'main';
+  const shortSha = String(ctx.headSha || '').trim().slice(0, 8);
+  const shaNote = shortSha ? ` (${shortSha})` : '';
+  const activeSt = String(ctx.activeCiRun?.status || '').toLowerCase();
+  const ciStillRunning = Boolean(
+    ctx.activeCiRun &&
+      (activeSt === 'queued' || activeSt === 'in_progress' || activeSt === 'waiting' || activeSt === 'pending'),
+  );
+  if (ciStillRunning) {
+    return {
+      matched: true,
+      classification: /** @type {'waiting_for_ci'} */ ('waiting_for_ci'),
+      checkName,
+      title: 'Waiting for CI — not a code error',
+      message: `Check '${checkName}' hasn't finished yet on ${branch}${shaNote}. Wait for the active CI run to pass, then deploy.`,
+      actionLabel: 'Open CI Run',
+      runUrl: String(ctx.activeCiRun?.url || '').trim(),
+    };
+  }
+  return {
+    matched: true,
+    classification: /** @type {'missing_ci_check'} */ ('missing_ci_check'),
+    checkName,
+    title: `Required check missing on ${branch}`,
+    message: `No CI run produced '${checkName}' for this commit${shaNote}. Check the workflow trigger or branch-protection check name mismatch.`,
+    actionLabel: 'Open CI Workflows',
+    runUrl: String(ctx.activeCiRun?.url || '').trim(),
+  };
 }
 
 /**
@@ -979,6 +1066,454 @@ export function extractGhActionsRunId(logText) {
 }
 
 /**
+ * Finds an already queued or running GitHub Actions workflow run so PipeGravity
+ * never double-dispatches a duplicate deploy while one is still active.
+ *
+ * @param {Array<{ databaseId?: number | string, status?: string, url?: string }> | null | undefined} runs
+ */
+export function findActiveWorkflowRun(runs) {
+  if (!Array.isArray(runs)) return null;
+  return (
+    runs.find((r) => {
+      const st = String(r?.status || '').toLowerCase();
+      return st === 'queued' || st === 'in_progress' || st === 'waiting' || st === 'pending';
+    }) || null
+  );
+}
+
+/**
+ * Extracts workflow filename and optional `--ref <branch>` from a `gh workflow run ...` command.
+ * Project-agnostic; returns empty fields if not a GitHub Actions dispatch command.
+ *
+ * @param {string} cmd
+ * @param {string} [fallbackRef]
+ * @returns {{ file: string, ref: string }}
+ */
+export function parseGhWorkflowRunCommand(cmd, fallbackRef = '') {
+  const s = String(cmd || '').trim();
+  const wfMatch = s.match(/\bgh\s+workflow\s+run\s+([^\s]+)/i);
+  if (!wfMatch || !wfMatch[1]) return { file: '', ref: '' };
+  const file = wfMatch[1].replace(/^["']|["']$/g, '').trim();
+  const refMatch = s.match(/(?:--ref|-r)(?:=|\s+)([^\s]+)/i);
+  const ref = (refMatch && refMatch[1] ? refMatch[1].replace(/^["']|["']$/g, '') : String(fallbackRef || '')).trim();
+  return { file, ref };
+}
+
+/**
+ * Resolves the deploy workflow file and branch dynamically from either `workflows.{stage,prod}`
+ * or the configured `gates.{deployStage,deployStageFast,deployProd}` command string.
+ *
+ * @param {{
+ *   baseBranch?: string,
+ *   workflows?: { stage?: { file?: string, ref?: string } | null, prod?: { file?: string, ref?: string } | null } | null,
+ *   gates?: { deployStage?: string, deployStageFast?: string, deployProd?: string },
+ * } | null | undefined} stack
+ * @param {'stage' | 'prod'} target
+ * @returns {{ file: string, ref: string, source: 'workflows' | 'gate' | 'none' }}
+ */
+export function resolveDeployWorkflowTarget(stack, target) {
+  const baseBranch = String(stack?.baseBranch || '').trim();
+  const wf = target === 'prod' ? stack?.workflows?.prod : stack?.workflows?.stage;
+  if (wf?.file) {
+    return {
+      file: String(wf.file).trim(),
+      ref: String(wf.ref || baseBranch).trim(),
+      source: 'workflows',
+    };
+  }
+  const gateCmd =
+    target === 'prod'
+      ? stack?.gates?.deployProd || ''
+      : stack?.gates?.deployStage || stack?.gates?.deployStageFast || '';
+  const parsed = parseGhWorkflowRunCommand(gateCmd, baseBranch);
+  if (parsed.file) {
+    return { file: parsed.file, ref: parsed.ref, source: 'gate' };
+  }
+  return { file: '', ref: '', source: 'none' };
+}
+
+/**
+ * Detects when Staging already uses keyless GitHub Actions (`gh workflow run <file>`)
+ * while Production still points to a legacy local script (which may fail without local
+ * `DATABASE_URL` / `PGHOST`). Returns a safe 1-click upgrade suggestion.
+ *
+ * @param {{
+ *   baseBranch?: string,
+ *   workflows?: { stage?: { file?: string, ref?: string } | null, prod?: { file?: string, ref?: string } | null } | null,
+ *   gates?: { deployStage?: string, deployStageFast?: string, deployProd?: string },
+ * } | null | undefined} stack
+ * @returns {{
+ *   needsUpgrade: boolean,
+ *   workflowFile: string,
+ *   ref: string,
+ *   currentProdCmd: string,
+ *   suggestedProdCmd: string,
+ *   reason: string,
+ * }}
+ */
+export function detectProdWifUpgradeOpportunity(stack) {
+  const stageTarget = resolveDeployWorkflowTarget(stack, 'stage');
+  const prodTarget = resolveDeployWorkflowTarget(stack, 'prod');
+  const currentProdCmd = String(stack?.gates?.deployProd || '').trim();
+  if (!stageTarget.file || prodTarget.file || !currentProdCmd) {
+    return {
+      needsUpgrade: false,
+      workflowFile: '',
+      ref: '',
+      currentProdCmd,
+      suggestedProdCmd: '',
+      reason: '',
+    };
+  }
+  const ref = stageTarget.ref || String(stack?.baseBranch || 'main').trim() || 'main';
+  const stageCmd = String(stack?.gates?.deployStage || stack?.gates?.deployStageFast || '');
+  // Preserve target flag style dynamically if Staging used `-f target=...`
+  const hasTargetFlag = /-f\s+target=[^\s]+/i.test(stageCmd);
+  const suggestedProdCmd = hasTargetFlag
+    ? `gh workflow run ${stageTarget.file} --ref ${ref} -f target=production`
+    : `gh workflow run ${stageTarget.file} --ref ${ref}`;
+  return {
+    needsUpgrade: true,
+    workflowFile: stageTarget.file,
+    ref,
+    currentProdCmd,
+    suggestedProdCmd,
+    reason: `Staging uses keyless GitHub Actions (${stageTarget.file}), while Production still points to a local script that may require local DB env vars.`,
+  };
+}
+
+/**
+ * Classifies all open PRs from `gh pr list --state open --json ...` into merge-ready,
+ * pending, failed, or blocked states — 100% project-agnostic.
+ *
+ * @param {Array<{
+ *   number?: number,
+ *   title?: string,
+ *   headRefName?: string,
+ *   baseRefName?: string,
+ *   headRefOid?: string,
+ *   isDraft?: boolean,
+ *   mergeable?: string,
+ *   mergeStateStatus?: string,
+ *   url?: string,
+ *   statusCheckRollup?: Array<{ status?: string, state?: string, conclusion?: string }>,
+ * }> | null | undefined} prs
+ */
+export function summarizeOpenPrs(prs) {
+  if (!Array.isArray(prs) || prs.length === 0) return [];
+  return prs
+    .filter((p) => p && p.number && p.url)
+    .map((p) => {
+      const rawChecks = Array.isArray(p.statusCheckRollup) ? p.statusCheckRollup : [];
+      // Deduplicate by check name so re-run / newer green checks supersede older failed runs
+      const latestByName = new Map();
+      for (const c of rawChecks) {
+        const key = String(c?.name || c?.context || '').trim() || `anon-${latestByName.size}`;
+        const prev = latestByName.get(key);
+        if (!prev) {
+          latestByName.set(key, c);
+          continue;
+        }
+        const prevTs = Date.parse(String(prev?.completedAt || prev?.startedAt || '')) || 0;
+        const curTs = Date.parse(String(c?.completedAt || c?.startedAt || '')) || 0;
+        if (curTs >= prevTs) {
+          latestByName.set(key, c);
+        }
+      }
+      const checks = Array.from(latestByName.values());
+      let passed = 0;
+      let failed = 0;
+      let pending = 0;
+      for (const c of checks) {
+        const conclusion = String(c?.conclusion || '').toUpperCase();
+        const status = String(c?.status || '').toUpperCase();
+        const st = String(c?.state || '').toUpperCase();
+        if (conclusion === 'SUCCESS' || conclusion === 'NEUTRAL' || conclusion === 'SKIPPED' || st === 'SUCCESS') {
+          passed += 1;
+        } else if (
+          conclusion === 'FAILURE' ||
+          conclusion === 'TIMED_OUT' ||
+          conclusion === 'CANCELLED' ||
+          conclusion === 'ACTION_REQUIRED' ||
+          st === 'FAILURE' ||
+          st === 'ERROR'
+        ) {
+          failed += 1;
+        } else if (status === 'QUEUED' || status === 'IN_PROGRESS' || status === 'PENDING' || st === 'PENDING' || !conclusion) {
+          pending += 1;
+        }
+      }
+      const total = checks.length;
+      const mergeable = String(p.mergeable || 'UNKNOWN').toUpperCase();
+      const mergeState = String(p.mergeStateStatus || '').toUpperCase();
+      /** @type {'ready' | 'pending' | 'failed' | 'blocked'} */
+      let state = 'pending';
+      let badge = 'Running';
+      let canMerge = false;
+      let needsUpdate = false;
+      let reason = '';
+      if (failed > 0) {
+        state = 'failed';
+        badge = 'Failed';
+        reason = `${failed} check(s) failing — fix before merging.`;
+      } else if (pending > 0) {
+        state = 'pending';
+        badge = 'Running';
+        reason = `Waiting for ${pending} check(s) to finish.`;
+      } else if (total === 0) {
+        state = 'pending';
+        badge = 'Waiting';
+        reason = 'No CI checks reported yet.';
+      } else if (mergeable === 'CONFLICTING') {
+        state = 'blocked';
+        badge = 'Conflicts';
+        reason = 'Merge conflicts must be resolved before merging.';
+      } else if (mergeState === 'BEHIND') {
+        state = 'blocked';
+        badge = 'Needs Update';
+        needsUpdate = true;
+        reason = `Branch is behind ${String(p.baseRefName || 'base').trim() || 'base'} — update branch before merging.`;
+      } else if (mergeable !== 'MERGEABLE') {
+        state = 'blocked';
+        badge = 'Blocked';
+        reason = `PR mergeable state is ${mergeable.toLowerCase()}.`;
+      } else {
+        state = 'ready';
+        badge = 'Ready to Merge';
+        canMerge = true;
+        reason = 'All checks passed and PR is mergeable.';
+      }
+      return {
+        number: Number(p.number),
+        title: String(p.title || `PR #${p.number}`).trim(),
+        headRefName: String(p.headRefName || '').trim(),
+        baseRefName: String(p.baseRefName || '').trim(),
+        headRefOid: String(p.headRefOid || '').trim(),
+        isDraft: Boolean(p.isDraft),
+        url: String(p.url || '').trim(),
+        mergeable,
+        mergeStateStatus: mergeState,
+        passed,
+        failed,
+        pending,
+        total,
+        state,
+        badge,
+        canMerge,
+        needsUpdate,
+        reason,
+      };
+    });
+}
+
+/**
+ * Builds safe argv for `gh pr update-branch <number>` (numeric IDs only).
+ * @param {string | number} prNumber
+ * @returns {{ ok: true, args: string[] } | { ok: false, error: string }}
+ */
+export function buildUpdatePrBranchArgs(prNumber) {
+  const clean = String(prNumber ?? '').trim().replace(/^#/, '');
+  if (!/^\d+$/.test(clean)) {
+    return { ok: false, error: 'Provide a numeric Pull Request number.' };
+  }
+  return { ok: true, args: ['pr', 'update-branch', clean] };
+}
+
+const DEFAULT_BOT_BRANCH_RE = /^(?:dependabot|renovate|github-actions|release-please|snyk|imgbot)(?:\/|-)/i;
+const PROTECTED_BRANCH_NAMES = new Set(['main', 'master', 'develop', 'production', 'staging']);
+
+/**
+ * Classifies merged local branches eligible for safe cleanup, strictly protecting
+ * the base branch, dirty current branch, unmerged branches, and bot-managed branches.
+ *
+ * @param {{
+ *   localBranches?: string[],
+ *   mergedBranches?: string[],
+ *   baseBranch?: string,
+ *   currentBranch?: string,
+ *   dirtyCount?: number,
+ * }} input
+ * @returns {{ cleanableBranches: string[], protectedSkipped: string[] }}
+ */
+export function classifyStaleMergedBranches({
+  localBranches = [],
+  mergedBranches = [],
+  baseBranch = 'main',
+  currentBranch = '',
+  dirtyCount = 0,
+} = {}) {
+  const base = String(baseBranch || 'main').trim();
+  const current = String(currentBranch || '').trim();
+  const mergedSet = new Set((mergedBranches || []).map((b) => String(b || '').trim()).filter(Boolean));
+  /** @type {string[]} */
+  const cleanableBranches = [];
+  /** @type {string[]} */
+  const protectedSkipped = [];
+  for (const raw of localBranches || []) {
+    const b = String(raw || '').trim();
+    if (!b || !mergedSet.has(b)) continue;
+    if (b === base || PROTECTED_BRANCH_NAMES.has(b.toLowerCase())) {
+      protectedSkipped.push(b);
+      continue;
+    }
+    if (b === current && Number(dirtyCount || 0) > 0) {
+      protectedSkipped.push(b);
+      continue;
+    }
+    if (DEFAULT_BOT_BRANCH_RE.test(b)) {
+      protectedSkipped.push(b);
+      continue;
+    }
+    cleanableBranches.push(b);
+  }
+  return { cleanableBranches, protectedSkipped };
+}
+
+/**
+ * Summarizes GitHub Actions `jobs` (and nested `steps`) into an active step label
+ * and safe, secret-free progress lines for the live Log screen.
+ *
+ * @param {Array<{ name?: string, status?: string, conclusion?: string, steps?: Array<{ name?: string, status?: string, conclusion?: string }> }> | null | undefined} jobs
+ * @returns {{ activeStepName: string, completedSteps: number, totalSteps: number, stepLines: string[] }}
+ */
+export function summarizeGhRunJobs(jobs) {
+  if (!Array.isArray(jobs) || jobs.length === 0) {
+    return { activeStepName: '', completedSteps: 0, totalSteps: 0, stepLines: [] };
+  }
+  let activeStepName = '';
+  let completedSteps = 0;
+  let totalSteps = 0;
+  /** @type {string[]} */
+  const stepLines = [];
+  for (const job of jobs) {
+    const jobName = String(job?.name || '').trim();
+    const jobStatus = String(job?.status || '').toLowerCase();
+    const steps = Array.isArray(job?.steps) ? job.steps : [];
+    if (steps.length > 0) {
+      for (const st of steps) {
+        const name = String(st?.name || '').trim();
+        if (!name) continue;
+        totalSteps += 1;
+        const status = String(st?.status || '').toLowerCase();
+        const conclusion = String(st?.conclusion || '').toLowerCase();
+        if (status === 'completed') {
+          completedSteps += 1;
+          const icon = conclusion === 'failure' || conclusion === 'cancelled' || conclusion === 'timed_out' ? '✕' : conclusion === 'skipped' ? '○' : '✓';
+          stepLines.push(`${icon} ${name}`);
+        } else if (status === 'in_progress') {
+          if (!activeStepName) activeStepName = name;
+          stepLines.push(`◌ ${name} (in_progress)`);
+        } else {
+          stepLines.push(`○ ${name} (pending)`);
+        }
+      }
+    } else if (jobName) {
+      totalSteps += 1;
+      const conclusion = String(job?.conclusion || '').toLowerCase();
+      if (jobStatus === 'completed') {
+        completedSteps += 1;
+        const icon = conclusion === 'failure' || conclusion === 'cancelled' || conclusion === 'timed_out' ? '✕' : '✓';
+        stepLines.push(`${icon} ${jobName}`);
+      } else if (jobStatus === 'in_progress' || jobStatus === 'queued' || jobStatus === 'waiting') {
+        if (!activeStepName) activeStepName = jobName;
+        stepLines.push(`◌ ${jobName} (${jobStatus})`);
+      } else {
+        stepLines.push(`○ ${jobName} (pending)`);
+      }
+    }
+    if (!activeStepName && (jobStatus === 'in_progress' || jobStatus === 'queued' || jobStatus === 'waiting') && jobName) {
+      activeStepName = jobName;
+    }
+  }
+  return { activeStepName, completedSteps, totalSteps, stepLines };
+}
+
+/**
+ * Formats the live deploy status pill text (`Deploying… (Run #123 · Build)`).
+ *
+ * @param {{ databaseId?: number | string, status?: string, activeStepName?: string } | null | undefined} run
+ * @returns {string}
+ */
+export function formatActiveDeployPillText(run) {
+  const id = String(run?.databaseId || '').trim();
+  const step = String(run?.activeStepName || '').trim();
+  if (id && step) return `Deploying… (Run #${id} · ${step})`;
+  if (id) return `Deploying… (Run #${id})`;
+  if (step) return `Deploying… (${step})`;
+  return 'Deploying…';
+}
+
+/**
+ * Builds safe argv for `gh run cancel <id>` (numeric IDs only).
+ *
+ * @param {string | number} runId
+ * @returns {{ ok: true, args: string[] } | { ok: false, error: string }}
+ */
+export function buildCancelWorkflowRunArgs(runId) {
+  const cleanId = String(runId ?? '').trim();
+  if (!/^\d+$/.test(cleanId)) {
+    return { ok: false, error: 'Provide a numeric GitHub Actions run ID.' };
+  }
+  return { ok: true, args: ['run', 'cancel', cleanId] };
+}
+
+/**
+ * Computes whether a GitHub Actions deploy run is active or completed, and maps it
+ * cleanly onto PipeGravity's step status (`running` | `passed` | `failed` | `cancelled`).
+ *
+ * @param {{ status?: string, conclusion?: string } | null | undefined} ghRun
+ * @returns {'running' | 'passed' | 'failed' | 'cancelled' | 'idle'}
+ */
+export function mapGhDeployRunStatus(ghRun) {
+  if (!ghRun || typeof ghRun !== 'object') return 'idle';
+  const st = String(ghRun.status || '').toLowerCase();
+  if (!st) return 'idle';
+  if (st !== 'completed') return 'running';
+  const conclusion = String(ghRun.conclusion || '').toLowerCase();
+  if (conclusion === 'success') return 'passed';
+  if (conclusion === 'cancelled') return 'cancelled';
+  return 'failed';
+}
+
+/**
+ * Detects whether a local-only branch's tip commit is a squash-merged copy of a PR
+ * already present on `baseBranch` (different SHA, identical subject or merged `(#N)`).
+ *
+ * @param {string} branchSubject
+ * @param {string[]} baseSubjects
+ * @param {Array<number | string>} [mergedPrNumbers]
+ * @returns {{ matched: boolean, reason: string, prNumber: string }}
+ */
+export function isSquashMergedBranchBySubject(branchSubject, baseSubjects = [], mergedPrNumbers = []) {
+  const subj = String(branchSubject || '').trim();
+  if (!subj) return { matched: false, reason: '', prNumber: '' };
+
+  const prMatch = subj.match(/\(#(\d+)\)\s*$/);
+  const prNum = prMatch ? prMatch[1] : '';
+  const mergedSet = new Set((mergedPrNumbers || []).map((n) => String(n || '').replace(/^#/, '').trim()).filter(Boolean));
+  if (prNum && mergedSet.has(prNum)) {
+    return {
+      matched: true,
+      reason: `PR #${prNum} is already merged into base branch`,
+      prNumber: prNum,
+    };
+  }
+
+  const normalized = subj.toLowerCase();
+  const baseList = Array.isArray(baseSubjects) ? baseSubjects : [];
+  if (baseList.some((b) => String(b || '').trim().toLowerCase() === normalized)) {
+    return {
+      matched: true,
+      reason: prNum
+        ? `Commit subject matches merged PR #${prNum} on base branch`
+        : 'Commit subject already exists on base branch',
+      prNumber: prNum,
+    };
+  }
+  return { matched: false, reason: '', prNumber: '' };
+}
+
+/**
  * Aggregates paginated GitHub `check-runs` API pages (from `--paginate --slurp`)
  * without requiring `jq` on the host machine.
  * @param {Array<{ check_runs?: Array<{ name?: string, status?: string, conclusion?: string | null, details_url?: string }> }>} pages
@@ -1069,12 +1604,16 @@ export function resolveStagingLockState({
   let done = 0;
   let running = 0;
   let failedCheck = null;
+  /** @type {string[]} */
+  const runningCheckNames = [];
 
   for (const r of list) {
     const st = String(r?.status || '').toLowerCase();
     const conc = String(r?.conclusion || '').toLowerCase();
     if (st && st !== 'completed') {
       running += 1;
+      const n = String(r?.name || '').trim();
+      if (n && runningCheckNames.length < 4) runningCheckNames.push(n);
     } else {
       done += 1;
       if (!failedCheck && badConclusions.has(conc)) {
@@ -1084,12 +1623,14 @@ export function resolveStagingLockState({
   }
 
   if (running > 0) {
+    const namesNote = runningCheckNames.length > 0 ? ` · running: ${runningCheckNames.join(', ')}` : '';
     return {
       locked: true,
       state: /** @type {'blocked'} */ ('blocked'),
-      reason: `Waiting for ${base} CI (${done}/${list.length} done, ${running} running)…`,
+      reason: `Waiting for CI on ${base} (${done}/${list.length} checks passed${namesNote})`,
       failedCheckName: '',
       failedCheckUrl: '',
+      runningCheckNames,
       done,
       total: list.length,
       running,
@@ -1359,6 +1900,150 @@ export function buildCloudRunUpdateEnvArgs({ service, projectId, region, name, v
   };
 }
 
+const STAGE_SUFFIX_RE = /-(stage|staging|preview|dev)$/i;
+
+/**
+ * Generically suggests a Staging + Production pair from discovered Cloud Run services.
+ * Works for any project naming scheme (e.g. `app-stage` + `app`, `web-staging` + `web`).
+ * @param {Array<{ name?: string, url?: string, region?: string }>} services
+ */
+export function suggestStageAndProdServices(services) {
+  const list = Array.isArray(services) ? services.filter((s) => s && s.name) : [];
+  if (list.length === 0) return { stage: null, prod: null, hasSuggestion: false };
+
+  const byName = new Map(list.map((s) => [String(s.name).trim(), s]));
+  for (const svc of list) {
+    const name = String(svc.name || '').trim();
+    const m = name.match(STAGE_SUFFIX_RE);
+    if (m) {
+      const baseName = name.slice(0, -m[0].length);
+      if (baseName && byName.has(baseName)) {
+        return { stage: svc, prod: byName.get(baseName) || null, hasSuggestion: true };
+      }
+      return { stage: svc, prod: null, hasSuggestion: true };
+    }
+  }
+  return { stage: null, prod: list[0] || null, hasSuggestion: false };
+}
+
+/**
+ * Extracts strictly non-secret dependency metadata from `gcloud run services describe --format=json`.
+ * Never reads or returns `valueFrom.secretKeyRef` or secret-like env var values.
+ * @param {string | Record<string, any>} rawJson
+ */
+export function parseCloudRunServiceTrace(rawJson) {
+  try {
+    const obj = typeof rawJson === 'string' ? JSON.parse(rawJson || '{}') : rawJson || {};
+    const meta = obj.metadata || {};
+    const tmpl = obj.spec?.template || {};
+    const tmplMeta = tmpl.metadata || {};
+    const tmplSpec = tmpl.spec || {};
+    const annotations = tmplMeta.annotations || {};
+    const container = Array.isArray(tmplSpec.containers) && tmplSpec.containers[0] ? tmplSpec.containers[0] : {};
+    const rawSql = String(annotations['run.googleapis.com/cloudsql-instances'] || '').trim();
+    const cloudSqlInstances = rawSql
+      ? rawSql
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+
+    let databaseName = '';
+    const envList = Array.isArray(container.env) ? container.env : [];
+    for (const entry of envList) {
+      const k = String(entry?.name || '').trim().toUpperCase();
+      if (!k || entry?.valueFrom) continue; // never follow secretKeyRef
+      if (isSecretLikeEnvName(k)) continue;
+      if (k === 'PGDATABASE' || k === 'DB_NAME' || k === 'POSTGRES_DB') {
+        databaseName = String(entry?.value || '').trim();
+        break;
+      }
+    }
+
+    const fullImage = String(container.image || '').trim();
+    const imageTag = fullImage.includes(':') ? fullImage.split(':').pop() || '' : fullImage.slice(-12);
+    return {
+      ok: true,
+      service: String(meta.name || '').trim(),
+      url: String(obj.status?.url || '').trim(),
+      region: String(meta.labels?.['cloud.googleapis.com/location'] || '').trim(),
+      runtimeServiceAccount: String(tmplSpec.serviceAccountName || '').trim(),
+      cloudSqlInstances,
+      databaseName,
+      imageTag,
+    };
+  } catch {
+    return {
+      ok: false,
+      service: '',
+      url: '',
+      region: '',
+      runtimeServiceAccount: '',
+      cloudSqlInstances: [],
+      databaseName: '',
+      imageTag: '',
+    };
+  }
+}
+
+const AGGREGATOR_CHECK_RE = /\b(?:gate|all checks|ci summary|required checks|merge gate|status check)\b/i;
+
+/**
+ * Groups CI checks into summary counts and separates real failing checks from
+ * downstream wrapper/aggregator checks so users see only the actual root cause.
+ * @param {Array<{ name?: string, status?: string, conclusion?: string | null, detailsUrl?: string }>} checks
+ */
+export function groupCiChecksByRootCause(checks) {
+  const list = Array.isArray(checks) ? checks : [];
+  let passed = 0;
+  let running = 0;
+  /** @type {Array<{ name: string, status: string, conclusion: string, detailsUrl: string }>} */
+  const rawFailures = [];
+  const badConclusions = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure']);
+
+  for (const c of list) {
+    const st = String(c?.status || '').toLowerCase();
+    const conc = String(c?.conclusion || '').toLowerCase();
+    if (st && st !== 'completed') {
+      running += 1;
+    } else if (badConclusions.has(conc)) {
+      rawFailures.push({
+        name: String(c?.name || 'check').trim(),
+        status: st,
+        conclusion: conc,
+        detailsUrl: String(c?.detailsUrl || '').trim(),
+      });
+    } else {
+      passed += 1;
+    }
+  }
+
+  const realFailures = rawFailures.filter((f) => !AGGREGATOR_CHECK_RE.test(f.name));
+  const aggregatorFailures = rawFailures.filter((f) => AGGREGATOR_CHECK_RE.test(f.name));
+  const displayFailures = realFailures.length > 0 ? realFailures : rawFailures;
+
+  return {
+    passed,
+    failed: displayFailures.length,
+    running,
+    total: list.length,
+    realFailures: displayFailures,
+    aggregatorFailures: realFailures.length > 0 ? aggregatorFailures : [],
+  };
+}
+
+/**
+ * Builds safe argv for `gh run rerun <id> --failed` so green jobs are never re-run.
+ * @param {string | number} runId
+ */
+export function buildRerunFailedArgs(runId) {
+  const cleanId = String(runId ?? '').trim();
+  if (!/^\d+$/.test(cleanId)) {
+    return { ok: false, args: [], error: 'Provide a numeric GitHub Actions run ID.' };
+  }
+  return { ok: true, error: '', args: ['run', 'rerun', cleanId, '--failed'] };
+}
+
 /**
  * Pure 2-step confirmation controller for Production workflow dispatch.
  * Guarantees:
@@ -1436,6 +2121,73 @@ export function createProdConfirmController() {
  * Industry-standard CI strategy options exposed in Settings -> GitHub.
  * Workflow file generation is handled separately (PR 4).
  */
+export const CI_CHECK_CATALOG = [
+  { id: 'lint', label: 'Lint', cost: 'Fast · ~10s', description: 'Code and style checks.' },
+  { id: 'format', label: 'Code format', cost: 'Fast · ~5s', description: 'Checks formatter drift (Prettier, Ruff, gofmt).' },
+  { id: 'typecheck', label: 'Typecheck', cost: 'Fast · ~15s', description: 'Static type checks.' },
+  { id: 'test', label: 'Unit tests', cost: 'Fast · ~30s', description: 'Core logic verification.' },
+  { id: 'coverage', label: 'Test coverage', cost: 'Fast · +~10s', description: 'Prevents unit-test coverage regressions.' },
+  { id: 'build', label: 'Build', cost: 'Medium · ~45s', description: 'Production bundle compile check.' },
+  { id: 'bundle', label: 'Bundle budget', cost: 'Fast · ~5s', description: 'Catches oversized JS/CSS bundle regressions.' },
+  { id: 'dead_code', label: 'Dead code / unused deps', cost: 'Fast · ~10s', description: 'Flags unused files, exports, and dependencies.' },
+  { id: 'secret_scan', label: 'Secret scan', cost: 'Fast · ~5s', description: 'Blocks leaked keys and tokens.' },
+  { id: 'sast', label: 'Static security scan (SAST)', cost: 'Medium · ~30–60s', description: 'Catches unsafe patterns (eval, injection, XSS).' },
+  { id: 'i18n', label: 'Localization / i18n keys', cost: 'Fast · ~5s', description: 'Checks locale JSON files have matching keys.' },
+  { id: 'audit', label: 'Dependency audit', cost: 'Medium · ~20s', description: 'Known vulnerability check.' },
+  { id: 'db', label: 'Database schema & tests', cost: 'Medium · ~30–90s', description: 'Validates migrations, schema sync, and DB tests.' },
+  { id: 'smoke', label: 'Browser smoke / E2E', cost: 'Heavy · ~2–4m', description: 'Optional end-to-end check.' },
+];
+
+const CI_CHECK_COMMAND_KEY = {
+  lint: 'lint',
+  format: 'format',
+  typecheck: 'types',
+  test: 'test',
+  coverage: 'coverage',
+  build: 'build',
+  bundle: 'bundle',
+  dead_code: 'deadCode',
+  sast: 'sast',
+  i18n: 'i18n',
+  db: 'db',
+  smoke: 'e2e',
+  audit: 'audit',
+};
+
+const CI_HEAVY_CHECK_IDS = new Set(['db', 'sast', 'smoke']);
+
+/**
+ * Recommends default CI checks strictly from the commands detected in the workspace.
+ * Fast/essential detected checks (plus built-in `secret_scan`) are pre-selected.
+ * Heavy detected checks stay unchecked in an optional section, and checks with no
+ * detected script are grouped separately as `missing`.
+ *
+ * @param {Record<string, string | undefined> | null | undefined} commands
+ * @returns {{ recommended: string[], optionalHeavy: string[], missing: string[] }}
+ */
+export function recommendDefaultCiChecks(commands) {
+  const cmds = commands && typeof commands === 'object' ? commands : {};
+  const recommended = [];
+  const optionalHeavy = [];
+  const missing = [];
+  for (const chk of CI_CHECK_CATALOG) {
+    if (chk.id === 'secret_scan') {
+      recommended.push(chk.id);
+      continue;
+    }
+    const key = CI_CHECK_COMMAND_KEY[chk.id];
+    const hasCmd = Boolean(key && cmds[key] && String(cmds[key]).trim());
+    if (!hasCmd) {
+      missing.push(chk.id);
+    } else if (CI_HEAVY_CHECK_IDS.has(chk.id)) {
+      optionalHeavy.push(chk.id);
+    } else {
+      recommended.push(chk.id);
+    }
+  }
+  return { recommended, optionalHeavy, missing };
+}
+
 export const CI_STRATEGY_OPTIONS = [
   {
     id: /** @type {'keep_existing'} */ ('keep_existing'),

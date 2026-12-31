@@ -388,6 +388,13 @@ export interface PipeGravitySnapshot {
   diagnostics?: DiagnosticsReport;
   initialTab?: string;
   stack: DetectedStack;
+  ciStack?: {
+    stack?: string;
+    supported?: boolean;
+    packageManager?: string;
+    commands?: Record<string, string | undefined>;
+    reason?: string;
+  };
   agentContext: AgentContextSnapshot;
   git: GitSnapshot;
   preview: PreviewInfo;

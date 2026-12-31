@@ -72,3 +72,12 @@ Whenever helping a user install PipeGravity for a team project, initialize Git, 
 ## 5. Autonomous Self-Heal, Local Customization & Agnostic Upstream PRs
 
 Whenever triggered by PipeGravity's background Auto-Heal, **Evolve My Version**, or **Propose Agnostic Source PR** (`rbaccaro/pipegravity`), read [references/self-heal-and-upstream.md](references/self-heal-and-upstream.md) and strictly keep all PipeGravity source improvements **100% project-agnostic, additive, and non-restrictive**.
+
+## 6. SOT & Reuse Rules (When Editing PipeGravity)
+
+Before adding any new helper, store, or boolean in PipeGravity, grep `src/` to verify no existing owner exists, and delete or delegate superseded helpers in the same PR:
+
+- **Release pipeline state** (`status`, `badge`, `enabled`, `primaryCta`, `secondaryCta`, `reason`, `nextAction`): `src/server/release-state-machine.mjs` (`computeReleasePipelineState`) — UI must never re-derive button locks in separate `workflow` vs `local` branches.
+- **Deploy workflow target parsing** (`workflows.*` and `gates.deploy*`): `resolveDeployWorkflowTarget` in `src/server/connection-model.mjs`.
+- **Project persistence** (`overrides`, `stepHistory`, `autoHeal`, `lastStageImage`, `lastVerifiedStamp`): `src/server/project-store.mjs` — always add a save→load round-trip test for any new persisted field.
+- **UI CI/release cache:** `setCiStatusCache(ws, data)` in `src/ui/app.ts` is the sole writer (never assign `ciStatusCache = ...` directly elsewhere).

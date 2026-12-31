@@ -76,6 +76,8 @@ function emptyProjectState(canonPath) {
     overrides: {},
     stepHistory: {},
     autoHeal: false,
+    lastStageImage: '',
+    lastVerifiedStamp: '',
     updatedAt: '',
   };
 }
@@ -99,6 +101,8 @@ export function loadProjectState(workspacePath, legacyPersistedState = null, env
           stepHistory:
             raw.stepHistory && typeof raw.stepHistory === 'object' ? { ...raw.stepHistory } : {},
           autoHeal: Boolean(raw.autoHeal),
+          lastStageImage: typeof raw.lastStageImage === 'string' ? raw.lastStageImage : '',
+          lastVerifiedStamp: typeof raw.lastVerifiedStamp === 'string' ? raw.lastVerifiedStamp : '',
           updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
         };
       }
@@ -144,6 +148,8 @@ export function saveProjectState(workspacePath, projectState, env = process.env)
         ? projectState.stepHistory
         : {},
     autoHeal: Boolean(projectState?.autoHeal),
+    lastStageImage: typeof projectState?.lastStageImage === 'string' ? projectState.lastStageImage : '',
+    lastVerifiedStamp: typeof projectState?.lastVerifiedStamp === 'string' ? projectState.lastVerifiedStamp : '',
     updatedAt: new Date().toISOString(),
   };
 

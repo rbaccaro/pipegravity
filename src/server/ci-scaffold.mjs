@@ -953,7 +953,8 @@ export function isStageRunValidForHead(run, headSha) {
  *   ciSha?: string,
  *   ci?: { ok?: boolean, ciPassed?: boolean, passed?: number, failed?: number, pending?: number, total?: number, error?: string } | null,
  *   hasStage?: boolean,
- *   stageRun?: { status?: string, conclusion?: string, headSha?: string } | null,
+ *   stageRun?: { databaseId?: number | string, status?: string, conclusion?: string, headSha?: string } | null,
+ *   prodRun?: { databaseId?: number | string, status?: string, conclusion?: string, headSha?: string } | null,
  *   confirmProd?: boolean,
  *   preflight?: { ok?: boolean, error?: string, missingVars?: string[], missingSecrets?: string[] } | null,
  * }} input
@@ -966,9 +967,30 @@ export function evaluateWorkflowDispatchGate({
   ci = null,
   hasStage = false,
   stageRun = null,
+  prodRun = null,
   confirmProd = false,
   preflight = null,
 } = {}) {
+  const isRunActive = (run) => {
+    const st = String(run?.status || '').trim().toLowerCase();
+    return st === 'queued' || st === 'in_progress' || st === 'waiting' || st === 'pending';
+  };
+  const targetActiveRun =
+    target === 'prod'
+      ? isRunActive(prodRun)
+        ? prodRun
+        : null
+      : isRunActive(stageRun)
+        ? stageRun
+        : null;
+  if (targetActiveRun) {
+    const idLabel = targetActiveRun.databaseId ? ` #${targetActiveRun.databaseId}` : '';
+    const statusLabel = String(targetActiveRun.status || 'in_progress').trim().toLowerCase();
+    return {
+      allowed: false,
+      reason: `Blocked: a ${target === 'prod' ? 'Production' : 'Staging'} deploy run${idLabel} is already ${statusLabel} on GitHub. Wait for it to finish before dispatching another run.`,
+    };
+  }
   const cleanHead = String(headSha || '').trim().toLowerCase();
   if (!FULL_SHA_RE.test(cleanHead)) {
     return { allowed: false, reason: 'Blocked: target commit SHA is empty or not a full 40-character SHA.' };

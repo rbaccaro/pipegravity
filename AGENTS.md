@@ -26,3 +26,9 @@
   - If GitHub fails, read the failed log, reproduce it locally, fix the cause, and push once. No trial-and-error pushes.
   - Reinstall locally after UI/server changes via `bash scripts/install.sh --archive dist/pipegravity.zip` (`~/.gemini/config/plugins/pipegravity/`) and refresh the running MCP server (`pipegravity_pipegravity`).
 - **Agnostic & Additive Evolution:** Every bug fix or feature proposal (whether local self-heal or upstream PR to `https://github.com/rbaccaro/pipegravity`) must be 100% project/stack-agnostic and purely additive—amplifying PipeGravity's usefulness across ecosystems without restricting existing workflows or manual overrides.
+- **SOT & Reuse Rules (Single Source of Truth):**
+  - **Release pipeline state** (`status`, `badge`, `enabled`, `primaryCta`, `secondaryCta`, `reason`, `nextAction`): `src/server/release-state-machine.mjs` (`computeReleasePipelineState`) is the sole owner — UI must never re-derive button locks in separate `workflow` vs `local` branches.
+  - **Deploy workflow target parsing** (`workflows.*` and `gates.deploy*`): `resolveDeployWorkflowTarget` in `src/server/connection-model.mjs` is the sole owner.
+  - **Project persistence** (`overrides`, `stepHistory`, `autoHeal`, `lastStageImage`, `lastVerifiedStamp`): `src/server/project-store.mjs` — always add a save→load round-trip test for any new persisted field.
+  - **UI CI/release cache:** `setCiStatusCache(ws, data)` in `src/ui/app.ts` is the sole writer (never assign `ciStatusCache = ...` directly elsewhere).
+  - **Reuse before creating:** Before adding any new helper, store, or boolean, grep `src/` to verify no existing owner exists; delete or delegate superseded helpers in the same PR.

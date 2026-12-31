@@ -2887,6 +2887,7 @@ export async function mergeAndCleanupPr(
     baseBranch = 'main',
     githubAccount = '',
     skipMerge = false,
+    readyIfDraft = false,
     ghBin = '',
     log = null,
     signal = null,
@@ -2919,7 +2920,7 @@ export async function mergeAndCleanupPr(
     if (!prView || String(prView.state || '').toUpperCase() !== 'OPEN') {
       return { ok: false, baseBranch: safeBase, deletedBranches: [], unmergedBranches: [], error: 'Blocked: PR is not open.' };
     }
-    if (prView.isDraft === true) {
+    if (prView.isDraft === true && !readyIfDraft) {
       return { ok: false, baseBranch: safeBase, deletedBranches: [], unmergedBranches: [], error: 'Blocked: cannot merge a draft Pull Request.' };
     }
     const actualHead = String(prView.headRefOid || '').trim().toLowerCase();
@@ -2948,6 +2949,19 @@ export async function mergeAndCleanupPr(
         unmergedBranches: [],
         error: 'Blocked: PR checks have not passed.',
       };
+    }
+    if (prView.isDraft === true && readyIfDraft) {
+      const readyArgs = ['pr', 'ready', ...(prNumber ? [String(prNumber)] : [])];
+      const readyRes = spawnSync(bin, readyArgs, { cwd: workspaceDir, env: ghEnv, encoding: 'utf8', timeout: 15000 });
+      if (readyRes.status !== 0) {
+        return {
+          ok: false,
+          baseBranch: safeBase,
+          deletedBranches: [],
+          unmergedBranches: [],
+          error: `Could not mark Draft PR ready: ${String(readyRes.stderr || '').trim() || `exit ${readyRes.status}`}`,
+        };
+      }
     }
 
     const mergeArgs = [
