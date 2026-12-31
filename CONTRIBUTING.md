@@ -1,57 +1,40 @@
 # Contributing to PipeGravity
 
-Thank you for contributing to **PipeGravity** (`https://github.com/rbaccaro/pipegravity`)!
+Thank you for helping make **PipeGravity** better! PipeGravity is an open-source **Google Antigravity MCP App plugin** licensed under the **Apache License, Version 2.0** (`Apache-2.0`).
 
-## How to Connect, Propose Features, or Submit Fixes
+## Quick Start
 
-All support, ideas, bug reports, and contributions live on GitHub (also accessible right inside PipeGravity via **`⚙ → Support`**):
+```bash
+git clone https://github.com/rbaccaro/pipegravity.git
+cd pipegravity
+npm install
+npm run setup:hooks   # optional local pre-push verification hook
+npm run verify        # lint, typecheck, build, validate:plugin, check:license, test, package, check:smoke
+```
 
-- **No Source Code Written Yet → Open an Issue (`triage`):** Use the [Feature Request](https://github.com/rbaccaro/pipegravity/issues/new?template=feature_request.yml) or [Bug Report](https://github.com/rbaccaro/pipegravity/issues/new?template=bug_report.yml) form (or `⚙ → Support → Report / Idea`).
-- **Questions, Onboarding Help, or Open Ideas → Start a Discussion:** Visit [GitHub Discussions](https://github.com/rbaccaro/pipegravity/discussions).
-- **Source Fix or Enhancement Ready → Open a Draft Pull Request:** Fork `rbaccaro/pipegravity`, create a `feat/...` or `fix/...` branch, verify with `npm run verify`, and open a Pull Request (`⚙ → Support → Submit Fix (PR)`).
-- **Security Vulnerabilities → Private Report:** Submit via [GitHub Security Advisories](https://github.com/rbaccaro/pipegravity/security/advisories/new).
+- **Node.js:** `>= 20.0.0`
+- **Local preview install:** `bash scripts/install.sh --archive dist/pipegravity.zip` (macOS/Linux) or `.\scripts\install.ps1 -Archive dist\pipegravity.zip` (Windows PowerShell)
 
-## Human-in-the-Loop Collaborative Release Flow
+## Core Engineering Rules
 
-1. **Triage (`triage` → `agent-ready`):** New Issues start in `triage`. Maintainer `@rbaccaro` reviews and labels approved agnostic proposals `agent-ready`.
-2. **Draft PR (`agent/issue-N` or Contributor Fork):** An agent or contributor implements the agnostic improvement + Vitest tests, runs `npm run verify` (rebuilding `ui/app.html`), and opens a **Draft Pull Request** (`Closes #N`).
-3. **Deterministic CI + Reproducible UI Check:** GitHub Actions verifies Ubuntu/macOS/Windows × Node 20/22, `0` runtime npm deps, `Apache-2.0` SPDX headers, Marketplace manifest validity, and `git diff --quiet -- ui/app.html`.
-4. **Human Test & Release (`CODEOWNERS`):** `@rbaccaro` test-drives the PR locally (`npm run maint:test-pr -- <PR#>`), merges to `main`, and cuts the official release (`npm run maint:release -- <X.Y.Z>`).
+1. **Zero Runtime Dependencies (`src/server/`, `src/proxy/`, `mcp/`):** Use only Node.js built-in `node:*` modules. Never import npm packages into the runtime server or bundle `node_modules` into `dist/pipegravity/`.
+2. **SPDX License Header:** Every source and script file in `src/`, `mcp/`, and `scripts/` must start with `SPDX-License-Identifier: Apache-2.0` (enforced by `npm run check:license`).
+3. **100% Project-Agnostic & Additive:** Never hardcode repo names, workflow filenames, service names, database names, emails, or user paths. Preserve manual overrides in `Settings (⚙)` and `.pipegravity.json`.
+4. **Zero-Secret Exposure:** Never read, log, store, or return secret values. Tests must never invoke real `gh` or `gcloud` CLIs.
+5. **Single Source of Truth (SOT):** Check existing owners documented in [`AGENTS.md`](./AGENTS.md) before adding helpers or caches:
+   - Release pipeline state: `src/server/release-state-machine.mjs` (`computeReleasePipelineState`, `classifyDeployWorkflowRun`)
+   - Deploy workflow target parsing: `resolveDeployWorkflowTarget` in `src/server/connection-model.mjs`
+   - Workspace persistence: `src/server/project-store.mjs`
+   - UI CI/release cache: `setCiStatusCache` in `src/ui/app.ts`
 
-## Agnostic & Additive Contribution Principle
+## Pull Request Workflow
 
-Every bug fix or feature added to PipeGravity must be **100% project/stack-agnostic and purely additive**:
-- **Generalize, never hardcode:** Never hardcode user-specific folder paths, ports, hostnames, cloud project IDs, or proprietary CLI flags into PipeGravity source code. Project-specific overrides belong in `<workspace>/.pipegravity.json`.
-- **Amplify, never restrict:** New stack connectors, linters, E2E runners, or cloud helpers must expand what PipeGravity supports while preserving existing auto-detection and manual `⚙ Settings` editability.
+1. Check open issues (look for the `agent-ready` or `good first issue` label) or start a discussion.
+2. Branch from `main`, make minimal focused changes, and add Vitest regression tests covering the exact behavior.
+3. Run `npm run verify` and confirm everything passes with zero errors (never use `--no-verify` or weaken assertions).
+4. Open a **Draft Pull Request** against `main` with a Conventional Commit title (e.g., `fix(ui): ...`, `feat(release): ...`, `docs: ...`), a brief root-cause summary, and verification output.
+5. Keep `ui/app.html` rebuilt (`npm run build`) whenever `src/ui/` changes — CI enforces a byte-reproducible bundle.
 
-## Development Prerequisites
+## License
 
-- **Node.js `>= 20.0.0`** (tested on Node 20 and 22 across macOS, Linux, and Windows)
-- **Git `>= 2.30`**
-
-## Local Workflow
-
-1. Fork and clone `https://github.com/rbaccaro/pipegravity`.
-2. Install build & test `devDependencies`:
-   ```bash
-   npm install
-   ```
-3. Run the full verification suite before opening a Pull Request:
-   ```bash
-   npm run verify
-   ```
-   `npm run verify` runs:
-   - `npm run lint` — syntax checks, JSON schema checks, and strict verification that `mcp/`, `src/server/`, and `src/proxy/` import **only** `node:*` built-in modules.
-   - `npm run typecheck` — strict TypeScript checking for `src/ui/` and `tests/`.
-   - `npm run build` — bundles the single-file `ui/app.html` (`< 2 MiB`) and assembles `dist/pipegravity/`.
-   - `npm run validate:plugin` — validates both the repo-root plugin layout and `dist/pipegravity/` against Antigravity Marketplace rules.
-   - `npm run check:license` — verifies `LICENSE` and `SPDX-License-Identifier: Apache-2.0` headers across `src/`, `mcp/`, and `scripts/`.
-   - `npm test` — runs Vitest unit and stdio MCP integration tests.
-   - `npm run package` — creates `dist/pipegravity.zip` and `dist/SHA256SUMS.txt`.
-
-## Architectural Guardrails
-
-- **Zero runtime dependencies in `mcp/`, `src/server/`, and `src/proxy/`:** Never import npm packages into the MCP server or bridge/static servers; end users must be able to install directly from GitHub or `pipegravity.zip` and run immediately with `node`.
-- **Cross-platform parity:** Avoid hardcoded POSIX paths or `/bin/bash`-only assumptions inside Node server helpers; use `src/server/platform.mjs`.
-- **Zero secret value exposure:** Env Doctor, Secret Scanner, and Diagnostics must never log, return, or serialize raw secret values.
-- **License:** By submitting a contribution, you agree to license your contribution under `Apache-2.0` and include `// SPDX-License-Identifier: Apache-2.0` (or `# SPDX-License-Identifier: Apache-2.0`) at the top of new source/script files.
+By contributing, you agree that your contributions will be licensed under the **Apache License, Version 2.0**.
