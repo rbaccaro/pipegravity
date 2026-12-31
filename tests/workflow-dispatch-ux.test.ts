@@ -13,6 +13,7 @@ import {
   isGhWorkflowDispatchCommand,
   parseGhFailedRunLog,
   shouldAutoPollCiRun,
+  stripLogAnsi,
 } from '../src/server/connection-model.mjs';
 
 describe('Deploy workflow pre-flight, failed-log extraction & Fix-in-Chat UX', () => {
@@ -192,5 +193,37 @@ jobs:
     );
     expect(serverSrc).toContain('isGhWorkflowDispatchCommand(effectiveCommand)');
     expect(serverSrc).not.toContain('isGhWorkflowDispatchCommand(cmd)');
+  });
+
+  it('strips ANSI and literal caret sequences and prefers real ERROR lines over echoed commands', () => {
+    const raw = [
+      'deploy\tVerify\t2026-12-30T10:00:01Z \x1b[36;1mecho "ERROR: fake echoed error"\x1b[0m',
+      'deploy\tVerify\t2026-12-30T10:00:02Z ^[[36;1mRun node check.mjs^[[0m',
+      'deploy\tVerify\t2026-12-30T10:00:03Z ::warning::Optional smoke check skipped',
+      'deploy\tVerify\t2026-12-30T10:00:04Z \x1b[31mERROR: Missing secret APP_SIGNING_KEY\x1b[0m',
+      'deploy\tVerify\t2026-12-30T10:00:05Z ##[error]Process completed with exit code 1.',
+    ].join('\n');
+
+    expect(stripLogAnsi('\x1b[36;1mhello^[[0m')).toBe('hello');
+
+    const parsed = parseGhFailedRunLog(raw);
+    expect(parsed.errorLines).not.toContain('echo "ERROR: fake echoed error"');
+    expect(parsed.errorLines).not.toContain('Optional smoke check skipped');
+    expect(parsed.warnings).toEqual(['Optional smoke check skipped']);
+    expect(parsed.errorLines[0]).toBe('ERROR: Missing secret APP_SIGNING_KEY');
+    expect(parsed.summary).toBe('ERROR: Missing secret APP_SIGNING_KEY');
+    expect(parsed.missingSecrets).toEqual(['APP_SIGNING_KEY']);
+
+    const prompt = buildWorkflowFixInChatPrompt({
+      workflowName: 'deploy.yml',
+      runId: '123',
+      runUrl: 'https://github.com/acme/demo/actions/runs/123',
+      stepName: parsed.stepName,
+      errorLines: parsed.errorLines,
+      missingSecrets: parsed.missingSecrets,
+      secretsSettingsUrl: 'https://github.com/acme/demo/settings/secrets/actions',
+    });
+    expect(prompt).toContain('APP_SIGNING_KEY');
+    expect(prompt).toContain('https://github.com/acme/demo/settings/secrets/actions');
   });
 });

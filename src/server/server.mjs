@@ -93,11 +93,14 @@ import {
   writePipegravityDeployWorkflow,
 } from './gcloud-deploy.mjs';
 import {
+  buildCloudRunUpdateEnvArgs,
   buildRepoScopedWifPreview,
   buildWorkflowFixInChatPrompt,
   extractGhActionsRunId,
+  isGcloudReauthError,
   isGhWorkflowDispatchCommand,
   parseGhFailedRunLog,
+  parseMissingCloudRunEnvVar,
   resolveWifLinkCardState,
 } from './connection-model.mjs';
 import {
@@ -1229,6 +1232,25 @@ const TOOLS = [
         expectedName: { type: 'string' },
       },
       required: ['searchOk'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_set_cloudrun_env_var',
+    title: 'Set Non-Secret Cloud Run Env Var',
+    description: 'Updates a single NON-SECRET env var on a linked Cloud Run service using the workspace isolated gcloud account. Strictly rejects secret-like names (*_SECRET, *_PASSWORD, *_TOKEN, *_KEY, DATABASE_URL).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        service: { type: 'string' },
+        projectId: { type: 'string' },
+        region: { type: 'string' },
+        name: { type: 'string' },
+        value: { type: 'string' },
+      },
+      required: ['name', 'value'],
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -4270,6 +4292,59 @@ async function handleToolCall(name, args = {}) {
     };
   }
 
+  if (name === 'app_set_cloudrun_env_var') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const service = String(args.service || stack.cloud?.stageService || '').trim();
+    const projectId = String(args.projectId || stack.cloud?.gcpProjectId || '').trim();
+    const region = String(args.region || stack.cloud?.gcpRegion || '').trim();
+    const built = buildCloudRunUpdateEnvArgs({
+      service,
+      projectId,
+      region,
+      name: String(args.name || ''),
+      value: String(args.value ?? ''),
+    });
+    if (!built.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: built.error }],
+        structuredContent: { ok: false, error: built.error },
+      };
+    }
+    const cloudEnv = buildChildEnv(buildWorkspaceCloudEnv(stack.cloud || {}));
+    try {
+      execFileSync('gcloud', built.args, {
+        cwd: ws,
+        env: cloudEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 45000,
+      });
+      return {
+        isError: false,
+        content: [{ type: 'text', text: `Set ${String(args.name).toUpperCase()} on ${service} (${projectId}, ${region}).` }],
+        structuredContent: { ok: true, service, projectId, region, name: String(args.name).toUpperCase() },
+      };
+    } catch (err) {
+      const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '') : '';
+      const msg = stderr || (err instanceof Error ? err.message : 'gcloud update failed.');
+      const reauthRequired = isGcloudReauthError(msg);
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: reauthRequired
+              ? 'Google Cloud session expired — click Reconnect Google Cloud in Settings.'
+              : msg.slice(0, 300),
+          },
+        ],
+        structuredContent: { ok: false, reauthRequired, error: msg.slice(0, 300) },
+      };
+    }
+  }
+
   if (name === 'app_check_wif_link_status') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
@@ -5259,8 +5334,14 @@ async function handleToolCall(name, args = {}) {
       rawLog = stdout || stderr;
     }
     const parsed = parseGhFailedRunLog(rawLog);
+    const missingEnvVar = parseMissingCloudRunEnvVar(rawLog);
+    const reauthRequired = isGcloudReauthError(rawLog);
     const workflowName = String(args.workflowName || 'workflow').trim();
     const runUrl = String(args.runUrl || '').trim();
+    const repoMatch = runUrl.match(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/i);
+    const secretsSettingsUrl = repoMatch
+      ? `https://github.com/${repoMatch[1]}/settings/secrets/actions`
+      : '';
     const prompt = buildWorkflowFixInChatPrompt({
       workflowName,
       runId,
@@ -5269,6 +5350,8 @@ async function handleToolCall(name, args = {}) {
       stepName: parsed.stepName,
       errorLines: parsed.errorLines,
       fastCheck: stack.gates?.fastCheck || '',
+      missingSecrets: parsed.missingSecrets,
+      secretsSettingsUrl,
     });
     return {
       isError: false,
@@ -5278,6 +5361,9 @@ async function handleToolCall(name, args = {}) {
         runId,
         runUrl,
         workflowName,
+        secretsSettingsUrl,
+        missingEnvVar,
+        reauthRequired,
         ...parsed,
         prompt,
       },
