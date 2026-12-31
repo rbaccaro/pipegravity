@@ -478,4 +478,23 @@ describe('MCP Timeout & Transport Resilience (-32001 / -32000 / gRPC 4 deadline_
     const realDenied = new Error('MCP error 7: [permission_denied] user lacks access to secret');
     expect(isTransientMcpTransportError(realDenied)).toBe(false);
   });
+
+  it('treats host mcp server "not found" errors as transient without masking real permission denials', () => {
+    const notFoundErr = new Error(
+      'MCP error 7: [permission_denied] permission_denied: mcp server "demo_server" not found',
+    );
+    expect(isTransientMcpTransportError(notFoundErr)).toBe(true);
+    expect(formatMcpErrorForToast(notFoundErr)).toBe(
+      'PipeGravity is restarting or unavailable — please wait a moment and retry.',
+    );
+
+    const isNotFoundErr = new Error('mcp server "demo_server" is not found');
+    expect(isTransientMcpTransportError(isNotFoundErr)).toBe(true);
+
+    // Unrelated "not found" or real permission denials must NOT be downgraded
+    const realDenied = new Error('MCP error 7: [permission_denied] user lacks access to secret');
+    expect(isTransientMcpTransportError(realDenied)).toBe(false);
+    const otherNotFound = new Error('MCP error 7: [permission_denied] workspace resource not found');
+    expect(isTransientMcpTransportError(otherNotFound)).toBe(false);
+  });
 });
