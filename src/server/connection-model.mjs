@@ -617,23 +617,42 @@ export function suggestConventionalPrTitle({
 }
 
 /**
- * Extracts the exact failing job name, step name, and error line(s) from
- * `gh run view <id> --log-failed` output without leaking unrelated noise.
+ * Strips real ANSI escape sequences (`\x1b[...m`) and literal caret-escaped forms
+ * (`^[[36;1m`, `^[[0m`) that GitHub Actions logs occasionally emit.
+ * @param {string} text
+ * @returns {string}
+ */
+export function stripLogAnsi(text) {
+  return String(text || '')
+    .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')
+    .replace(/\^\[\[[0-9;?]*[A-Za-z]/g, '')
+    .replace(/\r/g, '');
+}
+
+/**
+ * Extracts the exact failing job name, step name, error line(s), optional warnings,
+ * and missing secret names (never values) from `gh run view <id> --log-failed` output.
  * Handles GitHub Actions tab-separated `<job>\t<step>\t<timestamp> <message>` lines.
  * @param {string} rawLog
  */
 export function parseGhFailedRunLog(rawLog) {
-  const lines = String(rawLog || '')
-    .split(/\r?\n/)
+  const lines = stripLogAnsi(rawLog)
+    .split('\n')
     .map((l) => l.trimEnd())
     .filter((l) => l.trim().length > 0);
 
   let jobName = '';
   let stepName = '';
   /** @type {string[]} */
-  const errorLines = [];
+  const strongErrorLines = [];
+  /** @type {string[]} */
+  const weakErrorLines = [];
+  /** @type {string[]} */
+  const warnings = [];
   /** @type {string[]} */
   const fallbackLines = [];
+  /** @type {Set<string>} */
+  const missingSecrets = new Set();
 
   for (const raw of lines) {
     const parts = raw.split('\t');
@@ -645,36 +664,79 @@ export function parseGhFailedRunLog(rawLog) {
       s = parts[1].trim();
       msg = parts.slice(2).join('\t').trim();
     }
-    // Strip leading ISO timestamp if present
-    msg = msg.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s*/, '').trim();
+    // Strip leading BOM / ISO timestamp if present
+    msg = msg.replace(/^\ufeff/, '').replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s*/, '').trim();
     if (!msg) continue;
     // Ignore harmless shell cleanup / teardown markers
     if (/^##\[(group|endgroup|command)\]/i.test(msg)) continue;
     if (/^Post job cleanup/i.test(s)) continue;
     if (/57P01|terminating connection due to administrator command/i.test(msg)) continue;
 
+    // Collect ::warning:: annotations separately — never treat them as step failures
+    if (/^(?:::warning[^:]*::|##\[warning\])/i.test(msg)) {
+      const warnText = msg.replace(/^(?:::warning[^:]*::|##\[warning\])\s*/i, '').trim();
+      if (warnText && !warnings.includes(warnText)) warnings.push(warnText);
+      continue;
+    }
+
+    // Detect missing secret NAMES only (never values)
+    for (const sm of msg.matchAll(/\bsecrets\.([A-Z_][A-Z0-9_]*)\b/g)) {
+      if (sm[1] !== 'GITHUB_TOKEN') missingSecrets.add(sm[1]);
+    }
+    const missingNamed = msg.match(/\b(?:missing|unset|required)\s+(?:github\s+)?secret[s]?[:\s]+([A-Z][A-Z0-9_,\s]{2,})/i);
+    if (missingNamed && missingNamed[1]) {
+      for (const tok of missingNamed[1].split(/[,\s]+/)) {
+        if (/^[A-Z][A-Z0-9_]{2,}$/.test(tok)) missingSecrets.add(tok);
+      }
+    }
+
     if (!jobName && j) jobName = j;
     if (!stepName && s) stepName = s;
 
-    const isErrorLine =
-      /##\[error\]/i.test(msg) ||
+    // Skip echoed shell script lines like `echo "ERROR: ..."` or `Run ...`
+    const isEchoedShellLine = /^(?:echo\s+|Run\s+|shell:\s+|env:\s*)/i.test(msg);
+    if (isEchoedShellLine) continue;
+
+    const isStrongError =
+      /^(?:##\[error\]|ERROR:|FAIL\b|Error:|FATAL:|AssertionError:|TypeError:|SyntaxError:|ReferenceError:)/i.test(msg) ||
+      /##\[error\]/i.test(msg);
+    const isWeakError =
       /\b(error|failed|failure|fatal|exception|not found|denied|missing|exit code [1-9])\b/i.test(msg);
 
-    if (isErrorLine) {
+    if (isStrongError) {
       if (j) jobName = j;
       if (s) stepName = s;
       const cleaned = msg.replace(/^##\[error\]\s*/i, '').trim();
-      if (cleaned && !errorLines.includes(cleaned)) {
-        errorLines.push(cleaned);
+      if (cleaned && !strongErrorLines.includes(cleaned)) {
+        strongErrorLines.push(cleaned);
+      }
+    } else if (isWeakError) {
+      if (j) jobName = j;
+      if (s) stepName = s;
+      if (!weakErrorLines.includes(msg)) {
+        weakErrorLines.push(msg);
       }
     } else {
       fallbackLines.push(msg);
     }
   }
 
-  const picked = (errorLines.length > 0 ? errorLines : fallbackLines.slice(-6)).slice(0, 10);
-  const summary = picked[0] || 'Workflow run failed (no error lines extracted).';
-  return { jobName, stepName, errorLines: picked, summary };
+  const picked = (
+    strongErrorLines.length > 0
+      ? strongErrorLines
+      : weakErrorLines.length > 0
+        ? weakErrorLines
+        : fallbackLines.slice(-3)
+  ).slice(0, 10);
+  const summary = picked[0] || lines.slice(-1)[0] || 'Workflow run failed (no error lines extracted).';
+  return {
+    jobName,
+    stepName,
+    errorLines: picked,
+    warnings,
+    missingSecrets: Array.from(missingSecrets).sort(),
+    summary,
+  };
 }
 
 /**
@@ -740,6 +802,561 @@ export function buildWorkflowFixInChatPrompt({
 2. Fix the root cause. **NEVER read, print, or ask for secret values in chat** — if a secret is missing, stop and link the user to GitHub Settings → Secrets and variables → Actions.
 3. ${checkInstruction}, commit and push to the branch (if code changed), and **re-trigger the failed workflow/job** (${rerunCmd} once prerequisites exist).
 4. **STOP and ask for explicit owner approval** before modifying security approvals, hash-pinned baselines, RLS policies, coverage thresholds, or lint/TS rules.`;
+}
+
+/**
+ * Pure check deciding whether the Publish popover should auto-poll GitHub Actions status.
+ * Returns true only while a Staging/Production run is queued/in_progress/waiting or PR checks are pending.
+ * @param {{
+ *   stageRun?: { status?: string, conclusion?: string } | null,
+ *   prodRun?: { status?: string, conclusion?: string } | null,
+ *   ci?: { pending?: number } | null,
+ * } | null | undefined} status
+ * @returns {boolean}
+ */
+export function shouldAutoPollCiRun(status) {
+  if (!status || typeof status !== 'object') return false;
+  const isActive = (s) => {
+    const lower = String(s || '').trim().toLowerCase();
+    return Boolean(lower && lower !== 'completed');
+  };
+  if (isActive(status.stageRun?.status)) return true;
+  if (isActive(status.prodRun?.status)) return true;
+  if (Number(status.ci?.pending || 0) > 0) return true;
+  return false;
+}
+
+/**
+ * Formats an elapsed duration in seconds cleanly (`4s`, `1m 12s`, `2m 08s`).
+ * @param {number} elapsedSec
+ * @returns {string}
+ */
+export function formatElapsedTimer(elapsedSec) {
+  const sec = Math.max(0, Math.floor(Number(elapsedSec) || 0));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+/**
+ * Shared 5-state button state machine for Publish steps:
+ * - `blocked`   : disabled, muted, ALWAYS includes a concise inline reason
+ * - `ready`     : enabled primary CTA with clear action verb
+ * - `running`   : disabled (prevents double-submit), active present-participle label + elapsed timer
+ * - `succeeded` : green badge with short SHA / timestamp + optional link
+ * - `failed`    : red badge with concise error reason + retry & Fix-in-Chat flags
+ *
+ * @param {{
+ *   stepLabel: string,
+ *   runningLabel: string,
+ *   allowed?: boolean,
+ *   blockedReason?: string,
+ *   running?: boolean,
+ *   elapsedSec?: number,
+ *   otherStepRunning?: boolean,
+ *   otherStepLabel?: string,
+ *   succeeded?: boolean,
+ *   succeededSha?: string,
+ *   succeededAt?: string,
+ *   failed?: boolean,
+ *   errorReason?: string,
+ *   runUrl?: string,
+ * }} input
+ */
+export function resolvePublishButtonState({
+  stepLabel,
+  runningLabel,
+  allowed = true,
+  blockedReason = '',
+  running = false,
+  elapsedSec = 0,
+  otherStepRunning = false,
+  otherStepLabel = '',
+  succeeded = false,
+  succeededSha = '',
+  succeededAt = '',
+  failed = false,
+  errorReason = '',
+  runUrl = '',
+}) {
+  if (running) {
+    const timer = formatElapsedTimer(elapsedSec);
+    return {
+      state: /** @type {'running'} */ ('running'),
+      label: `${runningLabel} (${timer})`,
+      badge: 'Running',
+      disabled: true,
+      reason: '',
+      runUrl: String(runUrl || ''),
+      canFixInChat: false,
+      canRerun: false,
+    };
+  }
+  if (otherStepRunning) {
+    return {
+      state: /** @type {'blocked'} */ ('blocked'),
+      label: stepLabel,
+      badge: 'Waiting',
+      disabled: true,
+      reason: otherStepLabel
+        ? `Waiting for ${otherStepLabel} to finish.`
+        : 'Another step is currently running in this workspace.',
+      runUrl: String(runUrl || ''),
+      canFixInChat: false,
+      canRerun: false,
+    };
+  }
+  if (failed) {
+    return {
+      state: /** @type {'failed'} */ ('failed'),
+      label: 'Re-run',
+      badge: 'Failed',
+      disabled: !allowed,
+      reason: String(errorReason || blockedReason || 'Previous run failed.').trim(),
+      runUrl: String(runUrl || ''),
+      canFixInChat: true,
+      canRerun: allowed,
+    };
+  }
+  if (succeeded) {
+    const shortSha = String(succeededSha || '').trim().slice(0, 8);
+    const badgeParts = [shortSha ? `${shortSha} ✓` : 'Done ✓'];
+    if (succeededAt) badgeParts.push(String(succeededAt).trim());
+    return {
+      state: /** @type {'succeeded'} */ ('succeeded'),
+      label: 'Re-run',
+      badge: badgeParts.join(' · '),
+      disabled: !allowed,
+      reason: '',
+      runUrl: String(runUrl || ''),
+      canFixInChat: false,
+      canRerun: allowed,
+    };
+  }
+  if (!allowed) {
+    return {
+      state: /** @type {'blocked'} */ ('blocked'),
+      label: stepLabel,
+      badge: 'Locked',
+      disabled: true,
+      reason: String(blockedReason || 'Waiting for required prerequisite before running.').trim(),
+      runUrl: String(runUrl || ''),
+      canFixInChat: false,
+      canRerun: false,
+    };
+  }
+  return {
+    state: /** @type {'ready'} */ ('ready'),
+    label: stepLabel,
+    badge: 'Ready',
+    disabled: false,
+    reason: '',
+    runUrl: String(runUrl || ''),
+    canFixInChat: false,
+    canRerun: false,
+  };
+}
+
+/**
+ * Returns true if a shell step command queues a GitHub Actions workflow (`gh workflow run ...`)
+ * whose exit code 0 only confirms queueing — NOT workflow completion.
+ * @param {string} cmd
+ * @returns {boolean}
+ */
+export function isGhWorkflowDispatchCommand(cmd) {
+  return /\bgh\s+workflow\s+run\b/i.test(String(cmd || ''));
+}
+
+/**
+ * Extracts a numeric GitHub Actions run ID from command stdout/stderr logs.
+ * @param {string} logText
+ * @returns {string}
+ */
+export function extractGhActionsRunId(logText) {
+  const m = String(logText || '').match(/\/actions\/runs\/(\d+)/i);
+  return m && m[1] ? m[1] : '';
+}
+
+/**
+ * Aggregates paginated GitHub `check-runs` API pages (from `--paginate --slurp`)
+ * without requiring `jq` on the host machine.
+ * @param {Array<{ check_runs?: Array<{ name?: string, status?: string, conclusion?: string | null, details_url?: string }> }>} pages
+ */
+export function aggregatePaginatedCheckRuns(pages) {
+  /** @type {Array<{ name: string, status: string, conclusion: string, detailsUrl: string }>} */
+  const runs = [];
+  if (!Array.isArray(pages)) return runs;
+  for (const page of pages) {
+    const list = Array.isArray(page?.check_runs) ? page.check_runs : [];
+    for (const r of list) {
+      if (!r || typeof r !== 'object') continue;
+      runs.push({
+        name: String(r.name || '').trim() || 'check',
+        status: String(r.status || '').trim().toLowerCase(),
+        conclusion: String(r.conclusion || '').trim().toLowerCase(),
+        detailsUrl: String(r.details_url || '').trim(),
+      });
+    }
+  }
+  return runs;
+}
+
+/**
+ * Strict lock evaluator for "Deploy to Staging".
+ * Never unlocks when base CI is missing, pending, failing, required variables are missing,
+ * or another mutating step is already running in this workspace.
+ * @param {{
+ *   baseBranch?: string,
+ *   headSha?: string,
+ *   checkRuns?: Array<{ name?: string, status?: string, conclusion?: string | null, detailsUrl?: string }>,
+ *   missingVars?: string[],
+ *   activeProcessLabel?: string,
+ * }} [input]
+ */
+export function resolveStagingLockState({
+  baseBranch = 'main',
+  headSha = '',
+  checkRuns = [],
+  missingVars = [],
+  activeProcessLabel = '',
+} = {}) {
+  const base = String(baseBranch || 'main').trim() || 'main';
+  const shortSha = String(headSha || '').trim().slice(0, 8);
+  const shaSuffix = shortSha ? ` (${shortSha})` : '';
+
+  if (activeProcessLabel) {
+    return {
+      locked: true,
+      state: /** @type {'blocked'} */ ('blocked'),
+      reason: `Waiting for ${activeProcessLabel} to finish.`,
+      failedCheckName: '',
+      failedCheckUrl: '',
+      done: 0,
+      total: 0,
+      running: 0,
+    };
+  }
+
+  if (Array.isArray(missingVars) && missingVars.length > 0) {
+    return {
+      locked: true,
+      state: /** @type {'blocked'} */ ('blocked'),
+      reason: `Missing required GitHub Actions variable${missingVars.length === 1 ? '' : 's'}: ${missingVars.join(', ')}`,
+      failedCheckName: '',
+      failedCheckUrl: '',
+      done: 0,
+      total: 0,
+      running: 0,
+    };
+  }
+
+  const list = Array.isArray(checkRuns) ? checkRuns : [];
+  if (list.length === 0) {
+    return {
+      locked: true,
+      state: /** @type {'blocked'} */ ('blocked'),
+      reason: `Waiting for ${base} CI to start…${shaSuffix}`,
+      failedCheckName: '',
+      failedCheckUrl: '',
+      done: 0,
+      total: 0,
+      running: 0,
+    };
+  }
+
+  const badConclusions = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure']);
+  let done = 0;
+  let running = 0;
+  let failedCheck = null;
+
+  for (const r of list) {
+    const st = String(r?.status || '').toLowerCase();
+    const conc = String(r?.conclusion || '').toLowerCase();
+    if (st && st !== 'completed') {
+      running += 1;
+    } else {
+      done += 1;
+      if (!failedCheck && badConclusions.has(conc)) {
+        failedCheck = r;
+      }
+    }
+  }
+
+  if (running > 0) {
+    return {
+      locked: true,
+      state: /** @type {'blocked'} */ ('blocked'),
+      reason: `Waiting for ${base} CI (${done}/${list.length} done, ${running} running)…`,
+      failedCheckName: '',
+      failedCheckUrl: '',
+      done,
+      total: list.length,
+      running,
+    };
+  }
+
+  if (failedCheck) {
+    const name = String(failedCheck.name || 'check').trim();
+    return {
+      locked: true,
+      state: /** @type {'failed'} */ ('failed'),
+      reason: `Blocked — ${name} failed on ${base}`,
+      failedCheckName: name,
+      failedCheckUrl: String(failedCheck.detailsUrl || '').trim(),
+      done,
+      total: list.length,
+      running: 0,
+    };
+  }
+
+  return {
+    locked: false,
+    state: /** @type {'ready'} */ ('ready'),
+    reason: `Ready to deploy${shaSuffix}`,
+    failedCheckName: '',
+    failedCheckUrl: '',
+    done,
+    total: list.length,
+    running: 0,
+  };
+}
+
+/**
+ * Pure PR & Merge status pill formatter.
+ * @param {{
+ *   prNumber?: number | string,
+ *   state?: 'open' | 'merging' | 'merged' | 'none',
+ *   ciPassed?: boolean,
+ *   done?: number,
+ *   total?: number,
+ *   baseBranch?: string,
+ *   mergeSha?: string,
+ * }} [input]
+ */
+export function resolvePrMergeStatusPill({
+  prNumber = '',
+  state = 'none',
+  ciPassed = false,
+  done = 0,
+  total = 0,
+  baseBranch = 'main',
+  mergeSha = '',
+} = {}) {
+  const num = String(prNumber || '').replace(/^#/, '').trim();
+  const labelPr = num ? `PR #${num}` : 'PR';
+  const base = String(baseBranch || 'main').trim() || 'main';
+  const shortSha = String(mergeSha || '').trim().slice(0, 8);
+
+  if (state === 'merging') {
+    return { tone: /** @type {'running'} */ ('running'), text: `Merging ${labelPr}…` };
+  }
+  if (state === 'merged') {
+    return {
+      tone: /** @type {'succeeded'} */ ('succeeded'),
+      text: `${labelPr} merged into ${base}${shortSha ? ` (${shortSha})` : ''} ✓`,
+    };
+  }
+  if (state === 'open') {
+    if (ciPassed) {
+      return { tone: /** @type {'ready'} */ ('ready'), text: `${labelPr} ready to merge ✓` };
+    }
+    return {
+      tone: /** @type {'running'} */ ('running'),
+      text: `${labelPr} open — CI running (${done}/${total})`,
+    };
+  }
+  return { tone: /** @type {'idle'} */ ('idle'), text: '' };
+}
+
+/**
+ * Builds the single workspace-scoped `activeProcess` list shown in the top "In Progress" strip.
+ * @param {{
+ *   pushingPr?: boolean,
+ *   mergingPr?: boolean,
+ *   prNumber?: number | string,
+ *   baseBranch?: string,
+ *   baseSha?: string,
+ *   ciDone?: number,
+ *   ciTotal?: number,
+ *   ciRunning?: number,
+ *   ciUrl?: string,
+ *   stageRun?: { status?: string, url?: string, createdAt?: string, headSha?: string } | null,
+ *   prodRun?: { status?: string, url?: string, createdAt?: string, headSha?: string } | null,
+ *   wifRunning?: boolean,
+ *   nowMs?: number,
+ * }} [input]
+ */
+export function buildActiveProcessList({
+  pushingPr = false,
+  mergingPr = false,
+  prNumber = '',
+  baseBranch = 'main',
+  baseSha = '',
+  ciDone = 0,
+  ciTotal = 0,
+  ciRunning = 0,
+  ciUrl = '',
+  stageRun = null,
+  prodRun = null,
+  wifRunning = false,
+  nowMs = Date.now(),
+} = {}) {
+  /** @type {Array<{ id: string, label: string, progress: string, url: string }>} */
+  const items = [];
+  const shortSha = String(baseSha || '').trim().slice(0, 8);
+  /** @param {string | undefined} iso */
+  const elapsedFor = (iso) => {
+    if (!iso) return '';
+    const sec = Math.max(0, Math.floor((nowMs - Date.parse(iso)) / 1000));
+    return Number.isFinite(sec) ? formatElapsedTimer(sec) : '';
+  };
+
+  if (pushingPr) {
+    items.push({ id: 'pr_push', label: 'Pushing PR', progress: 'In progress…', url: '' });
+  }
+  if (mergingPr) {
+    items.push({
+      id: 'pr_merge',
+      label: prNumber ? `Merging PR #${String(prNumber).replace(/^#/, '')}` : 'Merging PR',
+      progress: 'In progress…',
+      url: '',
+    });
+  }
+  if (ciRunning > 0) {
+    items.push({
+      id: 'base_ci',
+      label: `${baseBranch} CI${shortSha ? ` (${shortSha})` : ''}`,
+      progress: `${ciDone}/${ciTotal} done`,
+      url: String(ciUrl || ''),
+    });
+  }
+  if (stageRun?.status && String(stageRun.status).toLowerCase() !== 'completed') {
+    items.push({
+      id: 'stage_deploy',
+      label: `Staging deploy${stageRun.headSha ? ` (${String(stageRun.headSha).slice(0, 8)})` : ''}`,
+      progress: elapsedFor(stageRun.createdAt) || 'Running…',
+      url: String(stageRun.url || ''),
+    });
+  }
+  if (prodRun?.status && String(prodRun.status).toLowerCase() !== 'completed') {
+    items.push({
+      id: 'prod_deploy',
+      label: `Production deploy${prodRun.headSha ? ` (${String(prodRun.headSha).slice(0, 8)})` : ''}`,
+      progress: elapsedFor(prodRun.createdAt) || 'Running…',
+      url: String(prodRun.url || ''),
+    });
+  }
+  if (wifRunning) {
+    items.push({ id: 'wif_setup', label: 'Keyless WIF setup', progress: 'Running…', url: '' });
+  }
+
+  return items;
+}
+
+/**
+ * Returns true when a `gcloud` error requires interactive browser re-authentication.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isGcloudReauthError(text) {
+  return /(?:Reauthentication failed|invalid_grant|cannot prompt during non-interactive execution|refresh token.*expired|Reauthentication required)/i.test(
+    String(text || ''),
+  );
+}
+
+const SECRET_LIKE_ENV_RE =
+  /(?:_SECRET$|_SECRET_|_PASSWORD$|_PASS$|_TOKEN$|_KEY$|_APIKEY$|_CREDENTIAL|_PRIVATE|DATABASE_URL|PGPASSWORD|COOKIE_SECRET|SESSION_SECRET)/i;
+
+/**
+ * Strict guardrail: returns true for any environment variable name that looks like a secret.
+ * PipeGravity never reads, displays, or asks for secret values in UI or chat.
+ * @param {string} name
+ * @returns {boolean}
+ */
+export function isSecretLikeEnvName(name) {
+  const clean = String(name || '').trim().toUpperCase();
+  if (!clean) return true;
+  return SECRET_LIKE_ENV_RE.test(clean);
+}
+
+/**
+ * Parses a failed deploy log for a missing Cloud Run env var name (never secret values).
+ * @param {string} rawLog
+ */
+export function parseMissingCloudRunEnvVar(rawLog) {
+  const clean = stripLogAnsi(rawLog);
+  const patterns = [
+    /ERROR:\s*Missing required env(?:\s+var)?[:\s]+([A-Z][A-Z0-9_]{2,})/i,
+    /Missing required environment variable[:\s]+([A-Z][A-Z0-9_]{2,})/i,
+    /\benv\s+var\s+([A-Z][A-Z0-9_]{2,})\s+(?:is\s+)?(?:missing|required|not set)\b/i,
+  ];
+  for (const re of patterns) {
+    const m = clean.match(re);
+    if (m && m[1]) {
+      const varName = m[1].trim().toUpperCase();
+      const isSecret = isSecretLikeEnvName(varName);
+      return {
+        found: true,
+        varName,
+        isSecret,
+        reason: isSecret
+          ? `${varName} looks like a secret — add it directly in GitHub Settings → Secrets or Cloud Secret Manager (never in chat/UI).`
+          : '',
+      };
+    }
+  }
+  return { found: false, varName: '', isSecret: false, reason: '' };
+}
+
+/**
+ * Builds safe argv for `gcloud run services update --update-env-vars=<NAME>=<VALUE> --quiet`.
+ * Strictly rejects secret-like names, shell metacharacters, and invalid GCP identifiers.
+ * @param {{ service: string, projectId: string, region: string, name: string, value: string }} input
+ */
+export function buildCloudRunUpdateEnvArgs({ service, projectId, region, name, value }) {
+  const cleanService = String(service || '').trim();
+  const cleanProject = String(projectId || '').trim();
+  const cleanRegion = String(region || '').trim();
+  const cleanName = String(name || '').trim().toUpperCase();
+  const cleanVal = String(value ?? '');
+
+  if (!/^[a-z][a-z0-9-]{0,62}$/.test(cleanService)) {
+    return { ok: false, args: [], error: 'Invalid Cloud Run service name.' };
+  }
+  if (!/^[a-z][a-z0-9-]{4,29}$/.test(cleanProject)) {
+    return { ok: false, args: [], error: 'Invalid Google Cloud project ID.' };
+  }
+  if (!/^[a-z]+-[a-z0-9]+\d+$/.test(cleanRegion)) {
+    return { ok: false, args: [], error: 'Invalid Google Cloud region.' };
+  }
+  if (!/^[A-Z][A-Z0-9_]{1,127}$/.test(cleanName)) {
+    return { ok: false, args: [], error: 'Invalid environment variable name.' };
+  }
+  if (isSecretLikeEnvName(cleanName)) {
+    return {
+      ok: false,
+      args: [],
+      error: `Refusing to set secret-like variable "${cleanName}" in UI — use GitHub Settings → Secrets or Cloud Secret Manager.`,
+    };
+  }
+  if (/[\r\n]/.test(cleanVal)) {
+    return { ok: false, args: [], error: 'Env var value cannot contain newlines.' };
+  }
+  return {
+    ok: true,
+    error: '',
+    args: [
+      'run',
+      'services',
+      'update',
+      cleanService,
+      `--project=${cleanProject}`,
+      `--region=${cleanRegion}`,
+      `--update-env-vars=${cleanName}=${cleanVal}`,
+      '--quiet',
+    ],
+  };
 }
 
 /**

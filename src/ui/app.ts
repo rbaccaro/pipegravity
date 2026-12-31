@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { ICONS } from './icons';
 import {
   CI_STRATEGY_OPTIONS,
+  buildActiveProcessList,
   buildWorkflowFixInChatPrompt,
   buildWorkspaceDisconnectPatch,
   createProdConfirmController,
@@ -15,11 +16,15 @@ import {
   extractPrePushEnvHint,
   getCliInstallCommand,
   groupBranchesForDropdown,
+  isGcloudReauthError,
+  parseMissingCloudRunEnvVar,
   resolveAdaptivePublishState,
   resolveCloudConnectionState,
   resolveDeployRows,
   resolveGithubConnectionState,
+  resolvePublishButtonState,
   resolvePublishNextAction,
+  shouldAutoPollCiRun,
   suggestConventionalPrTitle,
   waitForStepStatus,
 } from '../server/connection-model.mjs';
@@ -317,6 +322,117 @@ let workflowPreflightCache: {
 } | null = null;
 let deployDispatchBusy: 'stage' | 'prod' | null = null;
 let deployDispatchError = '';
+let ciPollTimer: number | null = null;
+let failedRunSummaryCache = new Map<string, string>();
+let envFixValueDraft = '';
+let envFixBusy = false;
+
+function stopCiAutoPolling(): void {
+  if (ciPollTimer !== null) {
+    window.clearInterval(ciPollTimer);
+    ciPollTimer = null;
+  }
+}
+
+async function fetchFailedRunSummaryIfNeeded(
+  run: { databaseId?: number; url?: string; conclusion?: string } | null | undefined,
+  wfFile: string,
+): Promise<void> {
+  if (!run?.databaseId || run.conclusion !== 'failure') return;
+  const key = String(run.databaseId);
+  if (failedRunSummaryCache.has(key)) return;
+  failedRunSummaryCache.set(key, '');
+  try {
+    const res = await callAppTool('app_get_workflow_run_failure', {
+      runId: key,
+      workflowName: wfFile || 'workflow',
+      runUrl: run.url || '',
+    });
+    const data = res.structuredContent as { ok?: boolean; summary?: string; errorLines?: string[]; stepName?: string } | undefined;
+    if (data?.ok && (data.summary || (data.errorLines && data.errorLines.length > 0))) {
+      const joined =
+        Array.isArray(data.errorLines) && data.errorLines.length > 0
+          ? data.errorLines.slice(0, 6).join('\n')
+          : data.summary || '';
+      failedRunSummaryCache.set(key, data.stepName ? `${data.stepName}:\n${joined}` : joined);
+      if (publishPopoverOpen) renderPublishPopover();
+    }
+  } catch {
+    // non-fatal; user can still click Fix in Chat
+  }
+}
+
+function saveLastRunCache(ws: string, data: NonNullable<typeof ciStatusCache>): void {
+  if (!ws) return;
+  try {
+    localStorage.setItem(
+      `pipegravity:lastRun:${ws}`,
+      JSON.stringify({
+        stageRun: data.stageRun || null,
+        prodRun: data.prodRun || null,
+        checkedAt: data.checkedAt || Date.now(),
+      }),
+    );
+  } catch {
+    // ignore storage errors in restricted webviews
+  }
+}
+
+function restoreLastRunCache(ws: string): void {
+  if (!ws || (ciStatusCache && ciStatusCache.workspace === ws)) return;
+  try {
+    const raw = localStorage.getItem(`pipegravity:lastRun:${ws}`);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as {
+      stageRun?: NonNullable<typeof ciStatusCache>['stageRun'];
+      prodRun?: NonNullable<typeof ciStatusCache>['prodRun'];
+      checkedAt?: number;
+    };
+    if (parsed.stageRun || parsed.prodRun) {
+      ciStatusCache = {
+        workspace: ws,
+        checkedAt: parsed.checkedAt || 0,
+        headSha: '',
+        prUrl: '',
+        ci: { ok: false, ciPassed: false, passed: 0, failed: 0, pending: 0, total: 0 },
+        stageRun: parsed.stageRun || null,
+        prodRun: parsed.prodRun || null,
+        stageValidForHead: false,
+      };
+    }
+  } catch {
+    // ignore corrupt cache
+  }
+}
+
+function syncCiAutoPolling(): void {
+  if (!publishPopoverOpen || !snapshot || !shouldAutoPollCiRun(ciStatusCache)) {
+    stopCiAutoPolling();
+    return;
+  }
+  if (ciPollTimer !== null) return;
+  ciPollTimer = window.setInterval(async () => {
+    if (!publishPopoverOpen || !snapshot) {
+      stopCiAutoPolling();
+      return;
+    }
+    try {
+      const ciRes = await callAppTool('app_get_ci_status', {});
+      const ciData = ciRes.structuredContent as Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'> | undefined;
+      if (ciData && snapshot) {
+        ciStatusCache = { workspace: snapshot.workspace, checkedAt: Date.now(), ...ciData };
+        renderPublishPopover();
+        void fetchFailedRunSummaryIfNeeded(ciData.stageRun, snapshot.stack.workflows?.stage?.file || 'stage');
+        void fetchFailedRunSummaryIfNeeded(ciData.prodRun, snapshot.stack.workflows?.prod?.file || 'prod');
+        if (!shouldAutoPollCiRun(ciStatusCache)) {
+          stopCiAutoPolling();
+        }
+      }
+    } catch {
+      stopCiAutoPolling();
+    }
+  }, 15_000);
+}
 let ciStatusLoading = false;
 let useFastStageDeploy = false;
 type PublishStepCardId =
@@ -915,7 +1031,10 @@ function setPublishPopoverOpen(open: boolean) {
   publishPopoverOpen = open;
   if (open) {
     publishStageOverrides = {};
+    if (snapshot?.workspace) restoreLastRunCache(snapshot.workspace);
+    syncCiAutoPolling();
   } else {
+    stopCiAutoPolling();
     wfProdConfirm.cancel();
     pendingPrAction = null;
     pendingPrTitleDraft = '';
@@ -2465,19 +2584,40 @@ function renderPublishPopover() {
               prodDone: Boolean(prodUrl && snapshot.steps.deploy_prod?.status === 'passed'),
               prodReason: deployRows.prodRow?.reason || '',
             });
-            const nextActionDisabled =
-              nextAction.id === 'done' ||
-              (nextAction.id === 'deploy_stage' && !deployRows.stageRow?.allowed) ||
-              (nextAction.id === 'promote_prod' && !deployRows.prodRow?.allowed);
-            const nextActionHtml = `<div style="display:flex;flex-direction:column;gap:4px;margin-bottom:4px;">
-              <button id="btn-publish-next-action" class="pg-btn ${nextAction.blocked ? '' : 'primary'}" type="button" data-next-action="${escapeHtml(nextAction.id)}" ${nextActionDisabled || deployDispatchBusy ? 'disabled' : ''} style="width:100%;justify-content:center;font-weight:600;">
-                ${escapeHtml(deployDispatchBusy ? (deployDispatchBusy === 'prod' ? 'Dispatching Production…' : 'Dispatching Staging…') : nextAction.label)}
-              </button>
-              <div class="pg-subtitle" style="font-size:10.5px;text-align:center;">${escapeHtml(nextAction.reason)}</div>
-            </div>`;
+            const activeProcesses = buildActiveProcessList({
+              baseBranch: snapshot.stack.baseBranch || snapshot.git.defaultBranch || 'main',
+              baseSha: ciForWs?.stageRemoteSha || ciForWs?.remoteSha || '',
+              ciDone: (ciForWs?.ci?.passed || 0) + (ciForWs?.ci?.failed || 0),
+              ciTotal: ciForWs?.ci?.total || 0,
+              ciRunning: ciForWs?.ci?.pending || 0,
+              ciUrl: ciForWs?.prUrl || '',
+              stageRun: ciForWs?.stageRun || null,
+              prodRun: ciForWs?.prodRun || null,
+              wifRunning: false,
+            });
+            const inProgressHtml =
+              activeProcesses.length > 0
+                ? `<div class="pg-pub-health-strip" role="status" style="flex-direction:column;align-items:stretch;gap:4px;margin-bottom:4px;">
+                    <div style="font-size:10.5px;font-weight:600;color:var(--pg-warning);">In Progress (${activeProcesses.length})</div>
+                    ${activeProcesses
+                      .map(
+                        (p) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10.5px;">
+                          <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><strong>${escapeHtml(p.label)}</strong> · ${escapeHtml(p.progress)}</span>
+                          ${p.url ? `<button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(p.url)}" style="font-size:10px;flex-shrink:0;">Live ↗</button>` : ''}
+                        </div>`,
+                      )
+                      .join('')}
+                  </div>`
+                : '';
+            const nextActionHtml =
+              inProgressHtml +
+              (nextAction.reason
+                ? `<div class="pg-subtitle" style="font-size:10.5px;margin-bottom:4px;">${escapeHtml(nextAction.reason)}</div>`
+                : '');
             const renderRunMetaStrip = (
-              run: { databaseId?: number; url?: string; status?: string; conclusion?: string; createdAt?: string } | null | undefined,
+              run: { databaseId?: number; url?: string; status?: string; conclusion?: string; createdAt?: string; updatedAt?: string } | null | undefined,
               wfFile: string,
+              target: 'stage' | 'prod',
             ): string => {
               if (!run?.url && !run?.status) return '';
               const statusText =
@@ -2495,38 +2635,119 @@ function renderPublishPopover() {
                   elapsed = sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${sec % 60}s`;
                 }
               }
-              return `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:2px 4px 4px;font-size:10.5px;">
-                ${statusText ? `<span class="pg-badge ${run.conclusion === 'failure' ? 'danger' : run.conclusion === 'success' ? 'success' : 'warning'}" style="font-size:10px;">${escapeHtml(statusText)}${elapsed ? ` · ${escapeHtml(elapsed)}` : ''}</span>` : ''}
-                ${run.url ? `<button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(run.url)}">Latest run ↗</button>` : ''}
+              const cachedErr = run.conclusion === 'failure' && run.databaseId ? failedRunSummaryCache.get(String(run.databaseId)) || '' : '';
+              const missingEnv = cachedErr ? parseMissingCloudRunEnvVar(cachedErr) : { found: false, varName: '', isSecret: false, reason: '' };
+              const reauthNeeded = Boolean(cachedErr && isGcloudReauthError(cachedErr));
+              const svcName = target === 'prod' ? (snapshot?.stack.cloud?.prodService || '') : (snapshot?.stack.cloud?.stageService || '');
+              const projId = snapshot?.stack.cloud?.gcpProjectId || '';
+              const reg = snapshot?.stack.cloud?.gcpRegion || '';
+              return `<div style="display:flex;flex-direction:column;gap:4px;padding:2px 4px 4px;font-size:10.5px;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  ${statusText ? `<span class="pg-badge ${run.conclusion === 'failure' ? 'danger' : run.conclusion === 'success' ? 'success' : 'warning'}" style="font-size:10px;">${escapeHtml(statusText)}${elapsed ? ` · ${escapeHtml(elapsed)}` : ''}</span>` : ''}
+                  ${run.url ? `<button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(run.url)}">Latest run ↗</button>` : ''}
+                  ${
+                    run.conclusion === 'failure' && run.databaseId
+                      ? `<button class="pg-pub-link-btn" type="button" data-fix-workflow-run="${escapeHtml(String(run.databaseId))}" data-fix-workflow-name="${escapeHtml(wfFile)}" data-fix-workflow-url="${escapeHtml(run.url || '')}">Fix in Chat</button>
+                         <button class="pg-pub-link-btn" type="button" data-rerun-workflow-target="${target}">Re-run</button>`
+                      : ''
+                  }
+                </div>
+                ${cachedErr ? `<div class="pg-subtitle" style="font-size:10px;color:var(--pg-danger);word-break:break-word;white-space:pre-line;">${escapeHtml(cachedErr)}</div>` : ''}
                 ${
-                  run.conclusion === 'failure' && run.databaseId
-                    ? `<button class="pg-pub-link-btn" type="button" data-fix-workflow-run="${escapeHtml(String(run.databaseId))}" data-fix-workflow-name="${escapeHtml(wfFile)}" data-fix-workflow-url="${escapeHtml(run.url || '')}">Fix in Chat</button>`
-                    : ''
+                  reauthNeeded
+                    ? `<div class="pg-confirm-box" style="margin-top:2px;">
+                         <span><strong>Google Cloud session expired</strong> — reconnect without using a terminal.</span>
+                         <button class="pg-btn primary" type="button" data-open-cloud-settings="1" style="align-self:flex-start;">Reconnect Google Cloud</button>
+                       </div>`
+                    : missingEnv.found && missingEnv.isSecret
+                      ? `<div class="pg-subtitle" style="font-size:10px;color:var(--pg-warning);">${escapeHtml(missingEnv.reason)}</div>`
+                      : missingEnv.found && !missingEnv.isSecret && svcName && projId && reg
+                        ? `<div class="pg-confirm-box" style="margin-top:2px;gap:5px;">
+                             <span>Missing non-secret env var <strong class="mono">${escapeHtml(missingEnv.varName)}</strong> on <code class="mono">${escapeHtml(svcName)}</code> (${escapeHtml(projId)} · ${escapeHtml(reg)}):</span>
+                             <input class="pg-input mono" type="text" data-env-fix-input="${escapeHtml(missingEnv.varName)}" placeholder="Enter value for ${escapeHtml(missingEnv.varName)}" value="${escapeHtml(envFixValueDraft)}" style="height:26px;font-size:11px;" />
+                             <button class="pg-btn primary" type="button" data-apply-env-fix="${escapeHtml(missingEnv.varName)}" data-env-fix-service="${escapeHtml(svcName)}" data-env-fix-project="${escapeHtml(projId)}" data-env-fix-region="${escapeHtml(reg)}" data-env-fix-target="${target}" ${envFixBusy ? 'disabled' : ''} style="align-self:flex-start;height:26px;font-size:11px;">${envFixBusy ? 'Updating…' : 'Set on Service & Re-run Deploy'}</button>
+                           </div>`
+                        : ''
                 }
               </div>`;
             };
             const renderDeployRowsHtml = () => {
+              const stageElapsedSec = ciForWs?.stageRun?.createdAt
+                ? Math.max(0, Math.floor((Date.now() - Date.parse(ciForWs.stageRun.createdAt)) / 1000))
+                : 0;
+              const prodElapsedSec = ciForWs?.prodRun?.createdAt
+                ? Math.max(0, Math.floor((Date.now() - Date.parse(ciForWs.prodRun.createdAt)) / 1000))
+                : 0;
+              const stageRunning =
+                deployDispatchBusy === 'stage' ||
+                Boolean(ciForWs?.stageRun?.status && ciForWs.stageRun.status.toLowerCase() !== 'completed');
+              const prodRunning =
+                deployDispatchBusy === 'prod' ||
+                Boolean(ciForWs?.prodRun?.status && ciForWs.prodRun.status.toLowerCase() !== 'completed');
+              const stageBtnState = deployRows.stageRow
+                ? resolvePublishButtonState({
+                    stepLabel: 'Run',
+                    runningLabel: 'Deploying…',
+                    allowed: deployRows.stageRow.allowed,
+                    blockedReason: deployRows.stageRow.reason,
+                    running: stageRunning,
+                    elapsedSec: stageElapsedSec,
+                    otherStepRunning: prodRunning || isRunning,
+                    otherStepLabel: prodRunning ? 'Production deploy' : 'current step',
+                    succeeded: stageValid,
+                    succeededSha: ciForWs?.stageRun?.headSha || '',
+                    failed: ciForWs?.stageRun?.conclusion === 'failure',
+                    errorReason:
+                      (ciForWs?.stageRun?.databaseId
+                        ? failedRunSummaryCache.get(String(ciForWs.stageRun.databaseId))
+                        : '') || '',
+                    runUrl: ciForWs?.stageRun?.url || '',
+                  })
+                : null;
+              const prodBtnState = deployRows.prodRow
+                ? resolvePublishButtonState({
+                    stepLabel: 'Run',
+                    runningLabel: 'Deploying…',
+                    allowed: deployRows.prodRow.allowed,
+                    blockedReason: deployRows.prodRow.reason,
+                    running: prodRunning,
+                    elapsedSec: prodElapsedSec,
+                    otherStepRunning: stageRunning || isRunning,
+                    otherStepLabel: stageRunning ? 'Staging deploy' : 'current step',
+                    succeeded: ciForWs?.prodRun?.conclusion === 'success',
+                    succeededSha: ciForWs?.prodRun?.headSha || '',
+                    failed: ciForWs?.prodRun?.conclusion === 'failure',
+                    errorReason:
+                      (ciForWs?.prodRun?.databaseId
+                        ? failedRunSummaryCache.get(String(ciForWs.prodRun.databaseId))
+                        : '') || '',
+                    runUrl: ciForWs?.prodRun?.url || '',
+                  })
+                : null;
+              const badgeClass = (st: string) =>
+                st === 'succeeded' ? 'success' : st === 'failed' ? 'danger' : st === 'running' || st === 'blocked' ? 'warning' : 'success';
+
               const stageHtml = deployRows.stageRow
                 ? deployRows.stageRow.mode === 'workflow'
-                  ? stageValid
+                  ? stageValid && stageBtnState
                     ? `<details class="pg-pub-stage">
                         <summary class="pg-pub-stage-header-row" style="cursor:pointer;">
                           <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.cloud}<span>2 · Deploy to Staging</span></span>
-                          <span class="pg-badge success">Done</span>
+                          <span class="pg-badge success">${escapeHtml(stageBtnState.badge)}</span>
                         </summary>
                         <div class="pg-pub-stage-header-row" style="padding-top:4px;">
-                          <button id="btn-ci-deploy-stage" class="pg-pub-stage-run-btn" type="button" ${!deployRows.stageRow.allowed ? 'disabled' : ''} title="${escapeHtml(deployRows.stageRow.reason || `Dispatch ${deployRows.stageRow.workflowFile}`)}">${ICONS.play}<span>Re-run</span></button>
+                          <button id="btn-ci-deploy-stage" class="pg-pub-stage-run-btn" type="button" ${stageBtnState.disabled ? 'disabled' : ''} title="${escapeHtml(stageBtnState.reason || `Dispatch ${deployRows.stageRow.workflowFile}`)}">${ICONS.play}<span>${escapeHtml(stageBtnState.label)}</span></button>
                           ${ciForWs?.stageRun?.url ? `<button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(ciForWs.stageRun.url)}">Latest run ↗</button>` : ''}
                         </div>
                       </details>`
                     : `<div class="pg-pub-stage ${ciPassed && !stageValid ? 'is-current' : ''}">
                         <div class="pg-pub-stage-header-row">
                           <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.cloud}<span>2 · Deploy to Staging</span></span>
-                          <span class="pg-badge ${deployRows.stageRow.allowed ? 'success' : 'warning'}">${deployRows.stageRow.allowed ? 'Ready' : 'Locked'}</span>
-                          <button id="btn-ci-deploy-stage" class="pg-pub-stage-run-btn" type="button" ${!deployRows.stageRow.allowed ? 'disabled' : ''} title="${escapeHtml(deployRows.stageRow.reason || `Dispatch ${deployRows.stageRow.workflowFile}`)}">${ICONS.play}<span>Run</span></button>
+                          <span class="pg-badge ${badgeClass(stageBtnState?.state || 'blocked')}">${escapeHtml(stageBtnState?.badge || 'Locked')}</span>
+                          <button id="btn-ci-deploy-stage" class="pg-pub-stage-run-btn" type="button" ${stageBtnState?.disabled ? 'disabled' : ''} title="${escapeHtml(stageBtnState?.reason || `Dispatch ${deployRows.stageRow.workflowFile}`)}">${ICONS.play}<span>${escapeHtml(stageBtnState?.label || 'Run')}</span></button>
                         </div>
-                        ${!deployRows.stageRow.allowed ? `<div class="pg-subtitle" style="font-size:10px;padding:0 4px 4px;">${escapeHtml(deployRows.stageRow.reason)}</div>` : ''}
-                        ${renderRunMetaStrip(ciForWs?.stageRun, deployRows.stageRow.workflowFile)}
+                        ${stageBtnState?.reason ? `<div class="pg-subtitle" style="font-size:10px;padding:0 4px 4px;${stageBtnState.state === 'failed' ? 'color:var(--pg-danger);' : ''}">${escapeHtml(stageBtnState.reason)}</div>` : ''}
+                        ${renderRunMetaStrip(ciForWs?.stageRun, deployRows.stageRow.workflowFile, 'stage')}
                       </div>`
                   : `<div class="pg-pub-stage">
                       <div class="pg-pub-stage-header-row">
@@ -2540,11 +2761,11 @@ function renderPublishPopover() {
                   ? `<div class="pg-pub-stage ${stageValid ? 'is-current' : ''}">
                       <div class="pg-pub-stage-header-row">
                         <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.globe}<span>3 · Promote to Production</span></span>
-                        <span class="pg-badge ${deployRows.prodRow.allowed ? '' : 'warning'}">${deployRows.prodRow.allowed ? 'Ready' : 'Locked'}</span>
-                        <button id="btn-ci-promote-prod" class="pg-pub-stage-run-btn" type="button" ${!deployRows.prodRow.allowed ? 'disabled' : ''} title="${escapeHtml(deployRows.prodRow.reason || `Dispatch ${deployRows.prodRow.workflowFile}`)}">${ICONS.play}<span>Run</span></button>
+                        <span class="pg-badge ${badgeClass(prodBtnState?.state || 'blocked')}">${escapeHtml(prodBtnState?.badge || 'Locked')}</span>
+                        <button id="btn-ci-promote-prod" class="pg-pub-stage-run-btn" type="button" ${prodBtnState?.disabled ? 'disabled' : ''} title="${escapeHtml(prodBtnState?.reason || `Dispatch ${deployRows.prodRow.workflowFile}`)}">${ICONS.play}<span>${escapeHtml(prodBtnState?.label || 'Run')}</span></button>
                       </div>
-                      ${!deployRows.prodRow.allowed ? `<div class="pg-subtitle" style="font-size:10px;padding:0 4px 4px;">${escapeHtml(deployRows.prodRow.reason)}</div>` : ''}
-                      ${renderRunMetaStrip(ciForWs?.prodRun, deployRows.prodRow.workflowFile)}
+                      ${prodBtnState?.reason ? `<div class="pg-subtitle" style="font-size:10px;padding:0 4px 4px;${prodBtnState.state === 'failed' ? 'color:var(--pg-danger);' : ''}">${escapeHtml(prodBtnState.reason)}</div>` : ''}
+                      ${renderRunMetaStrip(ciForWs?.prodRun, deployRows.prodRow.workflowFile, 'prod')}
                     </div>`
                   : `<div class="pg-pub-stage">
                       <div class="pg-pub-stage-header-row">
@@ -2711,33 +2932,6 @@ function renderPublishPopover() {
     });
   }
 
-  pop.querySelector('#btn-publish-next-action')?.addEventListener('click', () => {
-    const btn = pop.querySelector('#btn-publish-next-action') as HTMLButtonElement | null;
-    const action = btn?.dataset.nextAction || '';
-    if (action === 'connect') {
-      (pop.querySelector('#btn-pub-connect-github') as HTMLButtonElement | null)?.click();
-    } else if (action === 'send_pr') {
-      (pop.querySelector('#btn-ci-send-pr') as HTMLButtonElement | null)?.click();
-    } else if (action === 'merge_pr') {
-      const mergeBtn =
-        (pop.querySelector('#btn-ci-merge-cleanup') as HTMLButtonElement | null) ||
-        (pop.querySelector('#btn-ci-send-pr') as HTMLButtonElement | null);
-      mergeBtn?.click();
-    } else if (action === 'wait_ci') {
-      (pop.querySelector('#btn-ci-refresh') as HTMLButtonElement | null)?.click();
-    } else if (action === 'deploy_stage') {
-      const stageBtn =
-        (pop.querySelector('#btn-ci-deploy-stage') as HTMLButtonElement | null) ||
-        (pop.querySelector('[data-run-local-step]') as HTMLButtonElement | null);
-      stageBtn?.click();
-    } else if (action === 'promote_prod') {
-      const prodBtn =
-        (pop.querySelector('#btn-ci-promote-prod') as HTMLButtonElement | null) ||
-        (pop.querySelector('[data-req-local-confirm="deploy_prod"]') as HTMLButtonElement | null);
-      prodBtn?.click();
-    }
-  });
-
   pop.querySelector('#btn-preflight-recheck')?.addEventListener('click', async () => {
     const target = workflowPreflightCache?.target || 'stage';
     const preRes = await callAppTool('app_check_workflow_preflight', { target });
@@ -2772,6 +2966,10 @@ function renderPublishPopover() {
     const data = res.structuredContent as Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'> | undefined;
     if (data) {
       ciStatusCache = { workspace: snapshot.workspace, checkedAt: Date.now(), ...data };
+      saveLastRunCache(snapshot.workspace, ciStatusCache);
+      syncCiAutoPolling();
+      void fetchFailedRunSummaryIfNeeded(data.stageRun, snapshot.stack.workflows?.stage?.file || 'stage');
+      void fetchFailedRunSummaryIfNeeded(data.prodRun, snapshot.stack.workflows?.prod?.file || 'prod');
     }
     await maybeAutoSyncMergedBranch();
     renderPublishPopover();
@@ -2827,6 +3025,72 @@ function renderPublishPopover() {
         fastCheck: snapshot?.stack.gates.fastCheck || '',
       });
       void sendPromptToAgent(prompt, `Sent ${checkName} to chat.`);
+    });
+  });
+
+  pop.querySelectorAll('[data-open-cloud-settings]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      publishPopoverOpen = false;
+      settingsScope = 'hosting';
+      openDrawer('settings');
+      renderPublishPopover();
+      renderSettingsDrawer();
+    });
+  });
+
+  pop.querySelectorAll<HTMLInputElement>('[data-env-fix-input]').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      envFixValueDraft = inp.value;
+    });
+  });
+
+  pop.querySelectorAll<HTMLButtonElement>('[data-apply-env-fix]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const varName = btn.dataset.applyEnvFix || '';
+      const service = btn.dataset.envFixService || '';
+      const projectId = btn.dataset.envFixProject || '';
+      const region = btn.dataset.envFixRegion || '';
+      const target = btn.dataset.envFixTarget === 'prod' ? 'prod' : 'stage';
+      const val = envFixValueDraft.trim();
+      if (!varName || !val) {
+        showToast(`Enter a value for ${varName || 'the env var'} first.`);
+        return;
+      }
+      envFixBusy = true;
+      renderPublishPopover();
+      try {
+        const res = await callAppTool('app_set_cloudrun_env_var', {
+          service,
+          projectId,
+          region,
+          name: varName,
+          value: val,
+        });
+        const data = res.structuredContent as { ok?: boolean; reauthRequired?: boolean; error?: string } | undefined;
+        if (res.isError || !data?.ok) {
+          showToast(
+            data?.reauthRequired
+              ? 'Google Cloud session expired — click Reconnect Google Cloud.'
+              : data?.error || `Could not set ${varName}.`,
+          );
+          return;
+        }
+        envFixValueDraft = '';
+        showToast(`Set ${varName} on ${service} — re-running deploy…`);
+        if (target === 'stage') (pop.querySelector('#btn-ci-deploy-stage') as HTMLButtonElement | null)?.click();
+        else (pop.querySelector('#btn-ci-promote-prod') as HTMLButtonElement | null)?.click();
+      } finally {
+        envFixBusy = false;
+        renderPublishPopover();
+      }
+    });
+  });
+
+  pop.querySelectorAll('[data-rerun-workflow-target]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = (btn as HTMLElement).dataset.rerunWorkflowTarget;
+      if (target === 'stage') (pop.querySelector('#btn-ci-deploy-stage') as HTMLButtonElement | null)?.click();
+      if (target === 'prod') (pop.querySelector('#btn-ci-promote-prod') as HTMLButtonElement | null)?.click();
     });
   });
 
@@ -3073,6 +3337,8 @@ function renderPublishPopover() {
         const ciData = ciRes.structuredContent as Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'> | undefined;
         if (ciData && snapshot) {
           ciStatusCache = { workspace: snapshot.workspace, checkedAt: Date.now(), ...ciData };
+          syncCiAutoPolling();
+          void fetchFailedRunSummaryIfNeeded(ciData.stageRun, snapshot.stack.workflows?.stage?.file || 'stage');
         }
       }
     } finally {
@@ -3147,6 +3413,8 @@ function renderPublishPopover() {
         const ciData = ciRes.structuredContent as Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'> | undefined;
         if (ciData && snapshot) {
           ciStatusCache = { workspace: snapshot.workspace, checkedAt: Date.now(), ...ciData };
+          syncCiAutoPolling();
+          void fetchFailedRunSummaryIfNeeded(ciData.stageRun, snapshot.stack.workflows?.stage?.file || 'stage');
         }
       }
     } finally {
@@ -6059,9 +6327,13 @@ function renderSettingsDrawer() {
               ? `<div class="pg-subtitle" style="font-size:11px;color:var(--pg-warning);">⚠ ${escapeHtml(st.driftWarnings.join(' '))}</div>`
               : ''
           }
-          <div class="pg-actions-row nowrap">
-            <button id="btn-wif-disconnect" class="pg-btn" type="button">Disconnect</button>
-          </div>
+          ${
+            cloudConn.state === 'connected'
+              ? ''
+              : `<div class="pg-actions-row nowrap">
+                   <button id="btn-wif-disconnect" class="pg-btn" type="button">Disconnect</button>
+                 </div>`
+          }
         </div>`;
       }
       if (st.state === 'missing_secrets') {
@@ -6145,10 +6417,10 @@ function renderSettingsDrawer() {
                  ${cloudConn.stageService || cloudConn.stageWorkflow ? `<label class="pg-field-label">Staging<input class="pg-input mono" type="text" readonly value="${escapeHtml(cloudConn.stageService || cloudConn.stageWorkflow)}" /></label>` : ''}
                  ${cloudConn.prodService || cloudConn.prodWorkflow ? `<label class="pg-field-label">Production<input class="pg-input mono" type="text" readonly value="${escapeHtml(cloudConn.prodService || cloudConn.prodWorkflow)}" /></label>` : ''}
                </div>
-               <div class="pg-actions-row">
+               <div class="pg-actions-row nowrap">
                  <button id="btn-cloud-readonly-disconnect" class="pg-btn" type="button">Disconnect</button>
-                 ${draft.prodUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(draft.prodUrl)}" type="button">Open Production ↗</button>` : ''}
-                 ${draft.stageUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(draft.stageUrl)}" type="button">Open Staging ↗</button>` : ''}
+                 ${draft.prodUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(draft.prodUrl)}" type="button">Production ↗</button>` : ''}
+                 ${draft.stageUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(draft.stageUrl)}" type="button">Staging ↗</button>` : ''}
                </div>
              </div>`
           : ''
@@ -7692,6 +7964,12 @@ function renderSettingsDrawer() {
 }
 
 function resetPreviewStateForWorkspaceSwitch(nextWs: string) {
+  stopCiAutoPolling();
+  deployDispatchBusy = null;
+  deployDispatchError = '';
+  envFixValueDraft = '';
+  envFixBusy = false;
+  failedRunSummaryCache.clear();
   pinnedWorkspace = nextWs;
   loadedBridgeOrigin = '';
   loadedWorkspace = '';
