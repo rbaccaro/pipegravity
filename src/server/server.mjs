@@ -5798,32 +5798,48 @@ async function handleToolCall(name, args = {}) {
               ? 'success'
               : 'missing';
     let targetCiUrl = '';
-    // Fix misleading "No CI run reported" when a workflow run is still queued on GitHub
-    if (targetCiStatus === 'missing' && targetShaForCi) {
+    // Always check GitHub Actions runs on the exact default-branch HEAD SHA so Deploy
+    // stays locked as "Waiting for CI" (with live run link) whenever ANY workflow on
+    // that exact commit is queued/in_progress — or locked on failure/cancelled!
+    if (targetShaForCi) {
       try {
         const queuedRaw = execFileSync(
           ghBin,
-          ['run', 'list', '--branch', baseBranchForCi, '--limit', '5', '--json', 'databaseId,status,headSha,url'],
+          [
+            'run',
+            'list',
+            '--branch',
+            baseBranchForCi,
+            '--limit',
+            '10',
+            '--json',
+            'databaseId,status,conclusion,headSha,url,workflowName',
+          ],
           { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 6000 },
         );
         const queuedArr = JSON.parse(queuedRaw || '[]');
-        const activeOnSha = Array.isArray(queuedArr)
-          ? queuedArr.find((r) => {
-              const st = String(r?.status || '').toLowerCase();
-              const sha = String(r?.headSha || '').toLowerCase();
-              return (
-                (st === 'queued' || st === 'in_progress' || st === 'waiting' || st === 'pending') &&
-                sha &&
-                targetShaForCi.toLowerCase().startsWith(sha.slice(0, 7))
-              );
-            })
-          : null;
+        const targetLower = targetShaForCi.toLowerCase();
+        const runsOnExactSha = Array.isArray(queuedArr)
+          ? queuedArr.filter((r) => String(r?.headSha || '').trim().toLowerCase() === targetLower)
+          : [];
+        const activeOnSha = runsOnExactSha.find((r) => {
+          const st = String(r?.status || '').toLowerCase();
+          return st === 'queued' || st === 'in_progress' || st === 'waiting' || st === 'pending';
+        });
+        const failedOnSha = runsOnExactSha.find((r) => {
+          const st = String(r?.status || '').toLowerCase();
+          const con = String(r?.conclusion || '').toLowerCase();
+          return st === 'completed' && (con === 'failure' || con === 'cancelled');
+        });
         if (activeOnSha) {
           targetCiStatus = 'in_progress';
           targetCiUrl = String(activeOnSha.url || '');
+        } else if (targetCiStatus === 'missing' && failedOnSha) {
+          targetCiStatus = 'failure';
+          targetCiUrl = String(failedOnSha.url || '');
         }
       } catch {
-        // fail-closed: keep 'missing'
+        // fail-closed: keep previously resolved status
       }
     }
     // Fail-closed contributor role detection from real GitHub + cloud credentials
@@ -6284,6 +6300,45 @@ async function handleToolCall(name, args = {}) {
         content: [{ type: 'text', text: proof.reason }],
         structuredContent: { allowed: false, reason: proof.reason },
       };
+    }
+    // Block premature Staging dispatch if ANY workflow run on the exact target SHA is still active
+    if (target === 'stage' && remoteSha) {
+      try {
+        const ciRunsRaw = execFileSync(
+          ghBin,
+          [
+            'run',
+            'list',
+            ...(ref ? ['--branch', ref] : []),
+            '--limit',
+            '10',
+            '--json',
+            'databaseId,status,headSha,url,workflowName',
+          ],
+          { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 6000 },
+        );
+        const ciRunsArr = JSON.parse(ciRunsRaw || '[]');
+        const targetLower = remoteSha.toLowerCase();
+        const activeCiOnSha = Array.isArray(ciRunsArr)
+          ? ciRunsArr.find((r) => {
+              const st = String(r?.status || '').toLowerCase();
+              return (
+                String(r?.headSha || '').trim().toLowerCase() === targetLower &&
+                (st === 'queued' || st === 'in_progress' || st === 'waiting' || st === 'pending')
+              );
+            })
+          : null;
+        if (activeCiOnSha) {
+          const ciReason = `Waiting for CI on ${ref || 'base'} (${remoteSha.slice(0, 7)}) to finish before deploying to Staging${activeCiOnSha.url ? ` (${activeCiOnSha.url})` : ''}.`;
+          return {
+            isError: true,
+            content: [{ type: 'text', text: ciReason }],
+            structuredContent: { allowed: false, reason: ciReason, activeCiRun: activeCiOnSha },
+          };
+        }
+      } catch {
+        // non-fatal; resolveCommitProof already passed
+      }
     }
     // Fail-closed duplicate-deploy check for BOTH stage and prod BEFORE dispatching.
     // Re-attaches any active run instead of firing a second concurrent workflow.

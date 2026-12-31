@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it } from 'vitest';
-import { detectProdWifUpgradeOpportunity, resolveDeployRows } from '../src/server/connection-model.mjs';
+import {
+  buildWorkflowFixInChatPrompt,
+  detectProdWifUpgradeOpportunity,
+  resolveDeployRows,
+  shouldAutoPollCiRun,
+} from '../src/server/connection-model.mjs';
 import { diagnoseStepFailure } from '../src/server/publish-pipeline.mjs';
 import {
   classifyDeployWorkflowRun,
   computeReleasePipelineState,
   didTargetJobSucceed,
   formatDeployRunHeaderLabel,
+  getStepNextStepHint,
   resolveLastSuccessfulTargetRun,
 } from '../src/server/release-state-machine.mjs';
 
@@ -409,5 +415,51 @@ describe('Single-SOT release state machine matrix', () => {
     expect(formatDeployRunHeaderLabel(clsQueued.environment, 'deploy.yml', 903)).toBe(
       'Deploy (deploy.yml) · Run #903',
     );
+  });
+
+  it('provides consistent Next Step hints, keeps polling during Waiting for CI, and builds full Fix in Chat prompt', () => {
+    expect(getStepNextStepHint({ status: 'up_to_date', badge: 'Up to Date', primaryCta: 'Up to Date', reason: '' })).toBe(
+      'Everything here matches the latest release. No action needed.',
+    );
+    expect(
+      getStepNextStepHint({ status: 'waiting', badge: 'Waiting for CI', primaryCta: 'Deploy', reason: '' }),
+    ).toBe('GitHub Actions is still checking this commit. The button unlocks automatically when checks pass.');
+    expect(
+      getStepNextStepHint({ status: 'idle', badge: 'Update available', primaryCta: 'Deploy to Staging', reason: '' }),
+    ).toBe('New verified changes are ready to deploy. Click Deploy to Staging when ready.');
+    expect(getStepNextStepHint({ status: 'running', badge: 'Running', primaryCta: 'Deploying…', reason: '' })).toBe(
+      'Deployment is running on GitHub Actions. Keep working — status updates automatically.',
+    );
+    expect(getStepNextStepHint({ status: 'failed', badge: 'Failed', primaryCta: 'Retry', reason: '' })).toBe(
+      "Click 'Fix in chat' to pull the logs and repair it.",
+    );
+
+    expect(
+      shouldAutoPollCiRun({
+        ci: { pending: 0 },
+        releaseState: {
+          activeGlobalRun: { target: 'ci' },
+          steps: { target_ci: { status: 'running' }, deploy_stage: { badge: 'Waiting for CI' } },
+        },
+      }),
+    ).toBe(true);
+
+    const prompt = buildWorkflowFixInChatPrompt({
+      workflowName: 'deploy.yml',
+      runId: '12345',
+      runUrl: 'https://github.com/org/repo/actions/runs/12345',
+      branch: 'main',
+      prNumber: '88',
+      commitSha: 'abcdef1234567890',
+      stepName: 'Verify canary health',
+      errorLines: ['Error: HTTP 503 on /health'],
+      fastCheck: 'npm run verify',
+    });
+    expect(prompt).toContain('**Branch:** `main`');
+    expect(prompt).toContain('**PR:** #88');
+    expect(prompt).toContain('**Commit:** `abcdef1`');
+    expect(prompt).toContain('show the exact diff before pushing');
+    expect(prompt).toContain('re-run only failed jobs');
+    expect(prompt).toContain('or Production');
   });
 });
