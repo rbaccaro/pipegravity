@@ -93,21 +93,39 @@ import {
   writePipegravityDeployWorkflow,
 } from './gcloud-deploy.mjs';
 import {
+  buildCancelWorkflowRunArgs,
   buildCloudRunUpdateEnvArgs,
   buildRepoScopedWifPreview,
+  buildRerunFailedArgs,
+  buildUpdatePrBranchArgs,
   buildWorkflowFixInChatPrompt,
+  classifyStaleMergedBranches,
   extractGhActionsRunId,
+  findActiveWorkflowRun,
   isGcloudReauthError,
   isGhWorkflowDispatchCommand,
+  mapGhDeployRunStatus,
+  parseCloudRunServiceTrace,
   parseGhFailedRunLog,
+  parseGhWorkflowRunCommand,
   parseMissingCloudRunEnvVar,
+  resolveDeployWorkflowTarget,
   resolveWifLinkCardState,
+  summarizeGhRunJobs,
+  summarizeOpenPrs,
 } from './connection-model.mjs';
 import {
   buildPipegravityCiWorkflow,
   detectWorkspaceCiStack,
   writePipegravityCiWorkflow,
 } from './ci-strategy.mjs';
+import {
+  classifyDeployWorkflowRun,
+  computeReleasePipelineState,
+  formatDeployRunHeaderLabel,
+  resolveLastSuccessfulTargetRun,
+  resolveWorkspaceRole,
+} from './release-state-machine.mjs';
 import {
   buildWifBootstrapPlan,
   evaluateCommitChecksProof,
@@ -1245,6 +1263,23 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
+    name: 'app_trace_cloudrun_service',
+    title: 'Trace Cloud Run Service Dependencies',
+    description: 'Read-only metadata trace of a linked Cloud Run service (attached Cloud SQL instance, non-secret DB name, runtime SA, image tag). Never reads secret values.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        service: { type: 'string' },
+        projectId: { type: 'string' },
+        region: { type: 'string' },
+      },
+      required: ['service'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
     name: 'app_set_cloudrun_env_var',
     title: 'Set Non-Secret Cloud Run Env Var',
     description: 'Updates a single NON-SECRET env var on a linked Cloud Run service using the workspace isolated gcloud account. Strictly rejects secret-like names (*_SECRET, *_PASSWORD, *_TOKEN, *_KEY, DATABASE_URL).',
@@ -1338,6 +1373,7 @@ const TOOLS = [
       properties: {
         workspacePath: { type: 'string' },
         strategy: { type: 'string', enum: ['keep_existing', 'basic', 'standard', 'strict'] },
+        selectedChecks: { type: 'array', items: { type: 'string' } },
         addons: {
           type: 'object',
           properties: {
@@ -1415,6 +1451,51 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
+    name: 'app_rerun_failed_workflow_jobs',
+    title: 'Re-run Failed GitHub Actions Jobs Only',
+    description: 'Calls `gh run rerun <id> --failed` with the workspace pinned account so green jobs are never re-run.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        runId: { type: 'string' },
+      },
+      required: ['runId'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_cancel_workflow_run',
+    title: 'Cancel Active GitHub Actions Run',
+    description: 'Calls `gh run cancel <id>` with the workspace pinned account to safely stop an active deploy run.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        runId: { type: 'string' },
+      },
+      required: ['runId'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_update_pr_branch',
+    title: 'Update PR Branch With Base Branch',
+    description: 'Calls `gh pr update-branch <number>` with the workspace pinned account when a PR is BEHIND base branch protection.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        prNumber: { type: 'string' },
+      },
+      required: ['prNumber'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
     name: 'app_get_workflow_run_failure',
     title: 'Inspect Failed GitHub Actions Run',
     description: 'Fetches the exact failing job/step and error lines via `gh run view <id> --log-failed` (pinned account) and returns a structured Fix-in-Chat prompt with re-trigger instructions and safety boundaries.',
@@ -1487,6 +1568,7 @@ const TOOLS = [
         prNumber: { type: 'string' },
         expectedHeadSha: { type: 'string' },
         skipMerge: { type: 'boolean' },
+        readyIfDraft: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -2024,6 +2106,7 @@ async function buildSnapshot(ws, extra = {}) {
     git.openPrBranches = [];
   }
   const agentContext = inspectAgentContext(ws);
+  const ciStack = detectWorkspaceCiStack(ws);
   const managed = Boolean(session.previewChild || session.staticPreviewServer);
   const devListening = managed
     ? await isPortListening(effectivePort, 300)
@@ -2057,6 +2140,7 @@ async function buildSnapshot(ws, extra = {}) {
       ...stack,
       configFileUri: stack.configFilePath ? pathToFileUri(stack.configFilePath) : undefined,
     },
+    ciStack,
     agentContext,
     git: {
       ...git,
@@ -2896,6 +2980,64 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
     extraEnv.PLAYWRIGHT_BASE_URL = targetUrl;
   }
 
+  if (
+    (stepName === 'deploy_stage' || stepName === 'deploy_stage_fast' || stepName === 'deploy_prod') &&
+    isGhWorkflowDispatchCommand(effectiveCommand)
+  ) {
+    const parsedWf = parseGhWorkflowRunCommand(effectiveCommand, stack.baseBranch);
+    const wfFile = parsedWf.file;
+    if (wfFile) {
+      try {
+        const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+        if (ghAuth.ok) {
+          const checkArgs = [
+            'run',
+            'list',
+            `--workflow=${wfFile}`,
+            ...(parsedWf.ref ? [`--branch=${parsedWf.ref}`] : []),
+            '--limit=5',
+            '--json',
+            'databaseId,status,url',
+          ];
+          const checkRes = spawnSync(
+            resolveGhBin(),
+            checkArgs,
+            {
+              cwd: ws,
+              env: buildChildEnv({ ...extraEnv, ...ghAuth.env }),
+              encoding: 'utf8',
+              timeout: 10000,
+              windowsHide: true,
+            },
+          );
+          if (checkRes.status !== 0) {
+            throw new Error(
+              `Blocked: could not verify whether ${wfFile} already has an active run on GitHub (gh exited ${checkRes.status ?? 'unknown'}). Try again in a moment.`,
+            );
+          }
+          if (checkRes.stdout) {
+            const activeRun = findActiveWorkflowRun(JSON.parse(checkRes.stdout));
+            if (activeRun) {
+              const idNote = activeRun.databaseId ? ` #${activeRun.databaseId}` : '';
+              const urlNote = activeRun.url ? ` (${activeRun.url})` : '';
+              throw new Error(
+                `A deploy run${idNote} for ${wfFile} is already ${activeRun.status}${urlNote}. Wait for it to finish before dispatching another run.`,
+              );
+            }
+          }
+        }
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          (/already (queued|in_progress|waiting|pending)/i.test(err.message) ||
+            /could not verify whether/i.test(err.message))
+        ) {
+          throw err;
+        }
+      }
+    }
+  }
+
   if (targetUrl) {
     initialLog = `${initialLog}[target] PLAYWRIGHT_BASE_URL=${targetUrl}\n`;
   }
@@ -3040,6 +3182,7 @@ async function handleRunStep(ws, stepName, confirmProd, commitMessage) {
       ) {
         const queuedRunId = extractGhActionsRunId(session.currentRun?.logTail || '');
         if (queuedRunId) {
+          session.currentRun.ghRunId = queuedRunId;
           session.currentRun.status = 'running';
           session.currentRun.logTail = (
             session.currentRun.logTail +
@@ -3522,8 +3665,15 @@ async function waitForUrlReady(
 
 async function handleCancelRun(ws) {
   const session = getOrCreateWorkspaceSession(ws);
+  let statusNote = 'Stopped active run.';
   if (session.currentRun && session.currentRun.status === 'running') {
+    const ghRunId =
+      String(session.currentRun.ghRunId || '').trim() ||
+      extractGhActionsRunId(session.currentRun.logTail || '');
+    const runStep = String(session.currentRun.step || '').trim();
+    const recordKey = STEP_DEFS[runStep]?.recordKey || runStep;
     session.currentRun.status = 'cancelled';
+    session.currentRun.finishedAt = Date.now();
     if (session.activeAbortController) {
       try {
         session.activeAbortController.abort();
@@ -3536,13 +3686,213 @@ async function handleCancelRun(ws) {
       killProcessTree(session.activeChild);
       session.activeChild = null;
     }
+    if (ghRunId) {
+      const built = buildCancelWorkflowRunArgs(ghRunId);
+      if (built.ok) {
+        const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+        const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+        if (ghAuth.ok) {
+          try {
+            execFileSync(resolveGhBin(), built.args, {
+              cwd: ws,
+              env: buildChildEnv(ghAuth.env),
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+              timeout: 15000,
+            });
+            statusNote = `Cancelled GitHub Actions run #${ghRunId}.`;
+            session.currentRun.logTail = `${session.currentRun.logTail}\n[gh-actions] Cancelled run #${ghRunId} on GitHub.\n`.slice(-28000);
+          } catch (err) {
+            const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '') : '';
+            const msg = (stderr || (err instanceof Error ? err.message : 'Could not cancel workflow run.')).trim();
+            statusNote = `Stopped locally; GitHub cancel failed for #${ghRunId}: ${msg.slice(0, 140)}`;
+            session.currentRun.logTail = `${session.currentRun.logTail}\n[gh-actions] Cancel failed for run #${ghRunId}: ${msg.slice(0, 260)}\n`.slice(-28000);
+          }
+        } else {
+          statusNote = `Stopped locally; reconnect GitHub to cancel run #${ghRunId}.`;
+          session.currentRun.logTail = `${session.currentRun.logTail}\n[gh-actions] Reconnect GitHub to cancel run #${ghRunId}.\n`.slice(-28000);
+        }
+      }
+    }
+    if (recordKey) {
+      setWorkspaceStepRecord(ws, recordKey, {
+        status: 'cancelled',
+        durationMs: Math.max(0, Date.now() - (session.currentRun.startedAt || Date.now())),
+        finishedAt: new Date().toISOString(),
+      });
+    }
   }
   const snap = await buildSnapshot(ws);
   return {
     isError: false,
-    content: [{ type: 'text', text: 'Stopped active run.' }],
+    content: [{ type: 'text', text: statusNote }],
     structuredContent: snap,
   };
+}
+
+/**
+ * Formats a GitHub Actions deploy run (active or completed) into a safe, secret-free
+ * log block for PipeGravity's inline Log screen.
+ */
+function formatGhDeployRunLog(ghRun, wfFile, target, failSummary = '') {
+  const id = String(ghRun?.databaseId || '').trim();
+  const url = String(ghRun?.url || '').trim();
+  const cls = classifyDeployWorkflowRun(ghRun);
+  const env = cls.environment !== 'unknown'
+    ? cls.environment
+    : target === 'prod'
+      ? 'production'
+      : target === 'stage'
+        ? 'staging'
+        : 'unknown';
+  const status = cls.status || String(ghRun?.status || '').trim();
+  const conclusion = cls.conclusion || String(ghRun?.conclusion || '').trim();
+  const activeStep = cls.activeStep || String(ghRun?.activeStepName || '').trim();
+  const lines = [
+    `[gh-actions] ${formatDeployRunHeaderLabel(env, wfFile, id)}`,
+    ...(url ? [`Run URL: ${url}`] : []),
+    `Status: ${status || 'unknown'}${conclusion ? ` (${conclusion})` : ''}${activeStep ? ` · Active step: ${activeStep}` : ''}`,
+  ];
+  if (Array.isArray(ghRun?.stepLines) && ghRun.stepLines.length > 0) {
+    lines.push('', 'Steps:', ...ghRun.stepLines.map((l) => `  ${l}`));
+  }
+  if (failSummary) {
+    lines.push('', `[gh-actions] Failure: ${failSummary}`);
+  }
+  return `${lines.join('\n')}\n`.slice(-28000);
+}
+
+/**
+ * Re-attaches an active GitHub Actions deploy run (triggered from another chat, CLI,
+ * or before a reload) into `session.currentRun` and `stepHistory`, or finalizes a
+ * previously attached run when GitHub reports `completed`.
+ */
+function syncGhDeployRunIntoSession(ws, stack, target, wfFile, ghRun, ghBin, ghEnv) {
+  if (!ghRun || !ghRun.databaseId) return;
+  const cls = classifyDeployWorkflowRun(ghRun);
+  // Strict environment routing: never attach a Production run to Staging or vice versa.
+  if (target === 'stage' && cls.environment === 'production') return;
+  if (target === 'prod' && cls.environment === 'staging') return;
+  const session = getOrCreateWorkspaceSession(ws);
+  const runKey = String(ghRun.databaseId);
+  const runId = `gh-${runKey}`;
+  const stepName = target === 'prod' ? 'deploy_prod' : 'deploy_stage';
+  const label = target === 'prod' ? 'Promote to Production' : 'Deploy to Stage';
+  const mappedStatus = mapGhDeployRunStatus(ghRun);
+  const startedAt = ghRun.createdAt ? Date.parse(ghRun.createdAt) || Date.now() : Date.now();
+  const isAlreadyAttached = Boolean(session.currentRun && session.currentRun.ghRunId === runKey);
+  const otherLocalRunning = Boolean(
+    session.currentRun &&
+      session.currentRun.status === 'running' &&
+      session.currentRun.ghRunId !== runKey,
+  );
+  if (otherLocalRunning) return;
+
+  if (mappedStatus === 'running') {
+    const logTail = formatGhDeployRunLog(ghRun, wfFile, target);
+    session.currentRun = {
+      ...(isAlreadyAttached ? session.currentRun : {}),
+      runId,
+      ghRunId: runKey,
+      ghRunUrl: String(ghRun.url || ''),
+      step: stepName,
+      label,
+      command: `gh workflow run ${wfFile || 'deploy.yml'}${ghRun.url ? ` (${ghRun.url})` : ''}`,
+      status: 'running',
+      startedAt,
+      logTail,
+      activeStepName: String(ghRun.activeStepName || ''),
+      phases: {},
+    };
+    setWorkspaceStepRecord(ws, stepName, {
+      status: 'running',
+      durationMs: Math.max(0, Date.now() - startedAt),
+      finishedAt: '',
+    });
+
+    // Attach background poller once per active GitHub Actions run so completion updates
+    // both session.currentRun and persisted stepHistory automatically.
+    if (!session.activeAbortController && !session.activeChild) {
+      const abortCtrl = new AbortController();
+      session.activeAbortController = abortCtrl;
+      void (async () => {
+        const deadline = Date.now() + 15 * 60_000;
+        let lastRun = ghRun;
+        while (Date.now() < deadline && !abortCtrl.signal.aborted) {
+          await new Promise((r) => setTimeout(r, 8000));
+          if (abortCtrl.signal.aborted) return;
+          try {
+            const raw = execFileSync(
+              ghBin,
+              ['run', 'view', runKey, '--json', 'databaseId,status,conclusion,url,displayTitle,createdAt,updatedAt,jobs'],
+              { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 },
+            );
+            const info = JSON.parse(raw || '{}');
+            const jobSummary = summarizeGhRunJobs(info.jobs);
+            lastRun = { ...lastRun, ...info, ...jobSummary };
+            const st = mapGhDeployRunStatus(lastRun);
+            if (st === 'running') {
+              if (session.currentRun && session.currentRun.ghRunId === runKey) {
+                session.currentRun.activeStepName = jobSummary.activeStepName;
+                session.currentRun.logTail = formatGhDeployRunLog(lastRun, wfFile, target);
+              }
+              continue;
+            }
+            const doneAt = Date.now();
+            let failSummary = '';
+            if (st === 'failed') {
+              try {
+                const rawFail = execFileSync(ghBin, ['run', 'view', runKey, '--log-failed'], {
+                  cwd: ws,
+                  env: ghEnv,
+                  encoding: 'utf8',
+                  stdio: ['ignore', 'pipe', 'pipe'],
+                  timeout: 10000,
+                });
+                failSummary = parseGhFailedRunLog(rawFail).summary;
+              } catch {
+                failSummary = 'Job failed on GitHub Actions (open run URL for details).';
+              }
+            }
+            if (session.currentRun && session.currentRun.ghRunId === runKey) {
+              session.currentRun.status = st;
+              session.currentRun.finishedAt = doneAt;
+              session.currentRun.exitCode = st === 'passed' ? 0 : 1;
+              session.currentRun.activeStepName = '';
+              session.currentRun.logTail = formatGhDeployRunLog(lastRun, wfFile, target, failSummary);
+            }
+            setWorkspaceStepRecord(ws, stepName, {
+              status: st,
+              durationMs: Math.max(0, doneAt - startedAt),
+              finishedAt: new Date(doneAt).toISOString(),
+            });
+            break;
+          } catch {
+            // transient polling error; retry until deadline
+          }
+        }
+        if (session.activeAbortController === abortCtrl) {
+          session.activeAbortController = null;
+        }
+      })();
+    }
+    return;
+  }
+
+  // Finalize if this run was previously attached as running
+  if (isAlreadyAttached && session.currentRun.status === 'running') {
+    const doneAt = Date.now();
+    session.currentRun.status = mappedStatus;
+    session.currentRun.finishedAt = doneAt;
+    session.currentRun.exitCode = mappedStatus === 'passed' ? 0 : 1;
+    session.currentRun.activeStepName = '';
+    session.currentRun.logTail = formatGhDeployRunLog(ghRun, wfFile, target);
+    setWorkspaceStepRecord(ws, stepName, {
+      status: mappedStatus,
+      durationMs: Math.max(0, doneAt - startedAt),
+      finishedAt: new Date(doneAt).toISOString(),
+    });
+  }
 }
 
 async function handleToolCall(name, args = {}) {
@@ -3609,16 +3959,19 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'app_get_status') {
     const isPassive = Boolean(args.passive);
+    if (!isPassive && !args.workspacePath && clientSupportsRoots) {
+      await refreshClientRootsNow(400);
+    }
     const { ws, healedFrom, unbound, openIdeRoots } = resolveRequestWorkspaceInfo(args, {
       passive: isPassive,
     });
     if (!unbound) {
-      const session = getOrCreateWorkspaceSession(ws);
+      savePersistedState(persistedState);
       maybeScheduleBackgroundGitFetch(ws, detectWorkspaceStack(ws, getWorkspaceOverrides(ws)), {
         autoFastForward: false,
       });
-      if (!isPassive && !session.userStoppedPreview && !session.previewStartupError) {
-        await maybeAutoStartPreview(ws, { forceResetStop: false });
+      if (!isPassive) {
+        await maybeAutoStartPreview(ws, { forceResetStop: true });
       }
     }
     const snap = await buildSnapshot(ws, {
@@ -4300,6 +4653,56 @@ async function handleToolCall(name, args = {}) {
     };
   }
 
+  if (name === 'app_trace_cloudrun_service') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const service = String(args.service || '').trim();
+    const projectId = String(args.projectId || stack.cloud?.gcpProjectId || '').trim();
+    const region = String(args.region || stack.cloud?.gcpRegion || '').trim();
+    if (!/^[a-z][a-z0-9-]{0,62}$/.test(service) || !projectId || !region) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'Provide valid service, project ID, and region to trace.' }],
+        structuredContent: { ok: false, error: 'Provide valid service, project ID, and region to trace.' },
+      };
+    }
+    const cloudEnv = buildChildEnv(buildCloudStepEnv(stack.cloud || {}));
+    try {
+      const raw = execFileSync(
+        'gcloud',
+        ['run', 'services', 'describe', service, `--project=${projectId}`, `--region=${region}`, '--format=json', '--quiet'],
+        { cwd: ws, env: cloudEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000 },
+      );
+      const trace = parseCloudRunServiceTrace(raw);
+      return {
+        isError: !trace.ok,
+        content: [
+          {
+            type: 'text',
+            text: trace.ok
+              ? `${trace.service}: SQL=${trace.cloudSqlInstances.join(', ') || 'none'} · DB=${trace.databaseName || 'unknown'} · SA=${trace.runtimeServiceAccount || 'default'}`
+              : 'Could not parse Cloud Run service metadata.',
+          },
+        ],
+        structuredContent: trace,
+      };
+    } catch (err) {
+      const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '') : '';
+      const msg = stderr || (err instanceof Error ? err.message : 'gcloud describe failed.');
+      const reauthRequired = isGcloudReauthError(msg);
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: reauthRequired ? 'Google Cloud session expired — click Reconnect Google Cloud.' : msg.slice(0, 260),
+          },
+        ],
+        structuredContent: { ok: false, reauthRequired, error: msg.slice(0, 260) },
+      };
+    }
+  }
+
   if (name === 'app_set_cloudrun_env_var') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
@@ -4530,6 +4933,7 @@ async function handleToolCall(name, args = {}) {
     const strategy = String(args.strategy || stack.github?.ciStrategy || 'keep_existing');
     const baseBranch = String(stack.baseBranch || 'main').trim() || 'main';
     const addons = args.addons && typeof args.addons === 'object' ? args.addons : {};
+    const selectedChecks = Array.isArray(args.selectedChecks) ? args.selectedChecks : null;
     const out = args.dryRun
       ? {
           ...buildPipegravityCiWorkflow({
@@ -4537,6 +4941,7 @@ async function handleToolCall(name, args = {}) {
             strategy: /** @type {'keep_existing' | 'basic' | 'standard' | 'strict'} */ (strategy),
             baseBranch,
             addons,
+            selectedChecks,
           }),
           status: 'preview',
         }
@@ -4544,6 +4949,7 @@ async function handleToolCall(name, args = {}) {
           strategy: /** @type {'keep_existing' | 'basic' | 'standard' | 'strict'} */ (strategy),
           baseBranch,
           addons,
+          selectedChecks,
         });
     if (out.ok && !args.dryRun && ['keep_existing', 'basic', 'standard', 'strict'].includes(strategy)) {
       const prev = getWorkspaceOverrides(ws);
@@ -4751,6 +5157,7 @@ async function handleToolCall(name, args = {}) {
       baseBranch: stack.baseBranch || 'main',
       githubAccount: stack.githubAccount || '',
       skipMerge: args.skipMerge === true,
+      readyIfDraft: args.readyIfDraft === true,
     });
     const snap = await buildSnapshot(ws);
     return {
@@ -5196,10 +5603,12 @@ async function handleToolCall(name, args = {}) {
     }
     const ghBin = resolveGhBin();
     const ghEnv = buildChildEnv(ghAuth.env);
-    const stageRef = String(stack.workflows?.stage?.ref || stack.baseBranch || '').trim();
-    const prodRef = String(stack.workflows?.prod?.ref || stack.baseBranch || '').trim();
-    const stageRemoteSha = stack.workflows?.stage?.file ? resolveRemoteRefSha(ws, ghEnv, stageRef) : '';
-    const prodRemoteSha = stack.workflows?.prod?.file ? resolveRemoteRefSha(ws, ghEnv, prodRef) : '';
+    const stageTarget = resolveDeployWorkflowTarget(stack, 'stage');
+    const prodTarget = resolveDeployWorkflowTarget(stack, 'prod');
+    const stageRef = stageTarget.ref;
+    const prodRef = prodTarget.ref;
+    const stageRemoteSha = stageTarget.file ? resolveRemoteRefSha(ws, ghEnv, stageRef) : '';
+    const prodRemoteSha = prodTarget.file ? resolveRemoteRefSha(ws, ghEnv, prodRef) : '';
     const remoteSha = prodRemoteSha || stageRemoteSha;
     let headSha = '';
     try {
@@ -5215,17 +5624,24 @@ async function handleToolCall(name, args = {}) {
     // Open PR checks are strictly for Merge (never affect base commit deploy proof)
     const openPr = resolveOpenPrForMerge(ws, ghBin, ghEnv);
     // Stage & Prod proofs are resolved SEPARATELY on their own configured remote ref SHAs
-    const stageProof = stack.workflows?.stage?.file
+    // (works whether configured via workflows.{stage,prod} OR gates.{deployStage,deployProd})
+    const stageProof = stageTarget.file
       ? resolveCommitProof(ws, ghBin, ghEnv, stack, stageRemoteSha)
       : { allowed: false, reason: 'No staging workflow configured.', ciSha: '', ci: openPr.ci };
-    const prodProof = stack.workflows?.prod?.file
+    const prodProof = prodTarget.file
       ? prodRef === stageRef && stageRemoteSha === prodRemoteSha
         ? stageProof
         : resolveCommitProof(ws, ghBin, ghEnv, stack, prodRemoteSha)
       : { allowed: false, reason: 'No production workflow configured.', ciSha: '', ci: openPr.ci };
 
-    const fetchLastRun = (file, ref) => {
-      if (!file) return null;
+    const isSharedDeployWorkflow = Boolean(
+      stageTarget.file &&
+        prodTarget.file &&
+        stageTarget.file === prodTarget.file &&
+        stageRef === prodRef,
+    );
+    const fetchRunHistory = (file, ref, target, shared) => {
+      if (!file) return { latest: null, lastSuccess: null };
       try {
         const cmdArgs = [
           'run',
@@ -5234,7 +5650,7 @@ async function handleToolCall(name, args = {}) {
           file,
           ...(ref ? ['--branch', ref] : []),
           '--limit',
-          '1',
+          '10',
           '--json',
           'databaseId,url,status,conclusion,headSha,displayTitle,createdAt,updatedAt',
         ];
@@ -5246,14 +5662,67 @@ async function handleToolCall(name, args = {}) {
           timeout: 8000,
         });
         const arr = JSON.parse(raw);
-        return Array.isArray(arr) && arr[0] ? arr[0] : null;
+        if (!Array.isArray(arr) || arr.length === 0) return { latest: null, lastSuccess: null };
+        // Enrich top runs with jobs when Stage & Prod share one workflow file so
+        // BOTH successes AND failures/active runs route strictly by executed job!
+        const enriched = shared
+          ? arr.slice(0, 6).map((r) => {
+              if (r?.databaseId) {
+                try {
+                  const jRaw = execFileSync(
+                    ghBin,
+                    ['run', 'view', String(r.databaseId), '--json', 'jobs'],
+                    { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 6000 },
+                  );
+                  return { ...r, jobs: JSON.parse(jRaw || '{}').jobs || [] };
+                } catch {
+                  return { ...r, jobs: [] };
+                }
+              }
+              return r;
+            })
+          : arr;
+        const expectedEnv = target === 'prod' ? 'production' : 'staging';
+        const targetRuns = shared
+          ? enriched.filter((r) => classifyDeployWorkflowRun(r).environment === expectedEnv)
+          : enriched;
+        const lastSuccess = resolveLastSuccessfulTargetRun(enriched, target, shared);
+        // Prefer any active run (queued/in_progress) strictly for this target environment
+        let chosen = findActiveWorkflowRun(targetRuns) || targetRuns[0] || null;
+        if (chosen && chosen.databaseId && String(chosen.status || '').toLowerCase() !== 'completed') {
+          try {
+            const jobRaw = Array.isArray(chosen.jobs)
+              ? JSON.stringify({ jobs: chosen.jobs })
+              : execFileSync(
+                  ghBin,
+                  ['run', 'view', String(chosen.databaseId), '--json', 'jobs'],
+                  {
+                    cwd: ws,
+                    env: ghEnv,
+                    encoding: 'utf8',
+                    stdio: ['ignore', 'pipe', 'ignore'],
+                    timeout: 6000,
+                  },
+                );
+            const parsedJobs = JSON.parse(jobRaw || '{}');
+            const summary = summarizeGhRunJobs(parsedJobs.jobs);
+            chosen = { ...chosen, ...summary };
+          } catch {
+            // keep chosen without jobs
+          }
+        }
+        return { latest: chosen, lastSuccess };
       } catch {
-        return null;
+        return { latest: null, lastSuccess: null };
       }
     };
-    const stageRun = fetchLastRun(stack.workflows?.stage?.file, stageRef);
-    const prodRun = fetchLastRun(stack.workflows?.prod?.file, prodRef);
-    const stageValidForHead = isStageRunValidForHead(stageRun, prodRemoteSha || stageRemoteSha);
+    const stageHistory = fetchRunHistory(stageTarget.file, stageRef, 'stage', isSharedDeployWorkflow);
+    const prodHistory = fetchRunHistory(prodTarget.file, prodRef, 'prod', isSharedDeployWorkflow);
+    const stageRun = stageHistory.latest;
+    const prodRun = prodHistory.latest;
+    if (stageRun) syncGhDeployRunIntoSession(ws, stack, 'stage', stageTarget.file, stageRun, ghBin, ghEnv);
+    if (prodRun) syncGhDeployRunIntoSession(ws, stack, 'prod', prodTarget.file, prodRun, ghBin, ghEnv);
+    const stageValidForHead = isStageRunValidForHead(stageHistory.lastSuccess || stageRun, prodRemoteSha || stageRemoteSha);
     const gates = {
       stage: stageProof.allowed
         ? evaluateWorkflowDispatchGate({
@@ -5272,11 +5741,219 @@ async function handleToolCall(name, args = {}) {
             ciSha: prodProof.ciSha,
             ci: prodProof.ci,
             hasStage: Boolean(stack.workflows?.stage?.file),
-            stageRun,
+            stageRun: stageHistory.lastSuccess || stageRun,
+            prodRun,
             confirmProd: true,
           })
         : { allowed: false, reason: prodProof.reason },
     };
+    const session = getOrCreateWorkspaceSession(ws);
+    const pState = getProjectState(ws);
+    const stepHistory = pState.stepHistory || {};
+    const stageDeployedSha = String(stageHistory.lastSuccess?.headSha || '');
+    const prodDeployedSha = String(prodHistory.lastSuccess?.headSha || '');
+
+    // Query live ground-truth Cloud Run image digests independently for Stage & Prod
+    // (never reuse a stale cached digest as proof that Production matches Staging!).
+    const hasStageSvc = Boolean(stack.cloud?.stageService && stack.cloud?.gcpProjectId && stack.cloud?.gcpRegion);
+    const hasProdSvc = Boolean(stack.cloud?.prodService && stack.cloud?.gcpProjectId && stack.cloud?.gcpRegion);
+    const [liveStageImg, liveProdImg] = await Promise.all([
+      hasStageSvc
+        ? describeCloudRunServiceImage({
+            service: stack.cloud.stageService,
+            projectId: stack.cloud.gcpProjectId,
+            region: stack.cloud.gcpRegion,
+            account: stack.cloud.gcpAccount,
+          }).catch(() => '')
+        : Promise.resolve(''),
+      hasProdSvc
+        ? describeCloudRunServiceImage({
+            service: stack.cloud.prodService,
+            projectId: stack.cloud.gcpProjectId,
+            region: stack.cloud.gcpRegion,
+            account: stack.cloud.gcpAccount,
+          }).catch(() => '')
+        : Promise.resolve(''),
+    ]);
+    const stageDeployedDigest = String(liveStageImg || '').trim();
+    const prodDeployedDigest = String(liveProdImg || '').trim();
+    // Update cached lastStageImage purely for auto-binding workflow inputs on dispatch — never for Up to Date proof
+    if (stageDeployedDigest && stageDeployedDigest !== pState.lastStageImage) {
+      pState.lastStageImage = stageDeployedDigest;
+      persistProjectState(ws, pState);
+    }
+    const stageCiRaw = stageProof.ci;
+    const baseBranchForCi = String(stack.baseBranch || git.defaultBranch || 'main').trim();
+    const targetShaForCi = stageRemoteSha || prodRemoteSha || remoteSha;
+    let targetCiStatus =
+      !stageCiRaw || stageCiRaw.total === 0
+        ? stageTarget.file
+          ? 'missing'
+          : 'idle'
+        : stageCiRaw.pending > 0
+          ? 'in_progress'
+          : stageCiRaw.failed > 0
+            ? 'failure'
+            : stageCiRaw.ciPassed
+              ? 'success'
+              : 'missing';
+    let targetCiUrl = '';
+    // Fix misleading "No CI run reported" when a workflow run is still queued on GitHub
+    if (targetCiStatus === 'missing' && targetShaForCi) {
+      try {
+        const queuedRaw = execFileSync(
+          ghBin,
+          ['run', 'list', '--branch', baseBranchForCi, '--limit', '5', '--json', 'databaseId,status,headSha,url'],
+          { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 6000 },
+        );
+        const queuedArr = JSON.parse(queuedRaw || '[]');
+        const activeOnSha = Array.isArray(queuedArr)
+          ? queuedArr.find((r) => {
+              const st = String(r?.status || '').toLowerCase();
+              const sha = String(r?.headSha || '').toLowerCase();
+              return (
+                (st === 'queued' || st === 'in_progress' || st === 'waiting' || st === 'pending') &&
+                sha &&
+                targetShaForCi.toLowerCase().startsWith(sha.slice(0, 7))
+              );
+            })
+          : null;
+        if (activeOnSha) {
+          targetCiStatus = 'in_progress';
+          targetCiUrl = String(activeOnSha.url || '');
+        }
+      } catch {
+        // fail-closed: keep 'missing'
+      }
+    }
+    // Fail-closed contributor role detection from real GitHub + cloud credentials
+    let ghPermission = '';
+    try {
+      const permRaw = execFileSync(ghBin, ['repo', 'view', '--json', 'viewerPermission'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 5000,
+      });
+      ghPermission = String(JSON.parse(permRaw || '{}').viewerPermission || '');
+    } catch {
+      ghPermission = '';
+    }
+    const roleInfo = resolveWorkspaceRole({
+      ghPermission,
+      hasCloudAuth: Boolean(stack.cloud?.gcpAccount && stack.cloud?.gcpProjectId),
+      cloudProjectId: stack.cloud?.gcpProjectId || '',
+    });
+    const releaseState = computeReleasePipelineState({
+      baseBranch: baseBranchForCi,
+      targetBranchSha: targetShaForCi,
+      roleInfo,
+      hasLocalChecks: Boolean(stack.gates?.fullVerify || stack.gates?.fastCheck || stack.gates?.e2eTest),
+      localCheckStatus:
+        stepHistory.full_verify?.status === 'running' || stepHistory.fast_check?.status === 'running'
+          ? 'running'
+          : stepHistory.full_verify?.status === 'passed' || stepHistory.fast_check?.status === 'passed'
+            ? 'passed'
+            : stepHistory.full_verify?.status === 'failed' || stepHistory.fast_check?.status === 'failed'
+              ? 'failed'
+              : 'idle',
+      dirtyCount: Number(git.changedCount || 0),
+      aheadCount: Number(git.aheadCount || 0),
+      behindCount: Number(git.behindCount || 0),
+      hasOpenPr: Boolean(openPr.prUrl),
+      prUrl: openPr.prUrl,
+      prChecks: openPr.ci,
+      targetCi: {
+        status: targetCiStatus,
+        passed: Number(stageCiRaw?.passed || 0),
+        total: Number(stageCiRaw?.total || 0),
+        failed: Number(stageCiRaw?.failed || 0),
+        pending: Number(stageCiRaw?.pending || 0),
+        url: targetCiUrl,
+        sha: targetShaForCi,
+      },
+      stageConfigured: Boolean(stageTarget.file || stack.gates?.deployStage || stack.gates?.deployStageFast),
+      stageRun,
+      stageDeployedSha,
+      stageDeployedDigest,
+      stageHealthy: stepHistory.deploy_stage?.health?.ok !== false,
+      stageE2eConfigured: Boolean(stack.gates?.stageE2e),
+      stageE2eStatus:
+        stepHistory.stage_e2e?.status === 'running' ||
+        stepHistory.stage_e2e?.status === 'passed' ||
+        stepHistory.stage_e2e?.status === 'failed'
+          ? stepHistory.stage_e2e.status
+          : 'idle',
+      prodConfigured: Boolean(prodTarget.file || stack.gates?.deployProd),
+      prodRun,
+      prodDeployedSha,
+      prodDeployedDigest,
+      hasLiveCloudServices: Boolean(hasStageSvc && hasProdSvc),
+      prodHealthy: stepHistory.deploy_prod?.health?.ok !== false,
+      rollbackConfigured: Boolean(stack.gates?.rollbackProd),
+      hasPreviousProdRevision: Boolean(prodHistory.lastSuccess || stepHistory.deploy_prod?.status === 'passed'),
+    });
+    // Scan ALL open PRs ready to merge + local merged/stale branches (project-agnostic)
+    let openPrs = [];
+    try {
+      const prsRaw = execFileSync(
+        ghBin,
+        [
+          'pr',
+          'list',
+          '--state',
+          'open',
+          '--limit',
+          '20',
+          '--json',
+          'number,title,headRefName,baseRefName,headRefOid,isDraft,mergeable,mergeStateStatus,statusCheckRollup,url',
+        ],
+        { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
+      );
+      openPrs = summarizeOpenPrs(JSON.parse(prsRaw || '[]'));
+    } catch {
+      openPrs = [];
+    }
+    let staleMergedBranches = [];
+    try {
+      // Prune stale remote-tracking refs so deleted PR branches stay clean locally
+      try {
+        execFileSync('git', ['fetch', '--prune', 'origin'], {
+          cwd: ws,
+          env: ghEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'ignore', 'ignore'],
+          timeout: 6000,
+        });
+      } catch {
+        // non-fatal offline / no-remote fallback
+      }
+      const baseRefForMerged = String(stack.baseBranch || git.defaultBranch || 'main').trim();
+      const localRaw = execFileSync('git', ['for-each-ref', '--format=%(refname:short)', 'refs/heads'], {
+        cwd: ws,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 4000,
+      });
+      const mergedRaw = execFileSync('git', ['branch', '--merged', baseRefForMerged, '--format=%(refname:short)'], {
+        cwd: ws,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 4000,
+      });
+      const localBranches = localRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const mergedBranches = mergedRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      staleMergedBranches = classifyStaleMergedBranches({
+        localBranches,
+        mergedBranches,
+        baseBranch: baseRefForMerged,
+        currentBranch: git.branch,
+        dirtyCount: Number(git.changedCount || 0),
+      }).cleanableBranches;
+    } catch {
+      staleMergedBranches = [];
+    }
     const result = {
       ok: true,
       branch: git.branch,
@@ -5289,11 +5966,22 @@ async function handleToolCall(name, args = {}) {
       ciSha: openPr.prHeadSha || stageProof.ciSha || prodProof.ciSha,
       prHeadSha: openPr.prHeadSha,
       prUrl: openPr.prUrl,
+      openPrs,
+      staleMergedBranches,
       ci: openPr.prUrl ? openPr.ci : stageProof.ci,
       stageRun,
       prodRun,
+      stageLastSuccessRun: stageHistory.lastSuccess,
+      prodLastSuccessRun: prodHistory.lastSuccess,
+      stageDeployedSha,
+      stageDeployedDigest,
+      prodDeployedSha,
+      prodDeployedDigest,
       stageValidForHead,
       gates,
+      releaseState,
+      currentRun: session.currentRun ? { ...session.currentRun } : null,
+      steps: stepHistory,
     };
     return {
       isError: false,
@@ -5305,6 +5993,148 @@ async function handleToolCall(name, args = {}) {
       ],
       structuredContent: result,
     };
+  }
+
+  if (name === 'app_rerun_failed_workflow_jobs') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const built = buildRerunFailedArgs(String(args.runId || ''));
+    if (!built.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: built.error }],
+        structuredContent: { ok: false, error: built.error },
+      };
+    }
+    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+    if (!ghAuth.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: ghAuth.error || 'Reconnect GitHub.' }],
+        structuredContent: { ok: false, error: ghAuth.error || 'Reconnect GitHub.' },
+      };
+    }
+    try {
+      execFileSync(resolveGhBin(), built.args, {
+        cwd: ws,
+        env: buildChildEnv(ghAuth.env),
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 15000,
+      });
+      return {
+        isError: false,
+        content: [{ type: 'text', text: `Re-running failed jobs only for run #${String(args.runId).trim()}.` }],
+        structuredContent: { ok: true, runId: String(args.runId).trim(), args: built.args },
+      };
+    } catch (err) {
+      const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '') : '';
+      const msg = stderr || (err instanceof Error ? err.message : 'Could not re-run failed jobs.');
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg.slice(0, 260) }],
+        structuredContent: { ok: false, error: msg.slice(0, 260) },
+      };
+    }
+  }
+
+  if (name === 'app_update_pr_branch') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const built = buildUpdatePrBranchArgs(args.prNumber);
+    if (!built.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: built.error }],
+        structuredContent: { ok: false, error: built.error },
+      };
+    }
+    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+    if (!ghAuth.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: ghAuth.error || 'Reconnect GitHub.' }],
+        structuredContent: { ok: false, error: ghAuth.error || 'Reconnect GitHub.' },
+      };
+    }
+    try {
+      execFileSync(resolveGhBin(), built.args, {
+        cwd: ws,
+        env: buildChildEnv(ghAuth.env),
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 20000,
+      });
+      return {
+        isError: false,
+        content: [{ type: 'text', text: `Updated PR #${String(args.prNumber).trim()} with latest base branch.` }],
+        structuredContent: { ok: true, prNumber: String(args.prNumber).trim() },
+      };
+    } catch (err) {
+      const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '') : '';
+      const msg = (stderr || (err instanceof Error ? err.message : 'Could not update PR branch.')).trim();
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg.slice(0, 260) }],
+        structuredContent: { ok: false, error: msg.slice(0, 260) },
+      };
+    }
+  }
+
+  if (name === 'app_cancel_workflow_run') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const built = buildCancelWorkflowRunArgs(args.runId);
+    if (!built.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: built.error }],
+        structuredContent: { ok: false, error: built.error },
+      };
+    }
+    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+    if (!ghAuth.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: ghAuth.error || 'Reconnect GitHub.' }],
+        structuredContent: { ok: false, error: ghAuth.error || 'Reconnect GitHub.' },
+      };
+    }
+    try {
+      execFileSync(resolveGhBin(), built.args, {
+        cwd: ws,
+        env: buildChildEnv(ghAuth.env),
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 15000,
+      });
+      const session = getOrCreateWorkspaceSession(ws);
+      if (session.currentRun && session.currentRun.ghRunId === String(args.runId).trim()) {
+        session.currentRun.status = 'cancelled';
+        session.currentRun.finishedAt = Date.now();
+        if (session.activeAbortController) {
+          try {
+            session.activeAbortController.abort();
+          } catch {
+            // ignore
+          }
+          session.activeAbortController = null;
+        }
+      }
+      return {
+        isError: false,
+        content: [{ type: 'text', text: `Cancelled GitHub Actions run #${String(args.runId).trim()}.` }],
+        structuredContent: { ok: true, runId: String(args.runId).trim() },
+      };
+    } catch (err) {
+      const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '') : '';
+      const msg = stderr || (err instanceof Error ? err.message : 'Could not cancel run.');
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg.slice(0, 260) }],
+        structuredContent: { ok: false, error: msg.slice(0, 260) },
+      };
+    }
   }
 
   if (name === 'app_get_workflow_run_failure') {
@@ -5455,12 +6285,70 @@ async function handleToolCall(name, args = {}) {
         structuredContent: { allowed: false, reason: proof.reason },
       };
     }
-    let stageRun = null;
+    // Fail-closed duplicate-deploy check for BOTH stage and prod BEFORE dispatching.
+    // Re-attaches any active run instead of firing a second concurrent workflow.
+    let targetRuns = [];
+    try {
+      const targetRunArgs = [
+        'run',
+        'list',
+        '--workflow',
+        wf.file,
+        ...(ref ? ['--branch', ref] : []),
+        '--limit',
+        '5',
+        '--json',
+        'databaseId,url,status,conclusion,headSha,displayTitle,createdAt,updatedAt',
+      ];
+      const raw = execFileSync(ghBin, targetRunArgs, {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 10000,
+      });
+      const parsed = JSON.parse(raw || '[]');
+      targetRuns = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: `Blocked: could not verify whether ${wf.file} already has an active run on GitHub. Wait a moment and retry.`,
+          },
+        ],
+        structuredContent: {
+          allowed: false,
+          reason: `Blocked: could not verify whether ${wf.file} already has an active run on GitHub. Wait a moment and retry.`,
+        },
+      };
+    }
+    const existingActiveRun = findActiveWorkflowRun(targetRuns);
+    if (existingActiveRun) {
+      syncGhDeployRunIntoSession(ws, stack, target, wf.file, existingActiveRun, ghBin, ghEnv);
+      const idLabel = existingActiveRun.databaseId ? ` #${existingActiveRun.databaseId}` : '';
+      const urlNote = existingActiveRun.url ? ` (${existingActiveRun.url})` : '';
+      const reason = `Blocked: ${target === 'prod' ? 'Production' : 'Staging'} deploy run${idLabel} is already ${existingActiveRun.status}${urlNote}. Re-attached — wait for it to finish before dispatching another run.`;
+      return {
+        isError: true,
+        content: [{ type: 'text', text: reason }],
+        structuredContent: {
+          allowed: false,
+          reattached: true,
+          activeRun: existingActiveRun,
+          reason,
+        },
+      };
+    }
+
+    let stageRun = target === 'stage' ? targetRuns[0] || null : null;
+    const prodRun = target === 'prod' ? targetRuns[0] || null : null;
     if (target === 'prod' && stack.workflows?.stage?.file) {
       try {
         const raw = execFileSync(
           ghBin,
-          ['run', 'list', '--workflow', stack.workflows.stage.file, '--limit', '1', '--json', 'url,status,conclusion,headSha'],
+          ['run', 'list', '--workflow', stack.workflows.stage.file, '--limit', '1', '--json', 'databaseId,url,status,conclusion,headSha'],
           { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 },
         );
         const arr = JSON.parse(raw);
@@ -5477,6 +6365,7 @@ async function handleToolCall(name, args = {}) {
       ci: proof.ci,
       hasStage: Boolean(stack.workflows?.stage?.file),
       stageRun,
+      prodRun,
       confirmProd: args.confirmProd === true,
       preflight,
     });
@@ -5488,12 +6377,23 @@ async function handleToolCall(name, args = {}) {
       };
     }
     const ghArgs = ['workflow', 'run', wf.file, '--ref', ref];
+    const verifiedStageImage = target === 'prod' ? String(getProjectState(ws).lastStageImage || '').trim() : '';
+    let hasDigestInput = false;
     if (wf.inputs && typeof wf.inputs === 'object') {
       for (const [k, v] of Object.entries(wf.inputs)) {
         if (/^[A-Za-z0-9_-]+$/.test(k)) {
-          ghArgs.push('-f', `${k}=${String(v)}`);
+          if (k === 'image_digest') {
+            hasDigestInput = true;
+            ghArgs.push('-f', `image_digest=${String(v || verifiedStageImage)}`);
+          } else {
+            ghArgs.push('-f', `${k}=${String(v)}`);
+          }
         }
       }
+    }
+    if (target === 'prod' && !hasDigestInput && verifiedStageImage && verifiedStageImage.includes('@sha256:')) {
+      // Only auto-bind image_digest when workflow explicitly expects it via inputs config above;
+      // keep safe for workflows that don't declare an image_digest input.
     }
     const res = execFileSync(ghBin, ghArgs, {
       cwd: ws,

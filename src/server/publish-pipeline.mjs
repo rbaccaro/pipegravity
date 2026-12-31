@@ -647,7 +647,8 @@ export function detectFailingScript(safeLog) {
  * @returns {{ category: string, title: string, explanation: string, suggestion: string, highlight: string, suggestDeployStageFirst?: boolean }}
  */
 export function diagnoseStepFailure(rawLog, context = {}) {
-  const safeLog = sanitizeCommandOrLog(rawLog || '');
+  // eslint-disable-next-line no-control-regex
+  const safeLog = sanitizeCommandOrLog(String(rawLog || '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, ''));
   const lower = safeLog.toLowerCase();
   const highlight = extractFailureHighlight(safeLog);
   const targetNote = context.targetUrl ? ` against ${sanitizeCommandOrLog(context.targetUrl)}` : '';
@@ -711,6 +712,32 @@ export function diagnoseStepFailure(rawLog, context = {}) {
       title: 'Transient Cutover or Network Flake',
       explanation: `The target${targetNote} returned a temporary gateway/network error (502/503/504, reset, or DNS timeout) instead of a clear app assertion failure.`,
       suggestion: 'Wait a few seconds for cold start or revision cutover to settle, then click "Re-run".',
+      highlight,
+    };
+  }
+
+  // 3b. WIF temporary credential file wiped before gcloud ran (e.g. actions/checkout after auth)
+  if (/failed to load credential file:[^\n]*gha-creds-/i.test(safeLog)) {
+    return {
+      category: 'wif_creds_missing',
+      title: 'WIF Credential File Deleted Before gcloud Ran',
+      explanation:
+        'GitHub Actions Workload Identity Federation created a temporary `gha-creds-*.json` file that was missing when `gcloud` ran — typically because `actions/checkout` ran after `google-github-actions/auth` and cleaned the workspace.',
+      suggestion:
+        'Move `actions/checkout` BEFORE `google-github-actions/auth` in the workflow job (or re-run after merging that fix).',
+      highlight,
+    };
+  }
+
+  // 3c. Missing database baseline or schema drift (environment setup issue, not a code failure)
+  if (/baseline\s+missing|baseline\s+not\s+applied|schema\s+drift/i.test(safeLog)) {
+    return {
+      category: 'db_setup_required',
+      title: 'Database Setup Required',
+      explanation:
+        'The target database is missing its required baseline or has schema drift — this is an environment setup issue, not a code regression.',
+      suggestion:
+        'Apply or record the database baseline in the target environment before re-running the deploy.',
       highlight,
     };
   }

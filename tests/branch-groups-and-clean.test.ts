@@ -9,6 +9,7 @@ import {
   groupBranchesForDropdown,
   isBotManagedBranch,
 } from '../src/server/ci-scaffold.mjs';
+import { isSquashMergedBranchBySubject } from '../src/server/connection-model.mjs';
 import {
   cleanSquashMergedBranches,
   discardLocalBranches,
@@ -211,5 +212,30 @@ describe('Safe branch classification and explicit force-delete confirmation', ()
     expect(synced.synced).toBe(true);
     expect(git(repo, ['rev-parse', '--abbrev-ref', 'HEAD'])).toBe('main');
     expect(synced.deletedBranches).toContain('feat/merged-pr');
+  });
+
+  it('flags leftover squash-merged local branches by PR number or matching commit subject', () => {
+    const byPr = isSquashMergedBranchBySubject(
+      'ci: reuse built artifacts (#71)',
+      [],
+      [71, 72],
+    );
+    expect(byPr.matched).toBe(true);
+    expect(byPr.prNumber).toBe('71');
+    expect(byPr.reason).toContain('PR #71');
+
+    const bySubject = isSquashMergedBranchBySubject(
+      'fix(ui): remove duplicate badge',
+      ['feat: add header', 'fix(ui): remove duplicate badge'],
+      [],
+    );
+    expect(bySubject.matched).toBe(true);
+
+    const unmatched = isSquashMergedBranchBySubject(
+      'wip: local draft experiment',
+      ['feat: add header'],
+      [71],
+    );
+    expect(unmatched.matched).toBe(false);
   });
 });

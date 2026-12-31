@@ -305,6 +305,7 @@ export function buildPipegravityDeployWorkflow({
     `${PIPEGRAVITY_DEPLOY_MARKER} (deploy workflow, base: ${safeBase})`,
     '# Remove the line above if you edit this file manually; PipeGravity will never overwrite hand edits.',
     'name: PipeGravity Deploy',
+    'run-name: "Deploy (${{ inputs.target }}) · ${{ github.ref_name }}"',
     '',
     'on:',
     '  workflow_dispatch:',
