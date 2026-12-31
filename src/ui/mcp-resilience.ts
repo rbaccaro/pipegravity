@@ -81,7 +81,7 @@ export function isTransientMcpTransportError(err: unknown): boolean {
           ? String((err as { message?: unknown }).message || '')
           : String(err);
 
-  return /(?:MCP error -32001|MCP error -32000|MCP error 4\b|MCP error 14\b|\[deadline_exceeded\]|\[unavailable\]|context deadline exceeded|timed out after \d+|Request timed out|Connection closed|Not connected|AbortError|MCP_SERVER_STATUS_PENDING|MCP_SERVER_STATUS_INITIALIZING|mcp server\s+"?[^"]*"?\s+is not ready)/i.test(
+  return /(?:MCP error -32001|MCP error -32000|MCP error 4\b|MCP error 14\b|\[deadline_exceeded\]|\[unavailable\]|context deadline exceeded|timed out after \d+|Request timed out|Connection closed|Not connected|AbortError|MCP_SERVER_STATUS_PENDING|MCP_SERVER_STATUS_INITIALIZING|mcp server\s+"?[^"]*"?\s+is not ready|mcp server\s+"?[^"]*"?\s+(?:is\s+)?not found)/i.test(
     msg,
   );
 }
@@ -100,6 +100,9 @@ export function formatMcpErrorForToast(err: unknown, fallback = 'Request did not
   }
   if (/(?:MCP_SERVER_STATUS_PENDING|MCP_SERVER_STATUS_INITIALIZING|mcp server\s+"?[^"]*"?\s+is not ready)/i.test(msg)) {
     return 'PipeGravity is still starting up — please wait a moment and retry.';
+  }
+  if (/mcp server\s+"?[^"]*"?\s+(?:is\s+)?not found/i.test(msg)) {
+    return 'PipeGravity is restarting or unavailable — please wait a moment and retry.';
   }
   if (/(?:-32000|MCP error 14\b|\[unavailable\]|Connection closed|Not connected)/i.test(msg)) {
     return 'Connection to PipeGravity paused briefly — please retry.';
