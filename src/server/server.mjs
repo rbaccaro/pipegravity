@@ -86,17 +86,11 @@ import {
   syncWorkspaceGithubNoreplyEmail,
 } from './git-ops.mjs';
 import { inspectAgentContext, scaffoldAgentContextWorkspace } from './agent-context.mjs';
-import {
-  buildKeylessWifCleanupPlan,
-  buildKeylessWifSetupPlan,
-  resolveCloudServiceLink,
-  writePipegravityDeployWorkflow,
-} from './gcloud-deploy.mjs';
+import { buildPipegravityFourWorkflowPlan } from './gcloud-deploy.mjs';
 import {
   buildCancelWorkflowRunArgs,
   buildCloudRunUpdateEnvArgs,
   buildRepoScopedWifPreview,
-  buildRerunFailedArgs,
   buildUpdatePrBranchArgs,
   buildWorkflowFixInChatPrompt,
   classifyStaleMergedBranches,
@@ -115,6 +109,9 @@ import {
   summarizeOpenPrs,
 } from './connection-model.mjs';
 import {
+  buildDefaultCodeownersContent,
+  buildDefaultProtectMainRuleset,
+  buildDefaultRepoMergeSettingsPayload,
   buildPipegravityCiWorkflow,
   detectWorkspaceCiStack,
   writePipegravityCiWorkflow,
@@ -122,12 +119,12 @@ import {
 import {
   classifyDeployWorkflowRun,
   computeReleasePipelineState,
+  evaluateHeadCiReadiness,
   formatDeployRunHeaderLabel,
   resolveLastSuccessfulTargetRun,
   resolveWorkspaceRole,
 } from './release-state-machine.mjs';
 import {
-  buildWifBootstrapPlan,
   evaluateCommitChecksProof,
   evaluateWorkflowDispatchGate,
   evaluateWorkflowPreflight,
@@ -137,8 +134,6 @@ import {
   parseGhCiStatus,
   parseMergedPrInfo,
   parseWorkflowRequiredEnv,
-  scaffoldGithubMetadataKit,
-  scaffoldVerifyReadySkill,
   verifySameContentProof,
 } from './ci-scaffold.mjs';
 import {
@@ -1093,19 +1088,6 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
-    name: 'app_enable_format_on_save',
-    title: 'Enable VS Code Format on Save',
-    description: 'Adds "editor.formatOnSave": true to .vscode/settings.json without removing existing keys.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workspacePath: { type: 'string' },
-      },
-      additionalProperties: false,
-    },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
     name: 'app_run_format_fix',
     title: 'Run Prettier Format Fix',
     description: 'Runs the workspace Prettier format script to fix formatting-only failures.',
@@ -1245,24 +1227,6 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
-    name: 'app_resolve_cloud_link',
-    title: 'Resolve Cloud Run Service Link',
-    description: 'Search-first resolver: recovers saved links, asks confirmation on name match, and offers Create only when search succeeded and returned nothing.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        searchOk: { type: 'boolean' },
-        searchError: { type: 'string' },
-        services: { type: 'array', items: { type: 'object' } },
-        savedService: { type: 'string' },
-        expectedName: { type: 'string' },
-      },
-      required: ['searchOk'],
-      additionalProperties: false,
-    },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
     name: 'app_trace_cloudrun_service',
     title: 'Trace Cloud Run Service Dependencies',
     description: 'Read-only metadata trace of a linked Cloud Run service (attached Cloud SQL instance, non-secret DB name, runtime SA, image tag). Never reads secret values.',
@@ -1312,59 +1276,6 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
-    name: 'app_build_wif_plan',
-    title: 'Build Keyless WIF Setup Plan',
-    description: 'Generates a least-privilege keyless WIF plan using numeric project number, numeric repository ID, base branch only, zero JSON keys, and GitHub Actions Variables only.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectId: { type: 'string' },
-        projectNumber: { type: 'string' },
-        region: { type: 'string' },
-        repoSlug: { type: 'string' },
-        repoId: { type: 'string' },
-        baseBranch: { type: 'string' },
-        runtimeServiceAccount: { type: 'string' },
-      },
-      required: ['projectId', 'projectNumber', 'region', 'repoSlug', 'repoId', 'baseBranch', 'runtimeServiceAccount'],
-      additionalProperties: false,
-    },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
-    name: 'app_build_wif_cleanup_plan',
-    title: 'Build WIF Delete-Connection Plan',
-    description: 'Removes ONLY the PipeGravity-managed pg-deploy-* service account and workloadIdentityUser binding; never deletes services or data.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectId: { type: 'string' },
-        projectNumber: { type: 'string' },
-        repoId: { type: 'string' },
-        deployServiceAccountEmail: { type: 'string' },
-      },
-      required: ['projectId', 'projectNumber', 'repoId', 'deployServiceAccountEmail'],
-      additionalProperties: false,
-    },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
-    name: 'app_apply_deploy_workflow',
-    title: 'Generate PipeGravity Deploy Workflow',
-    description: 'Writes ONLY .github/workflows/pipegravity-deploy.yml with gate re-checks, health check before traffic, rollback, and pinned action SHAs.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workspacePath: { type: 'string' },
-        stageService: { type: 'string' },
-        prodService: { type: 'string' },
-        healthPath: { type: 'string' },
-      },
-      additionalProperties: false,
-    },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
     name: 'app_apply_ci_strategy',
     title: 'Apply CI Strategy Workflow',
     description: 'Detects the workspace stack and writes ONLY .github/workflows/pipegravity-ci.yml with pinned action SHAs and a final gate job. Never overwrites user workflows or hand-edited files.',
@@ -1389,49 +1300,17 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
-    name: 'app_scaffold_github_kit',
-    title: 'Add GitHub Metadata Kit',
-    description: 'Idempotently scaffold missing PR template, issue templates, labels.yml, CODEOWNERS, and PR workflows (never overwrites existing files).',
+    name: 'app_setup_repo_governance',
+    title: 'Setup Default Ruleset & Workflows',
+    description:
+      'Requires an authenticated GitHub account with ADMIN or MAINTAIN permission. Applies squash-only merge settings with auto-delete on merge, creates/updates the default protect-main ruleset (strict up-to-date checks, Code Owner review, dismiss stale reviews), scaffolds .github/CODEOWNERS if missing, and writes ordered workflows 1-4 without overwriting hand edits.',
     inputSchema: {
       type: 'object',
       properties: {
         workspacePath: { type: 'string' },
-        login: { type: 'string' },
-        overwrite: { type: 'boolean' },
-      },
-      additionalProperties: false,
-    },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
-    name: 'app_scaffold_verify_skill',
-    title: 'Create CI-Ready Skill',
-    description: 'Idempotently scaffold .agents/skills/verify-ready/SKILL.md tailored to the detected workspace stack (never overwrites existing files).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workspacePath: { type: 'string' },
-        overwrite: { type: 'boolean' },
-      },
-      additionalProperties: false,
-    },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
-    name: 'app_preview_wif_setup',
-    title: 'Preview Keyless WIF Setup',
-    description: 'Generate a least-privilege, repo-scoped Google Cloud Workload Identity Federation (WIF) setup plan writing GitHub Actions Variables only.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workspacePath: { type: 'string' },
-        repoSlug: { type: 'string' },
-        gcpProjectId: { type: 'string' },
-        gcpRegion: { type: 'string' },
-        gcpAccount: { type: 'string' },
-        poolId: { type: 'string' },
-        providerId: { type: 'string' },
-        serviceAccountName: { type: 'string' },
+        requiredCheckContexts: { type: 'array', items: { type: 'string' } },
+        writeWorkflows: { type: 'boolean' },
+        writeCodeowners: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -1446,36 +1325,6 @@ const TOOLS = [
       properties: {
         workspacePath: { type: 'string' },
       },
-      additionalProperties: false,
-    },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
-    name: 'app_rerun_failed_workflow_jobs',
-    title: 'Re-run Failed GitHub Actions Jobs Only',
-    description: 'Calls `gh run rerun <id> --failed` with the workspace pinned account so green jobs are never re-run.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workspacePath: { type: 'string' },
-        runId: { type: 'string' },
-      },
-      required: ['runId'],
-      additionalProperties: false,
-    },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
-    name: 'app_cancel_workflow_run',
-    title: 'Cancel Active GitHub Actions Run',
-    description: 'Calls `gh run cancel <id>` with the workspace pinned account to safely stop an active deploy run.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workspacePath: { type: 'string' },
-        runId: { type: 'string' },
-      },
-      required: ['runId'],
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -4450,36 +4299,6 @@ async function handleToolCall(name, args = {}) {
     };
   }
 
-  if (name === 'app_enable_format_on_save') {
-    const ws = resolveRequestWorkspace(args);
-    const vsDir = path.join(ws, '.vscode');
-    const vsPath = path.join(vsDir, 'settings.json');
-    let existing = {};
-    try {
-      if (fs.existsSync(vsPath)) {
-        const parsed = JSON.parse(fs.readFileSync(vsPath, 'utf8'));
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          existing = parsed;
-        }
-      }
-    } catch {
-      const snap = await buildSnapshot(ws);
-      return {
-        isError: true,
-        content: [{ type: 'text', text: 'Could not parse existing .vscode/settings.json (left unchanged).' }],
-        structuredContent: snap,
-      };
-    }
-    fs.mkdirSync(vsDir, { recursive: true });
-    fs.writeFileSync(vsPath, `${JSON.stringify({ ...existing, 'editor.formatOnSave': true }, null, 2)}\n`, 'utf8');
-    const snap = await buildSnapshot(ws);
-    return {
-      isError: false,
-      content: [{ type: 'text', text: 'Enabled "editor.formatOnSave": true in .vscode/settings.json.' }],
-      structuredContent: snap,
-    };
-  }
-
   if (name === 'app_run_format_fix') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
@@ -4635,21 +4454,6 @@ async function handleToolCall(name, args = {}) {
         },
       ],
       structuredContent: meta,
-    };
-  }
-
-  if (name === 'app_resolve_cloud_link') {
-    const out = resolveCloudServiceLink({
-      searchOk: Boolean(args.searchOk),
-      searchError: String(args.searchError || ''),
-      services: Array.isArray(args.services) ? args.services : [],
-      savedService: String(args.savedService || ''),
-      expectedName: String(args.expectedName || ''),
-    });
-    return {
-      isError: out.action === 'blocked',
-      content: [{ type: 'text', text: out.message }],
-      structuredContent: out,
     };
   }
 
@@ -4880,53 +4684,6 @@ async function handleToolCall(name, args = {}) {
     };
   }
 
-  if (name === 'app_build_wif_plan') {
-    const plan = buildKeylessWifSetupPlan({
-      projectId: String(args.projectId || ''),
-      projectNumber: String(args.projectNumber || ''),
-      region: String(args.region || ''),
-      repoSlug: String(args.repoSlug || ''),
-      repoId: String(args.repoId || ''),
-      baseBranch: String(args.baseBranch || ''),
-      runtimeServiceAccount: String(args.runtimeServiceAccount || ''),
-    });
-    return {
-      isError: !plan.ok,
-      content: [{ type: 'text', text: plan.ok ? `Keyless WIF plan ready (${plan.commands.length} commands, 0 JSON keys).` : plan.error }],
-      structuredContent: plan,
-    };
-  }
-
-  if (name === 'app_build_wif_cleanup_plan') {
-    const plan = buildKeylessWifCleanupPlan({
-      projectId: String(args.projectId || ''),
-      projectNumber: String(args.projectNumber || ''),
-      repoId: String(args.repoId || ''),
-      deployServiceAccountEmail: String(args.deployServiceAccountEmail || ''),
-    });
-    return {
-      isError: !plan.ok,
-      content: [{ type: 'text', text: plan.ok ? `Cleanup plan removes only ${plan.deployServiceAccountEmail}.` : plan.error }],
-      structuredContent: plan,
-    };
-  }
-
-  if (name === 'app_apply_deploy_workflow') {
-    const ws = resolveRequestWorkspace(args);
-    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-    const out = writePipegravityDeployWorkflow(ws, {
-      baseBranch: String(stack.baseBranch || 'main').trim() || 'main',
-      stageService: String(args.stageService || stack.cloud?.stageService || ''),
-      prodService: String(args.prodService || stack.cloud?.prodService || ''),
-      healthPath: String(args.healthPath || '/api/health'),
-    });
-    return {
-      isError: !out.ok,
-      content: [{ type: 'text', text: out.message }],
-      structuredContent: out,
-    };
-  }
-
   if (name === 'app_apply_ci_strategy') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
@@ -4965,69 +4722,173 @@ async function handleToolCall(name, args = {}) {
     };
   }
 
-  if (name === 'app_scaffold_github_kit') {
+  if (name === 'app_setup_repo_governance') {
     const ws = resolveRequestWorkspace(args);
-    const git = readGitSnapshot(ws, 'main');
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-    const login = String(args.login || stack.githubAccount || git.ghLogin || '').trim();
-    const res = scaffoldGithubMetadataKit(ws, { login, overwrite: args.overwrite === true });
-    return {
-      isError: !res.ok,
-      content: [
-        {
-          type: 'text',
-          text: `GitHub Metadata Kit: created ${res.created.length}, skipped ${res.skipped.length} existing file(s).`,
-        },
-      ],
-      structuredContent: res,
-    };
-  }
+    const ghBin = resolveGhBin();
+    const ghEnv = buildGithubStepEnv(stack.githubAccount || '');
 
-  if (name === 'app_scaffold_verify_skill') {
-    const ws = resolveRequestWorkspace(args);
-    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-    const res = scaffoldVerifyReadySkill(ws, { stack, overwrite: args.overwrite === true });
-    return {
-      isError: !res.ok,
-      content: [
-        {
-          type: 'text',
-          text:
-            res.status === 'created'
-              ? `Created ${res.path}.`
-              : `Skipped existing ${res.path} (never overwritten).`,
-        },
-      ],
-      structuredContent: res,
-    };
-  }
+    // 1. Require authenticated GitHub account
+    try {
+      const tok = execFileSync(ghBin, ['auth', 'token'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 5000,
+      }).trim();
+      if (!tok) throw new Error('missing token');
+    } catch {
+      const msg = 'Connect your GitHub account first (gh auth login) before setting up repo protection and workflows.';
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: { ok: false, requiresGithubAuth: true, error: msg },
+      };
+    }
 
-  if (name === 'app_preview_wif_setup') {
-    const ws = resolveRequestWorkspace(args);
-    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-    const git = readGitSnapshot(ws, stack.baseBranch);
-    const inferredSlug = String(args.repoSlug || '').trim() ||
-      (String(git.remoteUrl || '').match(/github\.com[:/]([^/]+\/[^/.]+)(?:\.git)?$/i)?.[1] || '');
-    const plan = buildWifBootstrapPlan({
-      repoSlug: inferredSlug,
-      gcpProjectId: String(args.gcpProjectId || stack.cloud?.gcpProjectId || '').trim(),
-      gcpRegion: String(args.gcpRegion || stack.cloud?.gcpRegion || '').trim(),
-      gcpAccount: String(args.gcpAccount || stack.cloud?.gcpAccount || '').trim(),
-      poolId: args.poolId,
-      providerId: args.providerId,
-      serviceAccountName: args.serviceAccountName,
+    // 2. Require ADMIN or MAINTAIN permission on the target GitHub repo
+    let repoSlug = '';
+    let ownerHandle = '';
+    let viewerPermission = '';
+    try {
+      const raw = execFileSync(ghBin, ['repo', 'view', '--json', 'nameWithOwner,owner,viewerPermission'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 7000,
+      });
+      const parsed = JSON.parse(raw || '{}');
+      repoSlug = String(parsed.nameWithOwner || '').trim();
+      ownerHandle = String(parsed.owner?.login || '').trim();
+      viewerPermission = String(parsed.viewerPermission || '').trim().toUpperCase();
+    } catch {
+      const msg = 'Could not read GitHub repository permissions. Check your connection and try again.';
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: { ok: false, error: msg },
+      };
+    }
+    if (!repoSlug || !['ADMIN', 'MAINTAIN'].includes(viewerPermission)) {
+      const msg = `Repo Admin or Maintain permission is required to configure rulesets and merge settings (current: ${viewerPermission || 'NONE'}).`;
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: { ok: false, insufficientPermission: true, viewerPermission, error: msg },
+      };
+    }
+
+    const applied = [];
+    const skipped = [];
+    const errors = [];
+
+    // 3. Apply squash-only + delete_branch_on_merge settings
+    try {
+      execFileSync(
+        ghBin,
+        ['api', '-X', 'PATCH', `repos/${repoSlug}`, '--input', '-'],
+        {
+          cwd: ws,
+          env: ghEnv,
+          input: JSON.stringify(buildDefaultRepoMergeSettingsPayload()),
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+          timeout: 8000,
+        },
+      );
+      applied.push('merge_settings (squash-only + auto-delete merged branches)');
+    } catch (err) {
+      errors.push(`merge_settings: ${String(err?.stderr || err?.message || 'failed').trim()}`);
+    }
+
+    // 4. Create or update default protect-main ruleset
+    const rulesetPayload = buildDefaultProtectMainRuleset({
+      requiredCheckContexts: Array.isArray(args.requiredCheckContexts) ? args.requiredCheckContexts : [],
     });
-    return {
-      isError: !plan.ok,
-      content: [
+    try {
+      const listRaw = execFileSync(ghBin, ['api', `repos/${repoSlug}/rulesets`], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 8000,
+      });
+      const existing = JSON.parse(listRaw || '[]');
+      const match = Array.isArray(existing)
+        ? existing.find((r) => r?.name === rulesetPayload.name && r?.target === 'branch')
+        : null;
+      const method = match?.id ? 'PUT' : 'POST';
+      const endpoint = match?.id
+        ? `repos/${repoSlug}/rulesets/${match.id}`
+        : `repos/${repoSlug}/rulesets`;
+      execFileSync(
+        ghBin,
+        ['api', '-X', method, endpoint, '--input', '-'],
         {
-          type: 'text',
-          text: plan.ok
-            ? `WIF plan ready for ${plan.repoSlug} → ${plan.projectId} (Variables only: ${plan.variablesOnly.join(', ')}).`
-            : plan.error,
+          cwd: ws,
+          env: ghEnv,
+          input: JSON.stringify(rulesetPayload),
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+          timeout: 8000,
         },
-      ],
-      structuredContent: plan,
+      );
+      applied.push(`ruleset:${rulesetPayload.name} (${method === 'PUT' ? 'updated' : 'created'})`);
+    } catch (err) {
+      errors.push(`ruleset: ${String(err?.stderr || err?.message || 'failed').trim()}`);
+    }
+
+    // 5. Scaffold .github/CODEOWNERS only if missing
+    if (args.writeCodeowners !== false && ownerHandle) {
+      const codeownersPath = path.join(ws, '.github', 'CODEOWNERS');
+      if (fs.existsSync(codeownersPath)) {
+        skipped.push('.github/CODEOWNERS (already exists)');
+      } else {
+        fs.mkdirSync(path.dirname(codeownersPath), { recursive: true });
+        fs.writeFileSync(codeownersPath, buildDefaultCodeownersContent(ownerHandle), 'utf8');
+        applied.push('.github/CODEOWNERS (created)');
+      }
+    }
+
+    // 6. Write ordered 4 workflows (only missing or PipeGravity-managed files)
+    if (args.writeWorkflows !== false) {
+      const baseBranch = String(stack.baseBranch || 'main').trim() || 'main';
+      const ciBuilt = buildPipegravityCiWorkflow({
+        stackInfo: detectWorkspaceCiStack(ws),
+        strategy: 'basic',
+        baseBranch,
+      });
+      const plan = buildPipegravityFourWorkflowPlan({
+        baseBranch,
+        stageService: String(stack.cloud?.stageService || ''),
+        prodService: String(stack.cloud?.prodService || ''),
+        prYaml: ciBuilt.ok ? ciBuilt.yaml : undefined,
+      });
+      for (const wf of plan.files) {
+        const dest = path.join(ws, wf.path);
+        if (fs.existsSync(dest)) {
+          const cur = fs.readFileSync(dest, 'utf8');
+          if (!cur.includes('Managed by PipeGravity')) {
+            skipped.push(`${wf.path} (hand-edited, preserved)`);
+            continue;
+          }
+        }
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, wf.yaml, 'utf8');
+        applied.push(`${wf.path} (written)`);
+      }
+    }
+
+    const ok = errors.length === 0;
+    const summary = ok
+      ? `Repo governance configured for ${repoSlug}. Applied: ${applied.join(', ') || 'none'}.${skipped.length ? ` Skipped: ${skipped.join(', ')}.` : ''}`
+      : `Repo governance finished with errors: ${errors.join('; ')}`;
+    return {
+      isError: !ok,
+      content: [{ type: 'text', text: summary }],
+      structuredContent: { ok, repoSlug, viewerPermission, applied, skipped, errors },
     };
   }
 
@@ -5151,6 +5012,30 @@ async function handleToolCall(name, args = {}) {
   if (name === 'app_merge_and_cleanup_pr') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    if (args.skipMerge !== true) {
+      const ghEnv = buildGithubStepEnv(stack.githubAccount || '');
+      let ghPermission = '';
+      try {
+        const permRaw = execFileSync(resolveGhBin(), ['repo', 'view', '--json', 'viewerPermission'], {
+          cwd: ws,
+          env: ghEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 5000,
+        });
+        ghPermission = String(JSON.parse(permRaw || '{}').viewerPermission || '').trim().toUpperCase();
+      } catch {
+        ghPermission = '';
+      }
+      if (ghPermission && !['ADMIN', 'MAINTAIN', 'WRITE'].includes(ghPermission)) {
+        const msg = 'Builders cannot merge or delete PR branches — wait for a reviewer to approve and merge on GitHub.';
+        return {
+          isError: true,
+          content: [{ type: 'text', text: msg }],
+          structuredContent: { ok: false, error: msg, viewerPermission: ghPermission },
+        };
+      }
+    }
     const res = await mergeAndCleanupPr(ws, {
       prNumber: args.prNumber || '',
       expectedHeadSha: String(args.expectedHeadSha || '').trim(),
@@ -5798,49 +5683,51 @@ async function handleToolCall(name, args = {}) {
               ? 'success'
               : 'missing';
     let targetCiUrl = '';
-    // Always check GitHub Actions runs on the exact default-branch HEAD SHA so Deploy
-    // stays locked as "Waiting for CI" (with live run link) whenever ANY workflow on
-    // that exact commit is queued/in_progress — or locked on failure/cancelled!
+    let targetCiRunId = '';
+    let targetCiReason = '';
+    let targetCiWorkflowName = '';
+    let targetCiWorkflowFile = '';
+    // Always evaluate GitHub Actions check workflows strictly on the exact default-branch
+    // HEAD SHA, ignoring deploy/promote/rollback workflows and failing closed on error or
+    // during the initial post-merge grace window when 0 check runs exist yet.
     if (targetShaForCi) {
+      let runsOnExactSha = [];
+      let ciQueryError = '';
       try {
         const queuedRaw = execFileSync(
           ghBin,
           [
             'run',
             'list',
+            '--commit',
+            targetShaForCi,
             '--branch',
             baseBranchForCi,
             '--limit',
-            '10',
+            '30',
             '--json',
-            'databaseId,status,conclusion,headSha,url,workflowName',
+            'databaseId,status,conclusion,headSha,url,workflowName,path',
           ],
           { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 6000 },
         );
         const queuedArr = JSON.parse(queuedRaw || '[]');
-        const targetLower = targetShaForCi.toLowerCase();
-        const runsOnExactSha = Array.isArray(queuedArr)
-          ? queuedArr.filter((r) => String(r?.headSha || '').trim().toLowerCase() === targetLower)
-          : [];
-        const activeOnSha = runsOnExactSha.find((r) => {
-          const st = String(r?.status || '').toLowerCase();
-          return st === 'queued' || st === 'in_progress' || st === 'waiting' || st === 'pending';
-        });
-        const failedOnSha = runsOnExactSha.find((r) => {
-          const st = String(r?.status || '').toLowerCase();
-          const con = String(r?.conclusion || '').toLowerCase();
-          return st === 'completed' && (con === 'failure' || con === 'cancelled');
-        });
-        if (activeOnSha) {
-          targetCiStatus = 'in_progress';
-          targetCiUrl = String(activeOnSha.url || '');
-        } else if (targetCiStatus === 'missing' && failedOnSha) {
-          targetCiStatus = 'failure';
-          targetCiUrl = String(failedOnSha.url || '');
-        }
-      } catch {
-        // fail-closed: keep previously resolved status
+        runsOnExactSha = Array.isArray(queuedArr) ? queuedArr : [];
+      } catch (err) {
+        ciQueryError = String(err?.message || 'Unable to check CI status');
       }
+      const readiness = evaluateHeadCiReadiness({
+        runs: runsOnExactSha,
+        headSha: targetShaForCi,
+        baseBranch: baseBranchForCi,
+        queryError: ciQueryError || null,
+        fallbackCi: stageCiRaw,
+      });
+      targetCiStatus = readiness.status;
+      targetCiUrl = readiness.url;
+      targetCiRunId = readiness.runId;
+      targetCiReason = readiness.reason;
+      targetCiWorkflowName = readiness.workflowName;
+      targetCiWorkflowFile = readiness.workflowFile;
     }
     // Fail-closed contributor role detection from real GitHub + cloud credentials
     let ghPermission = '';
@@ -5887,6 +5774,10 @@ async function handleToolCall(name, args = {}) {
         failed: Number(stageCiRaw?.failed || 0),
         pending: Number(stageCiRaw?.pending || 0),
         url: targetCiUrl,
+        runId: targetCiRunId,
+        workflowName: targetCiWorkflowName,
+        workflowFile: targetCiWorkflowFile,
+        reason: targetCiReason,
         sha: targetShaForCi,
       },
       stageConfigured: Boolean(stageTarget.file || stack.gates?.deployStage || stack.gates?.deployStageFast),
@@ -6011,49 +5902,6 @@ async function handleToolCall(name, args = {}) {
     };
   }
 
-  if (name === 'app_rerun_failed_workflow_jobs') {
-    const ws = resolveRequestWorkspace(args);
-    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-    const built = buildRerunFailedArgs(String(args.runId || ''));
-    if (!built.ok) {
-      return {
-        isError: true,
-        content: [{ type: 'text', text: built.error }],
-        structuredContent: { ok: false, error: built.error },
-      };
-    }
-    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
-    if (!ghAuth.ok) {
-      return {
-        isError: true,
-        content: [{ type: 'text', text: ghAuth.error || 'Reconnect GitHub.' }],
-        structuredContent: { ok: false, error: ghAuth.error || 'Reconnect GitHub.' },
-      };
-    }
-    try {
-      execFileSync(resolveGhBin(), built.args, {
-        cwd: ws,
-        env: buildChildEnv(ghAuth.env),
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 15000,
-      });
-      return {
-        isError: false,
-        content: [{ type: 'text', text: `Re-running failed jobs only for run #${String(args.runId).trim()}.` }],
-        structuredContent: { ok: true, runId: String(args.runId).trim(), args: built.args },
-      };
-    } catch (err) {
-      const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '') : '';
-      const msg = stderr || (err instanceof Error ? err.message : 'Could not re-run failed jobs.');
-      return {
-        isError: true,
-        content: [{ type: 'text', text: msg.slice(0, 260) }],
-        structuredContent: { ok: false, error: msg.slice(0, 260) },
-      };
-    }
-  }
-
   if (name === 'app_update_pr_branch') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
@@ -6089,62 +5937,6 @@ async function handleToolCall(name, args = {}) {
     } catch (err) {
       const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '') : '';
       const msg = (stderr || (err instanceof Error ? err.message : 'Could not update PR branch.')).trim();
-      return {
-        isError: true,
-        content: [{ type: 'text', text: msg.slice(0, 260) }],
-        structuredContent: { ok: false, error: msg.slice(0, 260) },
-      };
-    }
-  }
-
-  if (name === 'app_cancel_workflow_run') {
-    const ws = resolveRequestWorkspace(args);
-    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
-    const built = buildCancelWorkflowRunArgs(args.runId);
-    if (!built.ok) {
-      return {
-        isError: true,
-        content: [{ type: 'text', text: built.error }],
-        structuredContent: { ok: false, error: built.error },
-      };
-    }
-    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
-    if (!ghAuth.ok) {
-      return {
-        isError: true,
-        content: [{ type: 'text', text: ghAuth.error || 'Reconnect GitHub.' }],
-        structuredContent: { ok: false, error: ghAuth.error || 'Reconnect GitHub.' },
-      };
-    }
-    try {
-      execFileSync(resolveGhBin(), built.args, {
-        cwd: ws,
-        env: buildChildEnv(ghAuth.env),
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 15000,
-      });
-      const session = getOrCreateWorkspaceSession(ws);
-      if (session.currentRun && session.currentRun.ghRunId === String(args.runId).trim()) {
-        session.currentRun.status = 'cancelled';
-        session.currentRun.finishedAt = Date.now();
-        if (session.activeAbortController) {
-          try {
-            session.activeAbortController.abort();
-          } catch {
-            // ignore
-          }
-          session.activeAbortController = null;
-        }
-      }
-      return {
-        isError: false,
-        content: [{ type: 'text', text: `Cancelled GitHub Actions run #${String(args.runId).trim()}.` }],
-        structuredContent: { ok: true, runId: String(args.runId).trim() },
-      };
-    } catch (err) {
-      const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '') : '';
-      const msg = stderr || (err instanceof Error ? err.message : 'Could not cancel run.');
       return {
         isError: true,
         content: [{ type: 'text', text: msg.slice(0, 260) }],
@@ -6301,43 +6093,50 @@ async function handleToolCall(name, args = {}) {
         structuredContent: { allowed: false, reason: proof.reason },
       };
     }
-    // Block premature Staging dispatch if ANY workflow run on the exact target SHA is still active
+    // Fail-closed Staging dispatch guard: block if ANY check workflow on the exact target
+    // SHA is active, failing, missing within grace window, or if the gh query itself errors.
     if (target === 'stage' && remoteSha) {
+      let ciRunsArr = [];
+      let ciQueryError = '';
       try {
         const ciRunsRaw = execFileSync(
           ghBin,
           [
             'run',
             'list',
+            '--commit',
+            remoteSha,
             ...(ref ? ['--branch', ref] : []),
             '--limit',
-            '10',
+            '30',
             '--json',
-            'databaseId,status,headSha,url,workflowName',
+            'databaseId,status,conclusion,headSha,url,workflowName,path',
           ],
           { cwd: ws, env: ghEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 6000 },
         );
-        const ciRunsArr = JSON.parse(ciRunsRaw || '[]');
-        const targetLower = remoteSha.toLowerCase();
-        const activeCiOnSha = Array.isArray(ciRunsArr)
-          ? ciRunsArr.find((r) => {
-              const st = String(r?.status || '').toLowerCase();
-              return (
-                String(r?.headSha || '').trim().toLowerCase() === targetLower &&
-                (st === 'queued' || st === 'in_progress' || st === 'waiting' || st === 'pending')
-              );
-            })
-          : null;
-        if (activeCiOnSha) {
-          const ciReason = `Waiting for CI on ${ref || 'base'} (${remoteSha.slice(0, 7)}) to finish before deploying to Staging${activeCiOnSha.url ? ` (${activeCiOnSha.url})` : ''}.`;
-          return {
-            isError: true,
-            content: [{ type: 'text', text: ciReason }],
-            structuredContent: { allowed: false, reason: ciReason, activeCiRun: activeCiOnSha },
-          };
-        }
-      } catch {
-        // non-fatal; resolveCommitProof already passed
+        const parsed = JSON.parse(ciRunsRaw || '[]');
+        ciRunsArr = Array.isArray(parsed) ? parsed : [];
+      } catch (err) {
+        ciQueryError = String(err?.message || 'Unable to check CI status');
+      }
+      const readiness = evaluateHeadCiReadiness({
+        runs: ciRunsArr,
+        headSha: remoteSha,
+        baseBranch: ref || 'main',
+        queryError: ciQueryError || null,
+        fallbackCi: proof.ci || null,
+      });
+      if (readiness.status !== 'success') {
+        const ciReason = `${readiness.reason}${readiness.url ? ` (${readiness.url})` : ''}`;
+        return {
+          isError: true,
+          content: [{ type: 'text', text: ciReason }],
+          structuredContent: {
+            allowed: false,
+            reason: ciReason,
+            ciReadiness: readiness,
+          },
+        };
       }
     }
     // Fail-closed duplicate-deploy check for BOTH stage and prod BEFORE dispatching.

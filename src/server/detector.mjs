@@ -1837,6 +1837,58 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
     ...(Object.keys(resolvedPushEnv).length > 0 ? { pushEnv: resolvedPushEnv } : {}),
   };
 
+  const autoDetectDispatchWorkflow = (candidates, defaultInputs = {}) => {
+    const wfDir = path.join(workspaceDir, '.github', 'workflows');
+    if (!fs.existsSync(wfDir)) return null;
+    for (const file of candidates) {
+      const fullPath = path.join(wfDir, file);
+      if (!fs.existsSync(fullPath)) continue;
+      try {
+        const text = fs.readFileSync(fullPath, 'utf8');
+        if (/\bworkflow_dispatch\s*:/i.test(text)) {
+          return { file, ref: baseBranch, inputs: { ...defaultInputs } };
+        }
+      } catch {
+        // ignore unreadable workflow file
+      }
+    }
+    return null;
+  };
+
+  const readWorkflowText = (file) => {
+    try {
+      const fullPath = path.join(workspaceDir, '.github', 'workflows', file);
+      return fs.existsSync(fullPath) ? fs.readFileSync(fullPath, 'utf8') : '';
+    } catch {
+      return '';
+    }
+  };
+  const sharedDeployText = readWorkflowText('deploy.yml');
+  const hasSharedDeployDispatch = Boolean(sharedDeployText && /\bworkflow_dispatch\s*:/i.test(sharedDeployText));
+  const sharedProdTarget = /promote-production/i.test(sharedDeployText) ? 'promote-production' : 'production';
+
+  const autoStageWorkflow =
+    autoDetectDispatchWorkflow([
+      'deploy-staging.yml',
+      'deploy-stage.yml',
+      'staging.yml',
+      'deploy-preview.yml',
+    ]) ||
+    (hasSharedDeployDispatch ? { file: 'deploy.yml', ref: baseBranch, inputs: { target: 'staging' } } : null);
+  const autoProdWorkflow =
+    autoDetectDispatchWorkflow([
+      'promote-production.yml',
+      'deploy-production.yml',
+      'deploy-prod.yml',
+      'production.yml',
+    ]) ||
+    (hasSharedDeployDispatch ? { file: 'deploy.yml', ref: baseBranch, inputs: { target: sharedProdTarget } } : null);
+  const autoRollbackWorkflow = autoDetectDispatchWorkflow([
+    'rollback-production.yml',
+    'rollback-prod.yml',
+    'rollback.yml',
+  ]);
+
   const resolvedWorkflows = {
     stage: mergedOverrides.workflows?.stage?.file
       ? {
@@ -1847,7 +1899,7 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
               ? mergedOverrides.workflows.stage.inputs
               : {},
         }
-      : null,
+      : autoStageWorkflow,
     prod: mergedOverrides.workflows?.prod?.file
       ? {
           file: String(mergedOverrides.workflows.prod.file).trim(),
@@ -1858,7 +1910,22 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
               : {},
           requireConfirm: true,
         }
-      : null,
+      : autoProdWorkflow
+        ? { ...autoProdWorkflow, requireConfirm: true }
+        : null,
+    rollback: mergedOverrides.workflows?.rollback?.file
+      ? {
+          file: String(mergedOverrides.workflows.rollback.file).trim(),
+          ref: String(mergedOverrides.workflows.rollback.ref || baseBranch).trim(),
+          inputs:
+            mergedOverrides.workflows.rollback.inputs && typeof mergedOverrides.workflows.rollback.inputs === 'object'
+              ? mergedOverrides.workflows.rollback.inputs
+              : {},
+          requireConfirm: true,
+        }
+      : autoRollbackWorkflow
+        ? { ...autoRollbackWorkflow, requireConfirm: true }
+        : null,
   };
 
   const pickGate = (key, fallback) =>

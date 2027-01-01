@@ -2,6 +2,25 @@
 
 All notable changes to **PipeGravity** are documented here. Dates are in UTC.
 
+## [0.7.0] — 2026-12-31
+
+### Added
+- **Strict `--commit <HEAD_SHA>` CI-readiness lock** (`src/server/release-state-machine.mjs`): added `stripWorkflowOrderPrefix`, `isDeployWorkflowRef`, `isRequiredCheckWorkflowRef`, and `evaluateHeadCiReadiness` — ignores deploy/promote/rollback workflows, fails closed on active/failed/cancelled/`timed_out` check runs, holds a `Waiting for CI to start…` grace window when 0 check runs exist yet after merge, fails closed as `Unknown` on `gh` errors, and surfaces **`Fix in Chat`** on failing CI.
+- **4-workflow generator parity** (`src/server/gcloud-deploy.mjs`, `src/server/detector.mjs`): added `PIPEGRAVITY_FOUR_WORKFLOW_PATHS`, `buildPipegravityStageWorkflow`, `buildPipegravityProdWorkflow`, `buildPipegravityRollbackWorkflow`, and `buildPipegravityFourWorkflowPlan` emitting ordered workflows (`1 · Pull Request & Main Checks`, `2 · Deploy to Staging`, `3 · Promote to Production`, `4 · Rollback Production`) with `run-name:`, pinned SHAs, `actions/checkout` before WIF auth, and explicit `PROMOTE-PRODUCTION` / `ROLLBACK-PRODUCTION` gates.
+- **1-click `Setup Default Ruleset & Workflows`** (`app_setup_repo_governance` in `src/server/server.mjs`, builders in `src/server/ci-strategy.mjs`): strictly gated on GitHub login **and** `ADMIN`/`MAINTAIN` permission. Applies squash-only merges with `delete_branch_on_merge: true`, creates/updates the `protect-main` ruleset (`strict_required_status_checks_policy: true`, `require_code_owner_review: true`, `dismiss_stale_reviews_on_push: true`), scaffolds `.github/CODEOWNERS` if missing, and writes ordered workflows 1–4 without overwriting hand edits.
+
+### Changed
+- **PR-first, read-only release cards** (`src/ui/app.ts`): removed manual `Deploy`, `Redeploy`, `Promote`, `Rollback`, `Cancel Run`, `Re-run failed`, and `Deploy Fix to Preview` buttons from PipeGravity so deployments, cancels, and re-runs remain exclusive to GitHub Actions while keeping **`Send to GitHub (PR)`**, status badges, `View run ↗` / `Live CI ↗`, and **`Fix in Chat`**.
+- **Builder vs Reviewer gating** (`src/ui/app.ts`, `src/server/server.mjs`): restricted **`Merge & Clean Branch`** and **`Clean Up Merged Branches`** to reviewers/owners (`ADMIN`/`MAINTAIN`/`WRITE`); builders open/update PRs and wait for review on GitHub.
+- **PR-only generated CI workflow** (`src/server/ci-strategy.mjs`): removed `push: [main]` from newly generated workflows so CI runs once per PR against the latest `main`.
+- **Settings labels** (`src/ui/index.html`, `src/ui/app.ts`): renamed tabs to **`Preview` · `Git` · `Hosting`** and subtitle to **`Hosting account, project, region & linked services`**.
+- **Ordered workflow names** (`.github/workflows/ci.yml`, `src/server/ci-strategy.mjs`, `src/server/gcloud-deploy.mjs`): prefixed top-level `name:` with `1 ·`–`4 ·` to match PipeGravity's pipeline order in GitHub Actions.
+
+### Removed
+- Removed 10 unused `app_*` MCP tools (`app_enable_format_on_save`, `app_rerun_failed_workflow_jobs`, `app_cancel_workflow_run`, `app_resolve_cloud_link`, `app_build_wif_plan`, `app_build_wif_cleanup_plan`, `app_apply_deploy_workflow`, `app_scaffold_github_kit`, `app_scaffold_verify_skill`, `app_preview_wif_setup`).
+- Removed dead UI listeners and state (`wfProdConfirm`, `deployDispatchBusy`, `deployDispatchError`, orphaned deploy/confirm handlers) — **-600 lines** across `src/ui/app.ts` and `src/server/server.mjs`, `ui/app.html` reduced to **711.7 KiB**.
+- Removed redundant `delete-merged-branch` job from `.github/workflows/automerge.yml` (handled natively by GitHub's `delete_branch_on_merge: true`).
+
 ## [0.6.0] — 2026-12-31
 
 ### Added

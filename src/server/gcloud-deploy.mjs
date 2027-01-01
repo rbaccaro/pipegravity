@@ -304,7 +304,7 @@ export function buildPipegravityDeployWorkflow({
   const yaml = [
     `${PIPEGRAVITY_DEPLOY_MARKER} (deploy workflow, base: ${safeBase})`,
     '# Remove the line above if you edit this file manually; PipeGravity will never overwrite hand edits.',
-    'name: PipeGravity Deploy',
+    'name: 2 · Deploy (Staging / Production)',
     'run-name: "Deploy (${{ inputs.target }}) · ${{ github.ref_name }}"',
     '',
     'on:',
@@ -475,4 +475,441 @@ export function writePipegravityDeployWorkflow(workspaceDir, opts = {}) {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   fs.writeFileSync(targetPath, built.yaml, 'utf8');
   return { ...built, status: 'written' };
+}
+
+export const PIPEGRAVITY_FOUR_WORKFLOW_PATHS = {
+  pr: '.github/workflows/pr-validation.yml',
+  stage: '.github/workflows/deploy-staging.yml',
+  prod: '.github/workflows/promote-production.yml',
+  rollback: '.github/workflows/rollback-production.yml',
+};
+
+/**
+ * Generates `.github/workflows/deploy-staging.yml` (`2 · Deploy to Staging`).
+ * Pins every `uses:` action to a verified 40-char commit SHA, runs checkout BEFORE WIF auth,
+ * deploys with `--no-traffic`, checks health before shifting traffic, and auto-rolls back on failure.
+ *
+ * @param {{ baseBranch?: string, stageService?: string, healthPath?: string }} opts
+ */
+export function buildPipegravityStageWorkflow({
+  baseBranch = 'main',
+  stageService = '',
+  healthPath = '/api/health',
+} = {}) {
+  const safeBase = String(baseBranch || 'main').trim() || 'main';
+  const safeHealth = String(healthPath || '/api/health').trim().startsWith('/')
+    ? String(healthPath || '/api/health').trim()
+    : `/${String(healthPath).trim()}`;
+  const cleanStage = String(stageService || '').trim();
+
+  const yaml = [
+    `${PIPEGRAVITY_DEPLOY_MARKER} (staging deploy workflow, base: ${safeBase})`,
+    '# Remove the line above if you edit this file manually; PipeGravity will never overwrite hand edits.',
+    'name: 2 · Deploy to Staging',
+    'run-name: "Deploy to Staging · ${{ github.ref_name }}"',
+    '',
+    'on:',
+    '  workflow_dispatch:',
+    '    inputs:',
+    '      sha:',
+    '        description: "Exact 40-char commit SHA to deploy"',
+    '        required: true',
+    '        type: string',
+    '',
+    'permissions:',
+    '  contents: read',
+    '  id-token: write',
+    '',
+    'jobs:',
+    '  deploy-staging:',
+    '    name: Deploy to Staging',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 15',
+    '    env:',
+    `      BASE_BRANCH: ${JSON.stringify(safeBase)}`,
+    `      STAGE_SERVICE: ${JSON.stringify(cleanStage)}`,
+    `      HEALTH_PATH: ${JSON.stringify(safeHealth)}`,
+    '    steps:',
+    '      - name: Re-check gates before deploying',
+    '        env:',
+    '          DEPLOY_SHA: ${{ inputs.sha }}',
+    '          WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}',
+    '          DEPLOY_SA: ${{ vars.GCP_DEPLOY_SA }}',
+    '          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}',
+    '          REGION: ${{ vars.GCP_REGION }}',
+    '        run: |',
+    '          set -euo pipefail',
+    '          if ! echo "$DEPLOY_SHA" | grep -Eq "^[0-9a-f]{40}$"; then',
+    '            echo "::error::sha must be an exact 40-character lowercase commit SHA."',
+    '            exit 1',
+    '          fi',
+    '          for v in WIF_PROVIDER DEPLOY_SA PROJECT_ID REGION; do',
+    '            if [ -z "${!v:-}" ]; then',
+    '              echo "::error::Missing required GitHub Actions variable: $v"',
+    '              exit 1',
+    '            fi',
+    '          done',
+    '',
+    '      - name: Checkout exact commit SHA',
+    `        uses: actions/checkout@${PINNED_DEPLOY_ACTIONS.checkout}`,
+    '        with:',
+    '          ref: ${{ inputs.sha }}',
+    '',
+    '      - name: Authenticate to Google Cloud (Keyless WIF)',
+    `        uses: google-github-actions/auth@${PINNED_DEPLOY_ACTIONS.googleAuth}`,
+    '        with:',
+    '          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}',
+    '          service_account: ${{ vars.GCP_DEPLOY_SA }}',
+    '',
+    '      - name: Setup gcloud CLI',
+    `        uses: google-github-actions/setup-gcloud@${PINNED_DEPLOY_ACTIONS.setupGcloud}`,
+    '',
+    '      - name: Deploy Staging revision without traffic',
+    '        id: deploy_rev',
+    '        env:',
+    '          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}',
+    '          REGION: ${{ vars.GCP_REGION }}',
+    '          RUNTIME_SA: ${{ vars.GCP_RUNTIME_SA }}',
+    '        run: |',
+    '          set -euo pipefail',
+    '          if [ -z "$STAGE_SERVICE" ]; then',
+    '            echo "::error::No Staging Cloud Run service configured."',
+    '            exit 1',
+    '          fi',
+    '          PREV_REV="$(gcloud run services describe "$STAGE_SERVICE" --project="$PROJECT_ID" --region="$REGION" --format="value(status.latestReadyRevisionName)" --quiet || true)"',
+    '          echo "prev_rev=$PREV_REV" >> "$GITHUB_OUTPUT"',
+    '          gcloud run deploy "$STAGE_SERVICE" --source . --project="$PROJECT_ID" --region="$REGION" --no-traffic --tag="pg-check" --service-account="$RUNTIME_SA" --quiet',
+    '          NEW_REV="$(gcloud run services describe "$STAGE_SERVICE" --project="$PROJECT_ID" --region="$REGION" --format="value(status.latestCreatedRevisionName)" --quiet)"',
+    '          echo "new_rev=$NEW_REV" >> "$GITHUB_OUTPUT"',
+    '          echo "check_url=$(gcloud run services describe "$STAGE_SERVICE" --project="$PROJECT_ID" --region="$REGION" --format="value(status.url)" --quiet)" >> "$GITHUB_OUTPUT"',
+    '',
+    '      - name: Health check before traffic shift',
+    '        env:',
+    '          CHECK_URL: ${{ steps.deploy_rev.outputs.check_url }}',
+    '        run: |',
+    '          set -euo pipefail',
+    '          for i in 1 2 3; do',
+    '            if curl -fsS --max-time 10 "${CHECK_URL}${HEALTH_PATH}" >/dev/null; then',
+    '              echo "Health check passed on attempt $i."',
+    '              exit 0',
+    '            fi',
+    '            sleep 3',
+    '          done',
+    '          echo "::error::Health check failed at ${CHECK_URL}${HEALTH_PATH}; traffic will not shift."',
+    '          exit 1',
+    '',
+    '      - name: Shift traffic to healthy Staging revision',
+    '        if: success()',
+    '        env:',
+    '          NEW_REV: ${{ steps.deploy_rev.outputs.new_rev }}',
+    '          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}',
+    '          REGION: ${{ vars.GCP_REGION }}',
+    '        run: |',
+    '          gcloud run services update-traffic "$STAGE_SERVICE" --project="$PROJECT_ID" --region="$REGION" --to-revisions="${NEW_REV}=100" --quiet',
+    '',
+    '      - name: Rollback Staging traffic on health check failure',
+    '        if: failure() && steps.deploy_rev.outputs.prev_rev != ""',
+    '        env:',
+    '          PREV_REV: ${{ steps.deploy_rev.outputs.prev_rev }}',
+    '          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}',
+    '          REGION: ${{ vars.GCP_REGION }}',
+    '        run: |',
+    '          echo "::warning::Rolling back Staging traffic to previous healthy revision $PREV_REV."',
+    '          gcloud run services update-traffic "$STAGE_SERVICE" --project="$PROJECT_ID" --region="$REGION" --to-revisions="${PREV_REV}=100" --quiet',
+    '',
+  ].join('\n');
+
+  return {
+    ok: true,
+    path: PIPEGRAVITY_FOUR_WORKFLOW_PATHS.stage,
+    yaml,
+    message: `Generated ${PIPEGRAVITY_FOUR_WORKFLOW_PATHS.stage}.`,
+  };
+}
+
+/**
+ * Generates `.github/workflows/promote-production.yml` (`3 · Promote to Production`).
+ * Requires explicit `confirm` input equal to `PROMOTE-PRODUCTION`.
+ *
+ * @param {{ baseBranch?: string, prodService?: string, healthPath?: string }} opts
+ */
+export function buildPipegravityProdWorkflow({
+  baseBranch = 'main',
+  prodService = '',
+  healthPath = '/api/health',
+} = {}) {
+  const safeBase = String(baseBranch || 'main').trim() || 'main';
+  const safeHealth = String(healthPath || '/api/health').trim().startsWith('/')
+    ? String(healthPath || '/api/health').trim()
+    : `/${String(healthPath).trim()}`;
+  const cleanProd = String(prodService || '').trim();
+
+  const yaml = [
+    `${PIPEGRAVITY_DEPLOY_MARKER} (production promote workflow, base: ${safeBase})`,
+    '# Remove the line above if you edit this file manually; PipeGravity will never overwrite hand edits.',
+    'name: 3 · Promote to Production',
+    'run-name: "Promote to Production · ${{ github.ref_name }}"',
+    '',
+    'on:',
+    '  workflow_dispatch:',
+    '    inputs:',
+    '      sha:',
+    '        description: "Exact 40-char commit SHA to promote"',
+    '        required: true',
+    '        type: string',
+    '      confirm:',
+    '        description: "Type PROMOTE-PRODUCTION to confirm"',
+    '        required: true',
+    '        type: string',
+    '',
+    'permissions:',
+    '  contents: read',
+    '  id-token: write',
+    '',
+    'jobs:',
+    '  promote-production:',
+    '    name: Promote to Production',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 15',
+    '    env:',
+    `      BASE_BRANCH: ${JSON.stringify(safeBase)}`,
+    `      PROD_SERVICE: ${JSON.stringify(cleanProd)}`,
+    `      HEALTH_PATH: ${JSON.stringify(safeHealth)}`,
+    '    steps:',
+    '      - name: Verify confirmation gate',
+    '        env:',
+    '          CONFIRM: ${{ inputs.confirm }}',
+    '          DEPLOY_SHA: ${{ inputs.sha }}',
+    '          WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}',
+    '          DEPLOY_SA: ${{ vars.GCP_DEPLOY_SA }}',
+    '          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}',
+    '          REGION: ${{ vars.GCP_REGION }}',
+    '        run: |',
+    '          set -euo pipefail',
+    '          if [ "$CONFIRM" != "PROMOTE-PRODUCTION" ]; then',
+    '            echo "::error::Promotion blocked: confirm must equal PROMOTE-PRODUCTION."',
+    '            exit 1',
+    '          fi',
+    '          if ! echo "$DEPLOY_SHA" | grep -Eq "^[0-9a-f]{40}$"; then',
+    '            echo "::error::sha must be an exact 40-character lowercase commit SHA."',
+    '            exit 1',
+    '          fi',
+    '          for v in WIF_PROVIDER DEPLOY_SA PROJECT_ID REGION; do',
+    '            if [ -z "${!v:-}" ]; then',
+    '              echo "::error::Missing required GitHub Actions variable: $v"',
+    '              exit 1',
+    '            fi',
+    '          done',
+    '',
+    '      - name: Checkout exact commit SHA',
+    `        uses: actions/checkout@${PINNED_DEPLOY_ACTIONS.checkout}`,
+    '        with:',
+    '          ref: ${{ inputs.sha }}',
+    '',
+    '      - name: Authenticate to Google Cloud (Keyless WIF)',
+    `        uses: google-github-actions/auth@${PINNED_DEPLOY_ACTIONS.googleAuth}`,
+    '        with:',
+    '          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}',
+    '          service_account: ${{ vars.GCP_DEPLOY_SA }}',
+    '',
+    '      - name: Setup gcloud CLI',
+    `        uses: google-github-actions/setup-gcloud@${PINNED_DEPLOY_ACTIONS.setupGcloud}`,
+    '',
+    '      - name: Deploy Production revision without traffic',
+    '        id: deploy_rev',
+    '        env:',
+    '          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}',
+    '          REGION: ${{ vars.GCP_REGION }}',
+    '          RUNTIME_SA: ${{ vars.GCP_RUNTIME_SA }}',
+    '        run: |',
+    '          set -euo pipefail',
+    '          if [ -z "$PROD_SERVICE" ]; then',
+    '            echo "::error::No Production Cloud Run service configured."',
+    '            exit 1',
+    '          fi',
+    '          PREV_REV="$(gcloud run services describe "$PROD_SERVICE" --project="$PROJECT_ID" --region="$REGION" --format="value(status.latestReadyRevisionName)" --quiet || true)"',
+    '          echo "prev_rev=$PREV_REV" >> "$GITHUB_OUTPUT"',
+    '          gcloud run deploy "$PROD_SERVICE" --source . --project="$PROJECT_ID" --region="$REGION" --no-traffic --tag="pg-check" --service-account="$RUNTIME_SA" --quiet',
+    '          NEW_REV="$(gcloud run services describe "$PROD_SERVICE" --project="$PROJECT_ID" --region="$REGION" --format="value(status.latestCreatedRevisionName)" --quiet)"',
+    '          echo "new_rev=$NEW_REV" >> "$GITHUB_OUTPUT"',
+    '          echo "check_url=$(gcloud run services describe "$PROD_SERVICE" --project="$PROJECT_ID" --region="$REGION" --format="value(status.url)" --quiet)" >> "$GITHUB_OUTPUT"',
+    '',
+    '      - name: Health check before traffic shift',
+    '        env:',
+    '          CHECK_URL: ${{ steps.deploy_rev.outputs.check_url }}',
+    '        run: |',
+    '          set -euo pipefail',
+    '          for i in 1 2 3; do',
+    '            if curl -fsS --max-time 10 "${CHECK_URL}${HEALTH_PATH}" >/dev/null; then',
+    '              echo "Health check passed on attempt $i."',
+    '              exit 0',
+    '            fi',
+    '            sleep 3',
+    '          done',
+    '          echo "::error::Health check failed at ${CHECK_URL}${HEALTH_PATH}; traffic will not shift."',
+    '          exit 1',
+    '',
+    '      - name: Shift traffic to healthy Production revision',
+    '        if: success()',
+    '        env:',
+    '          NEW_REV: ${{ steps.deploy_rev.outputs.new_rev }}',
+    '          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}',
+    '          REGION: ${{ vars.GCP_REGION }}',
+    '        run: |',
+    '          gcloud run services update-traffic "$PROD_SERVICE" --project="$PROJECT_ID" --region="$REGION" --to-revisions="${NEW_REV}=100" --quiet',
+    '',
+    '      - name: Rollback Production traffic on health check failure',
+    '        if: failure() && steps.deploy_rev.outputs.prev_rev != ""',
+    '        env:',
+    '          PREV_REV: ${{ steps.deploy_rev.outputs.prev_rev }}',
+    '          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}',
+    '          REGION: ${{ vars.GCP_REGION }}',
+    '        run: |',
+    '          echo "::warning::Rolling back Production traffic to previous healthy revision $PREV_REV."',
+    '          gcloud run services update-traffic "$PROD_SERVICE" --project="$PROJECT_ID" --region="$REGION" --to-revisions="${PREV_REV}=100" --quiet',
+    '',
+  ].join('\n');
+
+  return {
+    ok: true,
+    path: PIPEGRAVITY_FOUR_WORKFLOW_PATHS.prod,
+    yaml,
+    message: `Generated ${PIPEGRAVITY_FOUR_WORKFLOW_PATHS.prod}.`,
+  };
+}
+
+/**
+ * Generates `.github/workflows/rollback-production.yml` (`4 · Rollback Production`).
+ * Requires explicit `confirm` input equal to `ROLLBACK-PRODUCTION`.
+ *
+ * @param {{ baseBranch?: string, prodService?: string }} opts
+ */
+export function buildPipegravityRollbackWorkflow({
+  baseBranch = 'main',
+  prodService = '',
+} = {}) {
+  const safeBase = String(baseBranch || 'main').trim() || 'main';
+  const cleanProd = String(prodService || '').trim();
+
+  const yaml = [
+    `${PIPEGRAVITY_DEPLOY_MARKER} (production rollback workflow, base: ${safeBase})`,
+    '# Remove the line above if you edit this file manually; PipeGravity will never overwrite hand edits.',
+    'name: 4 · Rollback Production',
+    'run-name: "Rollback Production · ${{ github.ref_name }}"',
+    '',
+    'on:',
+    '  workflow_dispatch:',
+    '    inputs:',
+    '      revision:',
+    '        description: "Previous healthy revision name (optional; defaults to latest ready predecessor)"',
+    '        required: false',
+    '        type: string',
+    '        default: ""',
+    '      confirm:',
+    '        description: "Type ROLLBACK-PRODUCTION to confirm"',
+    '        required: true',
+    '        type: string',
+    '',
+    'permissions:',
+    '  contents: read',
+    '  id-token: write',
+    '',
+    'jobs:',
+    '  rollback-production:',
+    '    name: Rollback Production',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 10',
+    '    env:',
+    `      PROD_SERVICE: ${JSON.stringify(cleanProd)}`,
+    '    steps:',
+    '      - name: Verify confirmation gate',
+    '        env:',
+    '          CONFIRM: ${{ inputs.confirm }}',
+    '          WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}',
+    '          DEPLOY_SA: ${{ vars.GCP_DEPLOY_SA }}',
+    '          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}',
+    '          REGION: ${{ vars.GCP_REGION }}',
+    '        run: |',
+    '          set -euo pipefail',
+    '          if [ "$CONFIRM" != "ROLLBACK-PRODUCTION" ]; then',
+    '            echo "::error::Rollback blocked: confirm must equal ROLLBACK-PRODUCTION."',
+    '            exit 1',
+    '          fi',
+    '          for v in WIF_PROVIDER DEPLOY_SA PROJECT_ID REGION; do',
+    '            if [ -z "${!v:-}" ]; then',
+    '              echo "::error::Missing required GitHub Actions variable: $v"',
+    '              exit 1',
+    '            fi',
+    '          done',
+    '',
+    '      - name: Checkout repository',
+    `        uses: actions/checkout@${PINNED_DEPLOY_ACTIONS.checkout}`,
+    '',
+    '      - name: Authenticate to Google Cloud (Keyless WIF)',
+    `        uses: google-github-actions/auth@${PINNED_DEPLOY_ACTIONS.googleAuth}`,
+    '        with:',
+    '          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}',
+    '          service_account: ${{ vars.GCP_DEPLOY_SA }}',
+    '',
+    '      - name: Setup gcloud CLI',
+    `        uses: google-github-actions/setup-gcloud@${PINNED_DEPLOY_ACTIONS.setupGcloud}`,
+    '',
+    '      - name: Shift Production traffic to previous healthy revision',
+    '        env:',
+    '          TARGET_REV: ${{ inputs.revision }}',
+    '          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}',
+    '          REGION: ${{ vars.GCP_REGION }}',
+    '        run: |',
+    '          set -euo pipefail',
+    '          if [ -z "$PROD_SERVICE" ]; then',
+    '            echo "::error::No Production Cloud Run service configured."',
+    '            exit 1',
+    '          fi',
+    '          REV="$TARGET_REV"',
+    '          if [ -z "$REV" ]; then',
+    '            REV="$(gcloud run revisions list --service="$PROD_SERVICE" --project="$PROJECT_ID" --region="$REGION" --sort-by="~creationTimestamp" --limit=2 --format="value(name)" --quiet | sed -n "2p")"',
+    '          fi',
+    '          if [ -z "$REV" ]; then',
+    '            echo "::error::No previous revision available to roll back to."',
+    '            exit 1',
+    '          fi',
+    '          gcloud run services update-traffic "$PROD_SERVICE" --project="$PROJECT_ID" --region="$REGION" --to-revisions="${REV}=100" --quiet',
+    '',
+  ].join('\n');
+
+  return {
+    ok: true,
+    path: PIPEGRAVITY_FOUR_WORKFLOW_PATHS.rollback,
+    yaml,
+    message: `Generated ${PIPEGRAVITY_FOUR_WORKFLOW_PATHS.rollback}.`,
+  };
+}
+
+/**
+ * Generates the ordered 4-workflow plan matching PipeGravity's GitHub Actions sidebar order:
+ * 1. `pr-validation.yml` (`1 · Pull Request & Main Checks`) — caller may pass custom `prYaml`
+ * 2. `deploy-staging.yml` (`2 · Deploy to Staging`)
+ * 3. `promote-production.yml` (`3 · Promote to Production`)
+ * 4. `rollback-production.yml` (`4 · Rollback Production`)
+ *
+ * @param {{ baseBranch?: string, stageService?: string, prodService?: string, healthPath?: string, prYaml?: string }} opts
+ */
+export function buildPipegravityFourWorkflowPlan(opts = {}) {
+  const stage = buildPipegravityStageWorkflow(opts);
+  const prod = buildPipegravityProdWorkflow(opts);
+  const rollback = buildPipegravityRollbackWorkflow(opts);
+  const files = [
+    ...(opts.prYaml
+      ? [{ path: PIPEGRAVITY_FOUR_WORKFLOW_PATHS.pr, yaml: opts.prYaml }]
+      : []),
+    { path: stage.path, yaml: stage.yaml },
+    { path: prod.path, yaml: prod.yaml },
+    { path: rollback.path, yaml: rollback.yaml },
+  ];
+  return {
+    ok: true,
+    paths: { ...PIPEGRAVITY_FOUR_WORKFLOW_PATHS },
+    files,
+    message: `Generated ${files.length} ordered GitHub Actions workflow(s).`,
+  };
 }
