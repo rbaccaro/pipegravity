@@ -142,10 +142,11 @@ describe('Streamlined CI & PR helpers and minute-saving workflow defaults', () =
     expect(fallback.yaml).toContain('No locale JSON directory with 2+ files found');
   });
 
-  it('exposes 14 unique general-use checks with no container/Docker/Trivy/SBOM entries', () => {
+  it('exposes 13 unique general-use checks with no container/Docker/Trivy/SBOM or redundant secret_scan entries', () => {
     const ids = CI_CHECK_CATALOG.map((c) => c.id);
-    expect(ids).toHaveLength(14);
-    expect(new Set(ids).size).toBe(14);
+    expect(ids).toHaveLength(13);
+    expect(new Set(ids).size).toBe(13);
+    expect(ids).not.toContain('secret_scan');
     for (const excluded of ['container', 'docker', 'trivy', 'sbom']) {
       expect(ids).not.toContain(excluded);
     }
@@ -223,7 +224,6 @@ describe('Streamlined CI & PR helpers and minute-saving workflow defaults', () =
       'build',
       'bundle',
       'dead_code',
-      'secret_scan',
       'i18n',
       'audit',
     ]);

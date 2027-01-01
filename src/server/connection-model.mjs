@@ -2146,7 +2146,6 @@ export const CI_CHECK_CATALOG = [
   { id: 'build', label: 'Build', cost: 'Medium · ~45s', description: 'Production bundle compile check.' },
   { id: 'bundle', label: 'Bundle budget', cost: 'Fast · ~5s', description: 'Catches oversized JS/CSS bundle regressions.' },
   { id: 'dead_code', label: 'Dead code / unused deps', cost: 'Fast · ~10s', description: 'Flags unused files, exports, and dependencies.' },
-  { id: 'secret_scan', label: 'Secret scan', cost: 'Fast · ~5s', description: 'Blocks leaked keys and tokens.' },
   { id: 'sast', label: 'Static security scan (SAST)', cost: 'Medium · ~30–60s', description: 'Catches unsafe patterns (eval, injection, XSS).' },
   { id: 'i18n', label: 'Localization / i18n keys', cost: 'Fast · ~5s', description: 'Checks locale JSON files have matching keys.' },
   { id: 'audit', label: 'Dependency audit', cost: 'Medium · ~20s', description: 'Known vulnerability check.' },
@@ -2174,7 +2173,8 @@ const CI_HEAVY_CHECK_IDS = new Set(['db', 'sast', 'smoke']);
 
 /**
  * Recommends default CI checks strictly from the commands detected in the workspace.
- * Fast/essential detected checks (plus built-in `secret_scan`) are pre-selected.
+ * Fast/essential detected checks are pre-selected (secret scanning is enforced natively
+ * via GitHub Secret Scanning + Push Protection in baseline repo settings).
  * Heavy detected checks stay unchecked in an optional section, and checks with no
  * detected script are grouped separately as `missing`.
  *
@@ -2187,10 +2187,6 @@ export function recommendDefaultCiChecks(commands) {
   const optionalHeavy = [];
   const missing = [];
   for (const chk of CI_CHECK_CATALOG) {
-    if (chk.id === 'secret_scan') {
-      recommended.push(chk.id);
-      continue;
-    }
     const key = CI_CHECK_COMMAND_KEY[chk.id];
     const hasCmd = Boolean(key && cmds[key] && String(cmds[key]).trim());
     if (!hasCmd) {
