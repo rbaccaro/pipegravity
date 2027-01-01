@@ -110,6 +110,7 @@ import {
 } from './connection-model.mjs';
 import {
   buildDefaultCodeownersContent,
+  inspectGithubHostingReadiness,
   buildDefaultProtectMainRuleset,
   buildDefaultRepoMergeSettingsPayload,
   buildPipegravityCiWorkflow,
@@ -1311,6 +1312,35 @@ const TOOLS = [
         requiredCheckContexts: { type: 'array', items: { type: 'string' } },
         writeWorkflows: { type: 'boolean' },
         writeCodeowners: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_inspect_gh_hosting_readiness',
+    title: 'Inspect GitHub Hosting Readiness',
+    description:
+      'Read-only, zero-secret check comparing local .github/workflows/*.yml references (vars.*, secrets.*, environment: blocks, OIDC/WIF vs legacy static keys) against live GitHub variable, secret, and environment NAMES only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_ensure_gh_environments',
+    title: 'Ensure GitHub Environments Exist',
+    description:
+      'Requires an authenticated GitHub account with ADMIN or MAINTAIN permission. Idempotently creates missing GitHub Environments (e.g. staging, production) so admins do not have to configure them manually in GitHub Settings.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+        environments: { type: 'array', items: { type: 'string' } },
       },
       additionalProperties: false,
     },
@@ -4986,6 +5016,192 @@ async function handleToolCall(name, args = {}) {
       isError: !ok,
       content: [{ type: 'text', text: summary }],
       structuredContent: { ok, repoSlug, viewerPermission, applied, skipped, errors },
+    };
+  }
+
+  if (name === 'app_inspect_gh_hosting_readiness') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const wfDir = path.join(ws, '.github', 'workflows');
+    const localWorkflows = [];
+    try {
+      if (fs.existsSync(wfDir)) {
+        for (const entry of fs.readdirSync(wfDir)) {
+          if (!/\.ya?ml$/i.test(entry)) continue;
+          const full = path.join(wfDir, entry);
+          if (fs.statSync(full).isFile()) {
+            localWorkflows.push({ file: entry, content: fs.readFileSync(full, 'utf8') });
+          }
+        }
+      }
+    } catch {
+      // keep empty list if unreadable
+    }
+
+    const ghBin = resolveGhBin();
+    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+    if (!ghBin || !ghAuth.ok) {
+      const readiness = inspectGithubHostingReadiness({ workflows: localWorkflows });
+      return {
+        isError: false,
+        content: [{ type: 'text', text: ghBin ? 'GitHub not connected — showing local workflow scan only.' : 'GitHub CLI (gh) not found — showing local workflow scan only.' }],
+        structuredContent: {
+          ok: false,
+          queryError: ghBin ? ghAuth.error || 'GitHub account not connected.' : 'GitHub CLI (gh) not installed.',
+          ...readiness,
+        },
+      };
+    }
+
+    const ghEnv = buildChildEnv(ghAuth.env);
+    let repoSlug = '';
+    try {
+      const viewRaw = execFileSync(ghBin, ['repo', 'view', '--json', 'nameWithOwner'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 6000,
+      });
+      repoSlug = String(JSON.parse(viewRaw || '{}').nameWithOwner || '').trim();
+    } catch {
+      repoSlug = '';
+    }
+    if (!repoSlug) {
+      const readiness = inspectGithubHostingReadiness({ workflows: localWorkflows });
+      return {
+        isError: false,
+        content: [{ type: 'text', text: 'Could not resolve GitHub repository slug.' }],
+        structuredContent: { ok: false, queryError: 'Could not resolve GitHub repository.', ...readiness },
+      };
+    }
+
+    const fetchNames = (endpoint, jqExpr) => {
+      try {
+        const raw = execFileSync(ghBin, ['api', endpoint, '--jq', jqExpr], {
+          cwd: ws,
+          env: ghEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 6000,
+        });
+        const parsed = JSON.parse(raw || '[]');
+        return { ok: true, names: Array.isArray(parsed) ? parsed.map((v) => String(v || '').trim()).filter(Boolean) : [] };
+      } catch (err) {
+        return { ok: false, names: [], error: String(err?.message || 'API request failed') };
+      }
+    };
+
+    const varsRes = fetchNames(`repos/${repoSlug}/actions/variables`, '[.variables[]?.name]');
+    const secretsRes = fetchNames(`repos/${repoSlug}/actions/secrets`, '[.secrets[]?.name]');
+    const envsRes = fetchNames(`repos/${repoSlug}/environments`, '[.environments[]?.name]');
+    const queryErrors = [
+      !varsRes.ok ? 'variables' : '',
+      !secretsRes.ok ? 'secrets' : '',
+      !envsRes.ok ? 'environments' : '',
+    ].filter(Boolean);
+
+    const readiness = inspectGithubHostingReadiness({
+      workflows: localWorkflows,
+      ghVariables: varsRes.names,
+      ghSecrets: secretsRes.names,
+      ghEnvironments: envsRes.names,
+    });
+    const summary = readiness.ready
+      ? `GitHub hosting readiness verified for ${repoSlug}: all variables, secrets, and environments are configured.`
+      : `Found ${readiness.gaps.length} hosting readiness gap(s) for ${repoSlug}: ${readiness.gaps.map((g) => g.label).join(', ')}.`;
+    return {
+      isError: false,
+      content: [{ type: 'text', text: summary }],
+      structuredContent: {
+        ok: queryErrors.length === 0,
+        repoSlug,
+        ...(queryErrors.length > 0 ? { queryError: `Unable to inspect GitHub ${queryErrors.join(', ')}` } : {}),
+        ghVariables: varsRes.names,
+        ghSecrets: secretsRes.names,
+        ghEnvironments: envsRes.names,
+        ...readiness,
+      },
+    };
+  }
+
+  if (name === 'app_ensure_gh_environments') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const ghBin = resolveGhBin();
+    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+    if (!ghBin || !ghAuth.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: ghAuth.error || 'Connect your GitHub account first.' }],
+        structuredContent: { ok: false, error: ghAuth.error || 'GitHub account not connected.' },
+      };
+    }
+    const ghEnv = buildChildEnv(ghAuth.env);
+    let repoSlug = '';
+    let viewerPermission = '';
+    try {
+      const viewRaw = execFileSync(ghBin, ['repo', 'view', '--json', 'nameWithOwner,viewerPermission'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 6000,
+      });
+      const view = JSON.parse(viewRaw || '{}');
+      repoSlug = String(view.nameWithOwner || '').trim();
+      viewerPermission = String(view.viewerPermission || '').trim().toUpperCase();
+    } catch {
+      repoSlug = '';
+    }
+    if (!repoSlug) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'Could not resolve GitHub repository.' }],
+        structuredContent: { ok: false, error: 'Could not resolve GitHub repository.' },
+      };
+    }
+    if (viewerPermission !== 'ADMIN' && viewerPermission !== 'MAINTAIN') {
+      const msg = `Requires GitHub ADMIN or MAINTAIN permission (current: ${viewerPermission || 'NONE'}).`;
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: { ok: false, error: msg, viewerPermission },
+      };
+    }
+
+    const rawEnvs = Array.isArray(args.environments) ? args.environments : ['staging', 'production'];
+    const targetEnvs = Array.from(
+      new Set(
+        rawEnvs
+          .map((e) => String(e || '').trim().toLowerCase())
+          .filter((e) => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(e)),
+      ),
+    );
+    const created = [];
+    const errors = [];
+    for (const envName of targetEnvs) {
+      try {
+        execFileSync(ghBin, ['api', '--method', 'PUT', `repos/${repoSlug}/environments/${envName}`], {
+          cwd: ws,
+          env: ghEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 8000,
+        });
+        created.push(envName);
+      } catch (err) {
+        errors.push(`${envName}: ${String(err?.stderr || err?.message || 'failed').trim().slice(0, 140)}`);
+      }
+    }
+    const ok = errors.length === 0;
+    const msg = ok
+      ? `Ensured GitHub Environment(s) on ${repoSlug}: ${created.join(', ')}.`
+      : `Could not ensure all environments: ${errors.join('; ')}`;
+    return {
+      isError: !ok,
+      content: [{ type: 'text', text: msg }],
+      structuredContent: { ok, repoSlug, created, errors },
     };
   }
 
