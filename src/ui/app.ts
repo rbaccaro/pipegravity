@@ -7346,8 +7346,9 @@ function renderSettingsDrawer() {
         ${wfCheckRow('3 · Promote to Production', detectedProdWf, 'promote-production.yml')}
         ${wfCheckRow('4 · Rollback Production', detectedRollbackWf, 'rollback-production.yml')}
       </div>
-      <div class="pg-actions-row">
-        ${allowMsg ? `<button id="btn-send-agnostic-wf-prompt" class="pg-btn primary" type="button">${ICONS.sparkles} ${hasExistingDeployWorkflows ? 'Manage Hosting Connection in Chat' : 'Build Workflows in Chat'}</button>` : ''}
+      <div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;">
+        ${allowMsg ? `<button id="btn-send-agnostic-wf-prompt" class="pg-btn primary" type="button">${ICONS.sparkles} ${hasExistingDeployWorkflows ? 'Manage Hosting in Chat' : 'Build Workflows in Chat'}</button>` : ''}
+        ${allowMsg ? `<button id="btn-manage-wif-chat" class="pg-btn" type="button">${readiness?.usesOidc ? 'Manage WIF' : 'Setup WIF'}</button>` : ''}
         <button id="btn-copy-agnostic-wf-prompt" class="pg-btn" type="button">Copy Prompt</button>
       </div>
     </div>`;
@@ -7440,6 +7441,27 @@ function renderSettingsDrawer() {
         ghEnsureEnvsBusy = false;
         void loadGhHostingReadiness(true);
       }
+    });
+    body.querySelector('#btn-manage-wif-chat')?.addEventListener('click', () => {
+      const base = s.baseBranch || g.defaultBranch || 'main';
+      const wifPrompt = readiness?.usesOidc
+        ? [
+            `Audit and manage the existing keyless **OIDC / WIF** setup for **${s.projectName}** (\`${base}\`):`,
+            '- Inspect `GCP_WIF_PROVIDER` / `GCP_DEPLOY_SA` (or equivalent OIDC vars) in GitHub Variables and workflows.',
+            '- Verify the IAM binding condition uses `attribute.repository` so `environment: staging` and `environment: production` work seamlessly.',
+            '- Confirm zero static JSON keys exist. Report status and open any workflow edits as a Draft PR.',
+          ].join('\n')
+        : [
+            `Set up keyless **OIDC / WIF** between GitHub and my cloud host for **${s.projectName}** (\`${base}\`):`,
+            '- Detect my cloud host (Google Cloud, AWS, Azure, etc.) or ask once if unclear.',
+            '- Create the Workload Identity Pool/Provider & deploy service account using `attribute.repository` (compatible with `environment: staging` and `environment: production`).',
+            '- Store only non-secret identifiers in GitHub Variables (`GCP_WIF_PROVIDER`, `GCP_DEPLOY_SA`, `GCP_PROJECT_ID`, `GCP_REGION`). Zero static JSON keys.',
+            '- Wire auth into the deploy workflows on a new branch as a Draft PR.',
+          ].join('\n');
+      void sendPromptToAgent(
+        wifPrompt,
+        readiness?.usesOidc ? 'Asked Antigravity to audit/manage WIF…' : 'Asked Antigravity to set up keyless WIF…',
+      );
     });
     body.querySelector('#btn-send-agnostic-wf-prompt')?.addEventListener('click', () => {
       void sendPromptToAgent(
