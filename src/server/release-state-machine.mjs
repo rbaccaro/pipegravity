@@ -562,26 +562,93 @@ export function getStepNextStepHint(step) {
 }
 
 /**
+ * Checks whether a GitHub username is listed as an owner for repo-level workflow paths
+ * (`*`, `/.github`, `/.github/`, or `/.github/workflows/`) in `.github/CODEOWNERS`.
+ * @param {string} content
+ * @param {string} login
+ * @returns {{ hasFile: boolean, matched: boolean }}
+ */
+export function isUserInCodeowners(content, login) {
+  const raw = String(content || '');
+  if (!raw.trim()) return { hasFile: false, matched: false };
+  const handle = String(login || '').trim().replace(/^@+/, '').toLowerCase();
+  if (!handle) return { hasFile: true, matched: false };
+  const target = `@${handle}`;
+  // GitHub CODEOWNERS semantics: the LAST matching pattern wins.
+  let lastOwners = null;
+  const lines = raw.split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 2) continue;
+    const pattern = parts[0].toLowerCase();
+    const matchesWorkflowScope =
+      pattern === '*' ||
+      pattern === '/.github' ||
+      pattern === '/.github/' ||
+      pattern === '/.github/**' ||
+      pattern === '.github/' ||
+      pattern === '.github/**' ||
+      pattern.startsWith('/.github/workflows') ||
+      pattern.startsWith('.github/workflows');
+    if (!matchesWorkflowScope) continue;
+    lastOwners = parts.slice(1).map((o) => o.toLowerCase());
+  }
+  return {
+    hasFile: true,
+    matched: Array.isArray(lastOwners) && lastOwners.includes(target),
+  };
+}
+
+/**
  * Determines the contributor's effective PipeGravity role strictly from real
- * GitHub and cloud credentials — zero extra config required.
+ * GitHub repo permissions (checked FIRST and wins), `.github/CODEOWNERS`,
+ * and independent cloud/hosting provider credentials.
  *
  * - `builder`: default; can Preview, Check, Push/Open PR, and read CI/PR status.
  * - `reviewer`: `gh` permission is ADMIN/MAINTAIN/WRITE (adds merge-readiness view & sync).
  * - `release_owner`: verified cloud auth (`gcloud` / `firebase`) for the linked project
- *   (unlocks Deploy to Staging, Stage Smoke, Promote to Production, and Rollback).
+ *   (unlocks Hosting tab and read-only Staging/Production/Rollback cards).
  *
  * @param {{
  *   ghPermission?: string,
  *   hasCloudAuth?: boolean,
  *   cloudProjectId?: string,
+ *   codeownersContent?: string,
+ *   ghLogin?: string,
  * }} [input]
- * @returns {{ role: 'builder' | 'reviewer' | 'release_owner', roleLabel: string, roleReason: string, canDeploy: boolean, canReview: boolean }}
+ * @returns {{
+ *   role: 'builder' | 'reviewer' | 'release_owner',
+ *   roleLabel: string,
+ *   roleReason: string,
+ *   ghPermission: string,
+ *   canDeploy: boolean,
+ *   canReview: boolean,
+ *   canAdminRepo: boolean,
+ *   canAccessHosting: boolean,
+ *   codeownersMismatch: boolean,
+ *   codeownersWarning: string,
+ * }}
  */
 export function resolveWorkspaceRole(input = {}) {
   const perm = String(input?.ghPermission || '').trim().toUpperCase();
+  const ghPermission = perm || 'NONE';
   const hasCloud = Boolean(input?.hasCloudAuth);
   const projectId = String(input?.cloudProjectId || '').trim();
-  const isMaintainer = perm === 'ADMIN' || perm === 'MAINTAIN' || perm === 'WRITE';
+  const isAdminOrMaintain = perm === 'ADMIN' || perm === 'MAINTAIN';
+  const isReviewer = isAdminOrMaintain || perm === 'WRITE';
+
+  // GitHub repo permission is ALWAYS checked first and wins over CODEOWNERS.
+  const co = input?.codeownersContent
+    ? isUserInCodeowners(input.codeownersContent, input.ghLogin || '')
+    : { hasFile: false, matched: false };
+  const codeownersMismatch = Boolean(co.hasFile && co.matched && !isAdminOrMaintain);
+  const codeownersWarning = codeownersMismatch
+    ? `Listed in CODEOWNERS, but GitHub permission is ${ghPermission} (need Admin or Maintain). Ask a repo admin to update your access on GitHub.`
+    : '';
+  const canAdminRepo = isAdminOrMaintain && (!co.hasFile || co.matched);
+  const canAccessHosting = hasCloud;
 
   if (hasCloud) {
     return {
@@ -590,25 +657,40 @@ export function resolveWorkspaceRole(input = {}) {
       roleReason: projectId
         ? `Cloud credentials connected for ${projectId} — Preview, PR, and Deploy enabled.`
         : 'Cloud credentials connected — Preview, PR, and Deploy enabled.',
+      ghPermission,
       canDeploy: true,
-      canReview: true,
+      canReview: isReviewer,
+      canAdminRepo,
+      canAccessHosting,
+      codeownersMismatch,
+      codeownersWarning,
     };
   }
-  if (isMaintainer) {
+  if (isReviewer) {
     return {
       role: 'reviewer',
       roleLabel: 'Reviewer',
       roleReason: 'GitHub review/write access — approve & merge PRs on GitHub; connect cloud credentials to deploy.',
+      ghPermission,
       canDeploy: false,
       canReview: true,
+      canAdminRepo,
+      canAccessHosting,
+      codeownersMismatch,
+      codeownersWarning,
     };
   }
   return {
     role: 'builder',
     roleLabel: 'Builder',
     roleReason: 'Preview, check, push branches, and open PRs — review & merge happen on GitHub.',
+    ghPermission,
     canDeploy: false,
     canReview: false,
+    canAdminRepo: false,
+    canAccessHosting: false,
+    codeownersMismatch,
+    codeownersWarning,
   };
 }
 
@@ -648,7 +730,7 @@ export function resolveWorkspaceRole(input = {}) {
  *   rollbackConfigured?: boolean,
  *   rollbackStatus?: 'idle' | 'running' | 'passed' | 'failed',
  *   stageCiForDeployedSha?: 'success' | 'failure' | 'pending' | 'missing' | 'unknown',
- *   roleInfo?: { role: 'builder' | 'reviewer' | 'release_owner', roleLabel: string, roleReason: string, canDeploy: boolean, canReview: boolean } | null,
+ *   roleInfo?: { role: 'builder' | 'reviewer' | 'release_owner', roleLabel: string, roleReason: string, canDeploy: boolean, canReview: boolean, canAdminRepo?: boolean, canAccessHosting?: boolean, codeownersMismatch?: boolean, codeownersWarning?: string } | null,
  * }} input
  * @returns {{
  *   activeGlobalRun: { target: 'stage' | 'prod' | 'ci', runId: string, url: string, label: string, activeStepName: string } | null,
@@ -1512,7 +1594,19 @@ export function computeReleasePipelineState(input = {}) {
   };
   return {
     activeGlobalRun,
-    ...(roleInfo ? { role: roleInfo.role, roleLabel: roleInfo.roleLabel, roleReason: roleInfo.roleReason, canDeploy: roleInfo.canDeploy, canReview: roleInfo.canReview } : {}),
+    ...(roleInfo
+      ? {
+          role: roleInfo.role,
+          roleLabel: roleInfo.roleLabel,
+          roleReason: roleInfo.roleReason,
+          canDeploy: roleInfo.canDeploy,
+          canReview: roleInfo.canReview,
+          ...(typeof roleInfo.canAdminRepo === 'boolean' ? { canAdminRepo: roleInfo.canAdminRepo } : {}),
+          ...(typeof roleInfo.canAccessHosting === 'boolean' ? { canAccessHosting: roleInfo.canAccessHosting } : {}),
+          ...(typeof roleInfo.codeownersMismatch === 'boolean' ? { codeownersMismatch: roleInfo.codeownersMismatch } : {}),
+          ...(roleInfo.codeownersWarning ? { codeownersWarning: roleInfo.codeownersWarning } : {}),
+        }
+      : {}),
     steps,
     nextAction: deriveNextActionFromSteps(steps),
     matrix: [

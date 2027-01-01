@@ -26,7 +26,9 @@ import {
   getStepNextStepHint,
   isDeployWorkflowRef,
   isRequiredCheckWorkflowRef,
+  isUserInCodeowners,
   resolveLastSuccessfulTargetRun,
+  resolveWorkspaceRole,
   stripWorkflowOrderPrefix,
 } from '../src/server/release-state-machine.mjs';
 
@@ -645,6 +647,7 @@ describe('Single-SOT release state machine matrix', () => {
       allow_squash_merge: true,
       allow_merge_commit: false,
       allow_rebase_merge: false,
+      allow_auto_merge: false,
       delete_branch_on_merge: true,
     });
 
@@ -665,5 +668,43 @@ describe('Single-SOT release state machine matrix', () => {
     const codeowners = buildDefaultCodeownersContent('@octocat');
     expect(codeowners).toContain('/.github/ @octocat');
     expect(codeowners).toContain('/.github/CODEOWNERS @octocat');
+  });
+
+  it('enforces two-level permissions: GitHub repo permission checked FIRST and wins over CODEOWNERS, with mismatch warning', () => {
+    const co = '# comment\n/.github/ @alice\n';
+    expect(isUserInCodeowners(co, 'alice')).toEqual({ hasFile: true, matched: true });
+    expect(isUserInCodeowners(co, 'bob')).toEqual({ hasFile: true, matched: false });
+
+    // Builder: READ, not in CODEOWNERS, no cloud
+    const builder = resolveWorkspaceRole({ ghPermission: 'READ', codeownersContent: co, ghLogin: 'bob', hasCloudAuth: false });
+    expect(builder.canReview).toBe(false);
+    expect(builder.canAdminRepo).toBe(false);
+    expect(builder.canAccessHosting).toBe(false);
+    expect(builder.codeownersMismatch).toBe(false);
+
+    // Mismatch: listed in CODEOWNERS, but GitHub permission is only WRITE -> GitHub WINS, warning shown
+    const mismatch = resolveWorkspaceRole({ ghPermission: 'WRITE', codeownersContent: co, ghLogin: 'alice', hasCloudAuth: false });
+    expect(mismatch.canReview).toBe(true);
+    expect(mismatch.canAdminRepo).toBe(false);
+    expect(mismatch.codeownersMismatch).toBe(true);
+    expect(mismatch.codeownersWarning).toContain('Listed in CODEOWNERS');
+    expect(mismatch.codeownersWarning).toContain('WRITE');
+
+    // Repo owner: ADMIN + listed in CODEOWNERS, no cloud
+    const repoOwner = resolveWorkspaceRole({ ghPermission: 'ADMIN', codeownersContent: co, ghLogin: 'alice', hasCloudAuth: false });
+    expect(repoOwner.canAdminRepo).toBe(true);
+    expect(repoOwner.canAccessHosting).toBe(false);
+    expect(repoOwner.codeownersMismatch).toBe(false);
+
+    // Cloud owner: cloud auth present, GH READ -> Hosting allowed, repo admin & review NOT allowed
+    const cloudOwner = resolveWorkspaceRole({ ghPermission: 'READ', codeownersContent: co, ghLogin: 'bob', hasCloudAuth: true });
+    expect(cloudOwner.canAccessHosting).toBe(true);
+    expect(cloudOwner.canAdminRepo).toBe(false);
+    expect(cloudOwner.canReview).toBe(false);
+
+    // GitHub CODEOWNERS last-rule-wins semantics
+    const multiRule = '* @bob\n/.github/ @alice\n';
+    expect(isUserInCodeowners(multiRule, 'bob')).toEqual({ hasFile: true, matched: false });
+    expect(isUserInCodeowners(multiRule, 'alice')).toEqual({ hasFile: true, matched: true });
   });
 });

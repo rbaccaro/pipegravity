@@ -4687,6 +4687,50 @@ async function handleToolCall(name, args = {}) {
   if (name === 'app_apply_ci_strategy') {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    if (!args.dryRun) {
+      const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+      const ghEnv = ghAuth.ok ? buildChildEnv(ghAuth.env) : buildChildEnv({});
+      let ghPermission = '';
+      let ghLogin = '';
+      try {
+        const permRaw = execFileSync(resolveGhBin(), ['repo', 'view', '--json', 'viewerPermission'], {
+          cwd: ws,
+          env: ghEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 5000,
+        });
+        ghPermission = String(JSON.parse(permRaw || '{}').viewerPermission || '').trim().toUpperCase();
+        ghLogin = String(readGitSnapshot(ws, stack.baseBranch || 'main').ghLogin || stack.githubAccount || '').trim();
+      } catch {
+        ghPermission = '';
+      }
+      let codeownersContent = '';
+      try {
+        const coPath = path.join(ws, '.github', 'CODEOWNERS');
+        if (fs.existsSync(coPath)) codeownersContent = fs.readFileSync(coPath, 'utf8');
+      } catch {
+        codeownersContent = '';
+      }
+      if (ghPermission) {
+        const roleCheck = resolveWorkspaceRole({
+          ghPermission,
+          codeownersContent,
+          ghLogin,
+          hasCloudAuth: Boolean(stack.cloud?.gcpAccount && stack.cloud?.gcpProjectId),
+        });
+        if (!roleCheck.canAdminRepo) {
+          const msg =
+            roleCheck.codeownersWarning ||
+            'Repo Admin/Maintain permission (and CODEOWNERS ownership if configured) is required to update CI workflows.';
+          return {
+            isError: true,
+            content: [{ type: 'text', text: msg }],
+            structuredContent: { ok: false, error: msg, codeownersMismatch: roleCheck.codeownersMismatch },
+          };
+        }
+      }
+    }
     const strategy = String(args.strategy || stack.github?.ciStrategy || 'keep_existing');
     const baseBranch = String(stack.baseBranch || 'main').trim() || 'main';
     const addons = args.addons && typeof args.addons === 'object' ? args.addons : {};
@@ -4726,7 +4770,16 @@ async function handleToolCall(name, args = {}) {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
     const ghBin = resolveGhBin();
-    const ghEnv = buildGithubStepEnv(stack.githubAccount || '');
+    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+    if (!ghAuth.ok) {
+      const msg = ghAuth.error || 'Connect your GitHub account first (gh auth login) before setting up repo protection and workflows.';
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: { ok: false, requiresGithubAuth: true, error: msg },
+      };
+    }
+    const ghEnv = buildChildEnv(ghAuth.env);
 
     // 1. Require authenticated GitHub account
     try {
@@ -4798,9 +4851,53 @@ async function handleToolCall(name, args = {}) {
           timeout: 8000,
         },
       );
-      applied.push('merge_settings (squash-only + auto-delete merged branches)');
+      applied.push('merge_settings (squash-only + auto-merge off + auto-delete merged branches)');
     } catch (err) {
       errors.push(`merge_settings: ${String(err?.stderr || err?.message || 'failed').trim()}`);
+    }
+
+    // 3b. Best-effort default read-only Actions token & secret scanning / push protection
+    try {
+      execFileSync(
+        ghBin,
+        ['api', '-X', 'PUT', `repos/${repoSlug}/actions/permissions/workflow`, '--input', '-'],
+        {
+          cwd: ws,
+          env: ghEnv,
+          input: JSON.stringify({
+            default_workflow_permissions: 'read',
+            can_approve_pull_request_reviews: false,
+          }),
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+          timeout: 8000,
+        },
+      );
+      applied.push('actions_workflow_permissions (read-only default)');
+    } catch {
+      skipped.push('actions_workflow_permissions (not permitted or unsupported)');
+    }
+    try {
+      execFileSync(
+        ghBin,
+        ['api', '-X', 'PATCH', `repos/${repoSlug}`, '--input', '-'],
+        {
+          cwd: ws,
+          env: ghEnv,
+          input: JSON.stringify({
+            security_and_analysis: {
+              secret_scanning: { status: 'enabled' },
+              secret_scanning_push_protection: { status: 'enabled' },
+            },
+          }),
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+          timeout: 8000,
+        },
+      );
+      applied.push('secret_scanning (enabled + push protection)');
+    } catch {
+      skipped.push('secret_scanning (requires public repo or GitHub Advanced Security)');
     }
 
     // 4. Create or update default protect-main ruleset
@@ -5013,7 +5110,8 @@ async function handleToolCall(name, args = {}) {
     const ws = resolveRequestWorkspace(args);
     const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
     if (args.skipMerge !== true) {
-      const ghEnv = buildGithubStepEnv(stack.githubAccount || '');
+      const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+      const ghEnv = ghAuth.ok ? buildChildEnv(ghAuth.env) : buildChildEnv({});
       let ghPermission = '';
       try {
         const permRaw = execFileSync(resolveGhBin(), ['repo', 'view', '--json', 'viewerPermission'], {
@@ -5729,7 +5827,8 @@ async function handleToolCall(name, args = {}) {
       targetCiWorkflowName = readiness.workflowName;
       targetCiWorkflowFile = readiness.workflowFile;
     }
-    // Fail-closed contributor role detection from real GitHub + cloud credentials
+    // Fail-closed two-level role detection: GitHub repo permission checked FIRST (wins over CODEOWNERS),
+    // plus independent cloud/hosting provider credentials.
     let ghPermission = '';
     try {
       const permRaw = execFileSync(ghBin, ['repo', 'view', '--json', 'viewerPermission'], {
@@ -5743,8 +5842,19 @@ async function handleToolCall(name, args = {}) {
     } catch {
       ghPermission = '';
     }
+    let codeownersContent = '';
+    try {
+      const coPath = path.join(ws, '.github', 'CODEOWNERS');
+      if (fs.existsSync(coPath)) {
+        codeownersContent = fs.readFileSync(coPath, 'utf8');
+      }
+    } catch {
+      codeownersContent = '';
+    }
     const roleInfo = resolveWorkspaceRole({
       ghPermission,
+      codeownersContent,
+      ghLogin: String(git.ghLogin || stack.githubAccount || '').trim(),
       hasCloudAuth: Boolean(stack.cloud?.gcpAccount && stack.cloud?.gcpProjectId),
       cloudProjectId: stack.cloud?.gcpProjectId || '',
     });

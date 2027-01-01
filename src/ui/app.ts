@@ -363,6 +363,10 @@ let ciStatusCache: {
     roleReason?: string;
     canDeploy?: boolean;
     canReview?: boolean;
+    canAdminRepo?: boolean;
+    canAccessHosting?: boolean;
+    codeownersMismatch?: boolean;
+    codeownersWarning?: string;
     nextAction?: { id: string; label: string; reason: string; blocked: boolean };
     steps: {
       target_ci?: { status: string; label?: string; badge: string; reason: string; runId?: string; runUrl?: string };
@@ -433,7 +437,7 @@ let workflowPreflightCache: {
   settingsUrl: string;
 } | null = null;
 let ciPollTimer: number | null = null;
-let selectedCiChecks = new Set<string>(['lint', 'typecheck', 'test', 'build', 'secret_scan']);
+let selectedCiChecks = new Set<string>(['lint', 'typecheck', 'test', 'build']);
 let selectedCiChecksWorkspace = '';
 let activeCiCheckInfoId = '';
 let autoStartedPreviewWorkspace = '';
@@ -1229,6 +1233,32 @@ function openDrawer(drawer: 'history' | 'settings' | null, scope?: SettingsScope
     void refreshCheckpoints();
   } else if (drawer === 'settings') {
     renderSettingsDrawer();
+    if (
+      snapshot?.git?.remoteUrl &&
+      (ciStatusCache?.workspace !== snapshot.workspace ||
+        typeof ciStatusCache?.releaseState?.canAdminRepo !== 'boolean') &&
+      !ciStatusLoading
+    ) {
+      const targetWs = snapshot.workspace;
+      ciStatusLoading = true;
+      void callAppTool('app_get_ci_status', {})
+        .then((ciRes) => {
+          const ciData = ciRes.structuredContent as
+            | Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'>
+            | undefined;
+          if (ciData && snapshot?.workspace === targetWs) {
+            setCiStatusCache(targetWs, ciData);
+            if (activeDrawer === 'settings') renderSettingsDrawer();
+            if (publishPopoverOpen) renderPublishPopover();
+          }
+        })
+        .catch(() => {
+          // stay fail-closed
+        })
+        .finally(() => {
+          ciStatusLoading = false;
+        });
+    }
   }
 }
 
@@ -3162,6 +3192,9 @@ function renderPublishPopover() {
                         </div>
                       </div>`
                     : '';
+              const rs = ciForWs?.releaseState;
+              const canShowHostingCards = rs?.canAccessHosting === true;
+              if (!canShowHostingCards) return '';
               const promoteConfirmHtml = pendingProdAction === 'deploy_prod' ? confirmHtml : '';
               const rollbackConfirmHtml = pendingProdAction === 'rollback_prod' ? confirmHtml : '';
               return `${stageHtml}${prodHtml}${promoteConfirmHtml}${rollbackHtml}${rollbackConfirmHtml}${prConfirmHtml}`;
@@ -5244,9 +5277,17 @@ function renderSettingsDrawer() {
     publishRepoNameDraft = s.projectName;
   }
 
+  const canAccessHostingTab =
+    ciStatusCache?.workspace === snapshot.workspace && ciStatusCache?.releaseState?.canAccessHosting === true;
+  if (settingsScope === 'hosting' && !canAccessHostingTab) {
+    settingsScope = 'general';
+  }
   SETTINGS_SCOPES.forEach((sc) => {
     const btn = document.getElementById(`scope-tab-${sc}`);
     if (btn) {
+      if (sc === 'hosting') {
+        btn.style.display = canAccessHostingTab ? '' : 'none';
+      }
       const isAct = sc === settingsScope;
       btn.classList.toggle('active', isAct);
       btn.setAttribute('aria-selected', String(isAct));
@@ -5315,6 +5356,10 @@ function renderSettingsDrawer() {
   };
 
   /* ---------------- SCOPE 1: GENERAL (Current App, Live Preview, API Keys, Auto-Fix) ---------------- */
+  const isRepoAdmin =
+    !g.remoteUrl ||
+    (ciStatusCache?.workspace === snapshot.workspace && ciStatusCache?.releaseState?.canAdminRepo === true);
+
   if (settingsScope === 'general') {
     const hasAnyEnv = ed.hasExample || ed.envFilesFound.length > 0;
     const envCountLabel = ed.hasExample
@@ -5340,13 +5385,17 @@ function renderSettingsDrawer() {
           <button id="pop-btn-new-project" class="pg-btn" type="button">${ICONS.plus} New App</button>
           <button id="btn-reveal-folder" class="pg-file-chip" type="button">Reveal Folder ↗</button>
         </div>
-        <details class="pg-details" style="margin-top:2px;">
+        ${
+          isRepoAdmin
+            ? `<details class="pg-details" style="margin-top:2px;">
           <summary>Rename App</summary>
           <div class="pg-actions-row" style="gap:6px;">
             <input id="set-project" class="pg-input" style="flex:1;" type="text" value="${escapeHtml(draft.projectName)}" aria-label="App Name" />
             <button id="btn-save-app-name" class="pg-btn primary" type="button">Save</button>
           </div>
-        </details>
+        </details>`
+            : ''
+        }
       </div>
 
       <div class="pg-subcard">
@@ -5368,7 +5417,9 @@ function renderSettingsDrawer() {
                </div>`
             : ''
         }
-        <details class="pg-details" style="margin-top:2px;">
+        ${
+          isRepoAdmin
+            ? `<details class="pg-details" style="margin-top:2px;">
           <summary>Advanced Server Config</summary>
           <div class="pg-field-grid">
             <label class="pg-field-label">Start Command
@@ -5387,7 +5438,9 @@ function renderSettingsDrawer() {
             <button id="btn-reset-settings" class="pg-btn" ${!snapshot.hasLocalOverrides ? 'disabled' : ''} type="button">Reset</button>
             ${s.hasConfigFile && s.configFileUri ? `<button id="btn-open-config-file" class="pg-file-chip" type="button">.pipegravity.json ↗</button>` : ''}
           </div>
-        </details>
+        </details>`
+            : ''
+        }
       </div>
 
       <div class="pg-subcard">
@@ -5456,7 +5509,9 @@ function renderSettingsDrawer() {
         </div>
       </div>
 
-      <div class="pg-subcard">
+      ${
+        isRepoAdmin
+          ? `<div class="pg-subcard">
         <div class="pg-switch-row">
           <div>
             <strong style="font-size:12.5px;">Auto-Fix Preview Errors</strong>
@@ -5464,7 +5519,9 @@ function renderSettingsDrawer() {
           </div>
           <input id="toggle-auto-heal" class="pg-toggle-input" type="checkbox" ${snapshot.autoHeal ? 'checked' : ''} aria-label="Auto-Fix Preview Errors" />
         </div>
-      </div>
+      </div>`
+          : ''
+      }
     `;
 
     document.getElementById('pop-btn-change-folder')?.addEventListener('click', () => {
@@ -5716,8 +5773,8 @@ function renderSettingsDrawer() {
                 : `<input class="pg-input mono" style="width:100%;height:28px;font-size:11.5px;opacity:0.9;" type="text" readonly value="${escapeHtml(displayRepoHost)}" title="${escapeHtml(clickableRepoUrl || g.remoteUrl)}" />
                    <div class="pg-actions-row nowrap">
                      ${clickableRepoUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(clickableRepoUrl)}" type="button" title="Open on GitHub">Open ↗</button>` : ''}
-                     <button id="btn-toggle-remote-url" class="pg-btn" type="button">Change</button>
-                     <button id="btn-req-disconnect-remote" class="pg-btn" type="button">Unlink</button>
+                     ${isRepoAdmin ? `<button id="btn-toggle-remote-url" class="pg-btn" type="button">Change</button>` : ''}
+                     ${isRepoAdmin ? `<button id="btn-req-disconnect-remote" class="pg-btn" type="button">Unlink</button>` : ''}
                      ${
                        !isNonGithubWebHost
                          ? g.isFork
@@ -5736,7 +5793,44 @@ function renderSettingsDrawer() {
                             </div>
                           </div>`
                        : ''
-                   }`
+                   }
+                   ${(() => {
+                     const rsRole = ciStatusCache?.workspace === snapshot?.workspace ? ciStatusCache?.releaseState : undefined;
+                     const showRepoAdmin = rsRole?.canAdminRepo === true;
+                     const mismatchWarn = rsRole?.codeownersMismatch && rsRole?.codeownersWarning ? rsRole.codeownersWarning : '';
+                     if (mismatchWarn) {
+                       return `<div class="pg-diag-banner" role="alert" style="margin-top:6px;padding:6px 8px;font-size:10.5px;">${escapeHtml(mismatchWarn)}</div>`;
+                     }
+                     if (!showRepoAdmin) {
+                       const permText =
+                         typeof rsRole?.canAdminRepo !== 'boolean'
+                           ? g.ghAuthenticated
+                             ? 'Could not verify GitHub Admin/Maintain permission yet. Click Refresh or reload PipeGravity if you just updated.'
+                             : 'Connect your GitHub account to verify repo permissions and unlock admin options.'
+                           : rsRole?.codeownersMismatch
+                             ? rsRole.codeownersWarning || 'Listed in CODEOWNERS, but GitHub permission is too low.'
+                             : `Your GitHub role (${rsRole?.roleLabel || 'Builder'}) does not include Admin/Maintain + CODEOWNERS ownership for rulesets or CI. Ask a repo admin to update your access on GitHub.`;
+                       return `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;padding:6px 8px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:10px;color:var(--pg-text-secondary);">
+                         <span style="flex:1;min-width:0;line-height:1.35;">${escapeHtml(permText)}</span>
+                         ${g.ghAuthenticated ? `<button id="btn-refresh-repo-perms" class="pg-pub-link-btn" type="button" style="flex-shrink:0;font-size:10px;">Refresh</button>` : ''}
+                       </div>`;
+                     }
+                     return `<div style="display:flex;flex-direction:column;gap:5px;padding-top:8px;margin-top:4px;border-top:1px solid var(--pg-border);">
+                     <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">GitHub Protection</span>
+                     <button id="btn-setup-repo-governance" class="pg-btn" type="button" ${isRunning || !g.ghAuthenticated ? 'disabled' : ''} style="height:28px;font-size:11px;justify-content:center;" title="${g.ghAuthenticated ? 'Requires Admin/Maintain permission: applies squash-only + auto-delete, protect-main ruleset, CODEOWNERS, and ordered workflows 1-4' : 'Connect your GitHub account first to set up repo ruleset and workflows'}">Setup Default Ruleset &amp; Workflows</button>
+                     <details>
+                       <summary style="font-size:10px;color:var(--pg-text-muted);cursor:pointer;">What this configures on GitHub (6 rules)</summary>
+                       <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px 8px;margin-top:5px;font-size:10px;color:var(--pg-text-secondary);">
+                         <span>✓ Squash-only merges</span>
+                         <span>✓ Auto-merge off</span>
+                         <span>✓ Auto-delete branches</span>
+                         <span>✓ Read-only Actions token</span>
+                         <span>✓ Secret scanning + push guard</span>
+                         <span>✓ <code>protect-main</code> ruleset</span>
+                       </div>
+                     </details>
+                   </div>`;
+                   })()}`
               : `
             <div class="pg-subtitle">Not connected to a remote repository yet. Create a private GitHub backup or link an existing repo URL.</div>
             <div class="pg-actions-row">
@@ -5849,7 +5943,7 @@ function renderSettingsDrawer() {
                   ${rebasingLatest ? 'Rebasing…' : totalBehind > 0 ? `↓ Pull (${totalBehind})` : '↓ Pull'}
                 </button>
                 ${
-                  g.localBranches.length > 1
+                  g.localBranches.length > 1 && ciStatusCache?.workspace === snapshot?.workspace && ciStatusCache?.releaseState?.canReview === true
                     ? `<button id="btn-gh-clean-merged" class="pg-btn" ${isRunning ? 'disabled' : ''} type="button" title="Safely delete only branches already merged into ${escapeHtml(defaultBranchName)} (exact SHA check)">Clean</button>`
                     : ''
                 }
@@ -5945,9 +6039,42 @@ function renderSettingsDrawer() {
             }
           </div>
 
-          <div class="pg-subcard">
+          ${
+            isRepoAdmin
+              ? `<div class="pg-subcard">
             <div class="pg-card-head">
-              <strong style="font-size:12.5px;">CI &amp; PR</strong>
+              <strong style="font-size:12.5px;">Pull Request</strong>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--pg-text-secondary);cursor:pointer;">
+                <input id="set-use-pr-template" type="checkbox" ${s.github?.prTemplate ? 'checked' : ''} />
+                <span>Fill PR description from template automatically</span>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--pg-text-secondary);cursor:pointer;">
+                <input id="set-conv-title" type="checkbox" ${s.github?.requireConventionalTitle ? 'checked' : ''} />
+                <span>Require Conventional Commit PR titles (<code>feat: ...</code>)</span>
+              </label>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--pg-border);">
+              <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">Push Options</span>
+              ${
+                Object.keys(s.github?.pushEnv || {}).length > 0
+                  ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 8px;border-radius:6px;background:var(--pg-bg-elevated);font-size:11px;">
+                       <span>Push flag: <code>${escapeHtml(Object.entries(s.github?.pushEnv || {}).map(([k, v]) => `${k}=${v}`).join(' '))}</code></span>
+                       <button id="btn-clear-push-env" class="pg-pub-link-btn" type="button" title="Remove saved push flag for this workspace">Remove</button>
+                     </div>`
+                  : `<div class="pg-subtitle" style="font-size:10.5px;">If a repo blocks pushes with a local hook, a 1-click button appears right in Publish.</div>`
+              }
+            </div>
+          </div>`
+              : ''
+          }
+
+          ${
+            ciStatusCache?.workspace === snapshot?.workspace && ciStatusCache?.releaseState?.canAdminRepo === true
+              ? `<div class="pg-subcard">
+            <div class="pg-card-head">
+              <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;">CI <span class="pg-badge" style="font-size:9.5px;font-weight:500;">${selectedCiChecks.size} selected</span></strong>
               <button id="btn-reset-ci-checks" class="pg-btn" type="button" style="height:22px;padding:0 8px;font-size:10px;" title="Reset selection to recommended checks detected in this project">Reset</button>
             </div>
             ${(() => {
@@ -5979,21 +6106,17 @@ function renderSettingsDrawer() {
                 const isChecked = selectedCiChecks.has(chk.id);
                 const isInfoOpen = activeCiCheckInfoId === chk.id;
                 const shortCost = String(chk.cost || '').split('·')[1]?.trim() || chk.cost;
-                return `<div style="display:flex;align-items:center;gap:4px;font-size:10.5px;padding:4px 6px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid ${isInfoOpen ? 'var(--pg-accent, #3b82f6)' : isChecked ? 'var(--pg-accent, #3b82f6)' : 'var(--pg-border)'};opacity:${muted ? '0.68' : '1'};min-width:0;">
-                  <label style="display:flex;align-items:center;gap:5px;flex:1;min-width:0;cursor:pointer;">
+                return `<div style="display:flex;align-items:center;gap:6px;font-size:11px;padding:4px 6px;border-radius:6px;background:${isInfoOpen ? 'var(--pg-bg-elevated)' : 'transparent'};border:1px solid ${isInfoOpen ? 'var(--pg-accent, #3b82f6)' : 'transparent'};opacity:${muted ? '0.68' : '1'};min-width:0;">
+                  <label style="display:flex;align-items:center;gap:6px;flex:1;min-width:0;cursor:pointer;">
                     <input type="checkbox" data-ci-check-id="${chk.id}" ${isChecked ? 'checked' : ''} style="margin:0;flex:0 0 auto;" />
-                    <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--pg-text);font-weight:500;">${escapeHtml(chk.label)}</span>
+                    <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--pg-text);">${escapeHtml(chk.label)}</span>
                   </label>
-                  <span style="font-size:9px;color:var(--pg-text-muted);flex:0 0 auto;">${escapeHtml(shortCost)}</span>
+                  <span style="font-size:9.5px;color:var(--pg-text-muted);flex:0 0 auto;">${escapeHtml(shortCost)}</span>
                   <button type="button" data-ci-check-info="${chk.id}" aria-label="Explain ${escapeHtml(chk.label)}" title="Explain ${escapeHtml(chk.label)}" style="flex:0 0 auto;width:15px;height:15px;border-radius:999px;border:1px solid var(--pg-border);background:${isInfoOpen ? 'var(--pg-accent, #3b82f6)' : 'transparent'};color:${isInfoOpen ? '#fff' : 'var(--pg-text-muted)'};font-size:9.5px;line-height:1;padding:0;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;">?</button>
                 </div>`;
               };
               const infoChk = activeCiCheckInfoId ? byId.get(activeCiCheckInfoId) : null;
-              const infoCmd = infoChk
-                ? infoChk.id === 'secret_scan'
-                  ? 'Built-in git grep secret pattern scan'
-                  : String(cmdsMap[cmdKeyById[infoChk.id] || ''] || '').trim()
-                : '';
+              const infoCmd = infoChk ? String(cmdsMap[cmdKeyById[infoChk.id] || ''] || '').trim() : '';
               const infoHtml = infoChk
                 ? `<div role="region" aria-label="${escapeHtml(infoChk.label)} details" style="padding:8px 10px;border-radius:8px;background:var(--pg-bg-elevated);border:1px solid var(--pg-accent, #3b82f6);font-size:11px;display:flex;flex-direction:column;gap:4px;">
                      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
@@ -6015,58 +6138,38 @@ function renderSettingsDrawer() {
                      </div>
                    </div>`
                 : '';
-              return `<div class="pg-field-label" style="gap:7px;">
-                <span style="font-size:10.5px;color:var(--pg-text-secondary);">Recommended for this project <span class="pg-badge" style="font-size:9px;padding:0 5px;">${rec.recommended.length}</span></span>
-                <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;">
+              return `<div class="pg-field-label" style="gap:6px;">
+                <div style="display:flex;flex-direction:column;gap:1px;">
                   ${rec.recommended.map((id) => renderChip(id)).join('')}
                 </div>
                 ${
                   rec.optionalHeavy.length > 0
-                    ? `<span style="font-size:10.5px;color:var(--pg-text-secondary);margin-top:2px;">Optional / heavy <span class="pg-badge" style="font-size:9px;padding:0 5px;">${rec.optionalHeavy.length}</span></span>
-                       <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;">
-                         ${rec.optionalHeavy.map((id) => renderChip(id)).join('')}
-                       </div>`
+                    ? `<details style="margin-top:2px;">
+                         <summary style="font-size:10.5px;color:var(--pg-text-secondary);cursor:pointer;">Optional / heavy (${rec.optionalHeavy.length})</summary>
+                         <div style="display:flex;flex-direction:column;gap:1px;margin-top:4px;">
+                           ${rec.optionalHeavy.map((id) => renderChip(id)).join('')}
+                         </div>
+                       </details>`
                     : ''
                 }
                 ${
                   rec.missing.length > 0
                     ? `<details style="margin-top:2px;">
                          <summary style="font-size:10px;color:var(--pg-text-muted);cursor:pointer;">Not detected in this repo (${rec.missing.length})</summary>
-                         <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;margin-top:4px;">
+                         <div style="display:flex;flex-direction:column;gap:1px;margin-top:4px;">
                            ${rec.missing.map((id) => renderChip(id, true)).join('')}
                          </div>
                        </details>`
                     : ''
                 }
                 ${infoHtml}
-                <button id="btn-apply-ci-checks" class="pg-btn primary" type="button" ${isRunning || selectedCiChecks.size === 0 ? 'disabled' : ''} style="height:28px;font-size:11px;margin-top:2px;justify-content:center;" title="Write .github/workflows/pipegravity-ci.yml with only your selected checks">Apply Selected Checks (${selectedCiChecks.size})</button>
-                <button id="btn-setup-repo-governance" class="pg-btn" type="button" ${isRunning || !g.ghAuthenticated ? 'disabled' : ''} style="height:28px;font-size:11px;margin-top:2px;justify-content:center;" title="${g.ghAuthenticated ? 'Requires Admin/Maintain permission: applies squash-only + auto-delete, protect-main ruleset, CODEOWNERS, and ordered workflows 1-4' : 'Connect your GitHub account first to set up repo ruleset and workflows'}">Setup Default Ruleset &amp; Workflows</button>
+                <button id="btn-apply-ci-checks" class="pg-btn primary" type="button" ${isRunning || selectedCiChecks.size === 0 ? 'disabled' : ''} style="height:28px;font-size:11px;margin-top:4px;justify-content:center;" title="Write .github/workflows/pipegravity-ci.yml with only your selected checks">Apply Selected Checks (${selectedCiChecks.size})</button>
+                <div class="pg-subtitle" style="font-size:10px;text-align:center;">Writes <code>.github/workflows/pipegravity-ci.yml</code></div>
               </div>`;
             })()}
-            <div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--pg-border);">
-              <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">Pull Request Rules</span>
-              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--pg-text-secondary);cursor:pointer;">
-                <input id="set-use-pr-template" type="checkbox" ${s.github?.prTemplate ? 'checked' : ''} />
-                <span>Fill PR description from template automatically</span>
-              </label>
-              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--pg-text-secondary);cursor:pointer;">
-                <input id="set-conv-title" type="checkbox" ${s.github?.requireConventionalTitle ? 'checked' : ''} />
-                <span>Require Conventional Commit PR titles (<code>feat: ...</code>)</span>
-              </label>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--pg-border);">
-              <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">Push Options</span>
-              ${
-                Object.keys(s.github?.pushEnv || {}).length > 0
-                  ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 8px;border-radius:6px;background:var(--pg-bg-elevated);font-size:11px;">
-                       <span>Push flag: <code>${escapeHtml(Object.entries(s.github?.pushEnv || {}).map(([k, v]) => `${k}=${v}`).join(' '))}</code></span>
-                       <button id="btn-clear-push-env" class="pg-pub-link-btn" type="button" title="Remove saved push flag for this workspace">Remove</button>
-                     </div>`
-                  : `<div class="pg-subtitle" style="font-size:10.5px;">If a repo blocks pushes with a local hook, a 1-click button appears right in Publish.</div>`
-              }
-            </div>
-
-          </div>
+          </div>`
+              : ''
+          }
       `
           : ''
       }
@@ -6344,6 +6447,35 @@ function renderSettingsDrawer() {
       });
       const out = res.structuredContent as { ok?: boolean; message?: string } | undefined;
       showToast(out?.message || (res.isError ? 'Could not write CI workflow.' : 'CI workflow updated.'));
+    });
+
+    document.getElementById('btn-refresh-repo-perms')?.addEventListener('click', async () => {
+      const btn = document.getElementById('btn-refresh-repo-perms') as HTMLButtonElement | null;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Checking…';
+      }
+      try {
+        const ciRes = await callAppTool('app_get_ci_status', {});
+        const ciData = ciRes.structuredContent as
+          | Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'>
+          | undefined;
+        if (ciData && snapshot) {
+          setCiStatusCache(snapshot.workspace, ciData);
+          showToast(
+            typeof ciData.releaseState?.canAdminRepo === 'boolean'
+              ? `Permissions updated (${ciData.releaseState.roleLabel || 'Builder'}).`
+              : 'Reload PipeGravity to pick up the updated server.',
+          );
+          renderSettingsDrawer();
+          if (publishPopoverOpen) renderPublishPopover();
+        }
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'Refresh';
+        }
+      }
     });
 
     document.getElementById('btn-setup-repo-governance')?.addEventListener('click', async () => {
