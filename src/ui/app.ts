@@ -1155,16 +1155,25 @@ async function requestToggleAuxPane(tabType: 'browserView' | 'fileView', uri: st
 
 async function openUrlOrPane(url: string) {
   if (!url) return;
+  const isLoopback = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(url);
+  if (isLoopback) {
+    try {
+      const res = await requestToggleAuxPane('browserView', url);
+      if (!res?.isError) return;
+    } catch {
+      // Fall back below
+    }
+  }
   try {
-    const res = await requestToggleAuxPane('browserView', url);
+    const res = await app.openLink({ url });
     if (!res?.isError) return;
   } catch {
     // Fall back below
   }
   try {
-    await app.openLink({ url });
-  } catch {
     window.open(url, '_blank', 'noopener,noreferrer');
+  } catch {
+    // no-op
   }
 }
 
@@ -7487,12 +7496,6 @@ function renderSettingsDrawer() {
             : 'Could not copy automatically — use "Build Workflows in Chat".',
         );
       }
-    });
-    body.querySelectorAll('[data-ext-url]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const u = btn.getAttribute('data-ext-url') || '';
-        if (u) void openUrlOrPane(u);
-      });
     });
     body.querySelectorAll('[data-hosting-provider]').forEach((btn) => {
       btn.addEventListener('click', () => {
