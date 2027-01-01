@@ -5278,7 +5278,9 @@ function renderSettingsDrawer() {
   }
 
   const canAccessHostingTab =
-    ciStatusCache?.workspace === snapshot.workspace && ciStatusCache?.releaseState?.canAccessHosting === true;
+    ciStatusCache?.workspace === snapshot.workspace &&
+    (ciStatusCache?.releaseState?.canAccessHosting === true ||
+      ciStatusCache?.releaseState?.canAdminRepo === true);
   if (settingsScope === 'hosting' && !canAccessHostingTab) {
     settingsScope = 'general';
   }
@@ -5809,7 +5811,7 @@ function renderSettingsDrawer() {
                              : 'Connect your GitHub account to verify repo permissions and unlock admin options.'
                            : rsRole?.codeownersMismatch
                              ? rsRole.codeownersWarning || 'Listed in CODEOWNERS, but GitHub permission is too low.'
-                             : `Your GitHub role (${rsRole?.roleLabel || 'Builder'}) does not include Admin/Maintain + CODEOWNERS ownership for rulesets or CI. Ask a repo admin to update your access on GitHub.`;
+                             : `Your GitHub role (${rsRole?.roleLabel || 'Builder'}) does not include Admin/Maintain + CODEOWNERS ownership for rulesets or CI. To unlock: ask a repo Admin to grant Maintain or Admin under GitHub Settings → Collaborators & teams (and add you to .github/CODEOWNERS if present).`;
                        return `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;padding:6px 8px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:10px;color:var(--pg-text-secondary);">
                          <span style="flex:1;min-width:0;line-height:1.35;">${escapeHtml(permText)}</span>
                          ${g.ghAuthenticated ? `<button id="btn-refresh-repo-perms" class="pg-pub-link-btn" type="button" style="flex-shrink:0;font-size:10px;">Refresh</button>` : ''}
