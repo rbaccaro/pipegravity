@@ -4,7 +4,7 @@
 
 ![PipeGravity split-screen chat, live visual preview, and Settings drawer](docs/images/pipegravity-preview.png)
 
-**Version:** `0.8.0` · **License:** [Apache-2.0](./LICENSE) · **Node.js:** `>= 20` · **Runtime Deps:** `0` · **UI Bundle:** `~715 KiB` (`< 2 MiB` budget) · **Tests:** `35` files / `246` tests
+**Version:** `0.8.1` · **License:** [Apache-2.0](./LICENSE) · **Node.js:** `>= 20` · **Runtime Deps:** `0` · **UI Bundle:** `~716 KiB` (`< 2 MiB` budget) · **Tests:** `35` files / `246` tests
 
 ---
 

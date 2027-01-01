@@ -2,6 +2,12 @@
 
 All notable changes to **PipeGravity** are documented here. Dates are in UTC.
 
+## [0.8.1] — 2027-01-01
+
+### Fixed
+- **Stale PR check summary in `Send to GitHub (PR)`** (`src/ui/app.ts`): scoped `Passing` / `Failed` / `Pending` badges, failing check rows, and `✓ passed · ⏳ pending · ✗ failed` counts strictly to an active branch PR (`hasBranchPr = Boolean(ciForWs?.prUrl)`), showing **`✓ Synced`** / **`No open PR`** instead of stale check counts from the last merged PR on `main`.
+- **Eager permission prefetch & loading state** (`src/ui/app.ts`): pre-fetches `app_get_ci_status` once per bound workspace on initial load (`ciPrefetchedWorkspace`) so repo admins don't briefly see admin controls hidden on first **Settings** open, and displays **`Checking GitHub permissions…`** while loading (hiding **Refresh** until settled).
+
 ## [0.8.0] — 2027-01-01
 
 ### Added
