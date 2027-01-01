@@ -82,8 +82,8 @@ No configuration or API keys are required to start. Open PipeGravity from the ch
 
 ```text
 .github/workflows/
-  ci.yml              # 1 · Pull Request Checks (Gate / Deterministic Verify)
-  release.yml         # Checksummed GitHub Release packaging
+  pr-validation.yml   # Pull Request Checks (Gate / Deterministic Verify)
+  release.yml         # Release (Checksummed GitHub Release packaging)
 mcp/server.mjs        # Bundled MCP stdio entry point
 src/
   server/             # Zero-dep Node modules (detector, git-ops, release-state-machine, ci-strategy, gcloud-deploy, etc.)
