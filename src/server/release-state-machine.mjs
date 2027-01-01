@@ -364,7 +364,7 @@ export function evaluateHeadCiReadiness(input = {}) {
     return {
       status: 'unknown',
       badge: 'Unknown',
-      reason: 'Unable to check CI status',
+      reason: 'Unable to verify upstream status',
       url: '',
       runId: '',
       workflowName: '',
@@ -552,6 +552,9 @@ export function getStepNextStepHint(step) {
   if (step.status === 'waiting' && step.badge === 'Waiting for CI') {
     return 'GitHub Actions is still checking this commit. The button unlocks automatically when checks pass.';
   }
+  if (step.badge === 'Waiting for Staging') {
+    return 'Staging must finish successfully before promoting to Production.';
+  }
   if (step.status === 'failed') {
     return "Click 'Fix in chat' to pull the logs and repair it.";
   }
@@ -718,6 +721,7 @@ export function resolveWorkspaceRole(input = {}) {
  *   prStatus?: 'idle' | 'running' | 'passed' | 'failed',
  *   targetCi?: { status?: 'idle' | 'starting' | 'queued' | 'in_progress' | 'waiting' | 'requested' | 'success' | 'failure' | 'cancelled' | 'timed_out' | 'missing' | 'unknown', passed?: number, total?: number, failed?: number, pending?: number, url?: string, runId?: string, workflowName?: string, workflowFile?: string, reason?: string, sha?: string } | null,
  *   stageConfigured?: boolean,
+ *   stageQueryError?: string,
  *   stageRun?: { databaseId?: number | string, status?: string, conclusion?: string, headSha?: string, url?: string, activeStepName?: string, imageDigest?: string } | null,
  *   stageDeployedSha?: string,
  *   stageDeployedDigest?: string,
@@ -1165,7 +1169,7 @@ export function computeReleasePipelineState(input = {}) {
         badge: 'Unknown',
         enabled: false,
         primaryCta: 'Deploy',
-        reason: input.targetCi?.reason || 'Unable to check CI status',
+        reason: input.targetCi?.reason || 'Unable to verify upstream status',
         targetSha,
       };
     }
@@ -1405,11 +1409,47 @@ export function computeReleasePipelineState(input = {}) {
         id: 'deploy_prod',
         label: 'Promote to Production',
         status: 'waiting',
-        badge: 'Waiting',
+        badge: 'Waiting for Staging',
         enabled: false,
         primaryCta: 'Promote',
         requiresConfirm: true,
         reason: formatWaitingForRunReason('Stage deploy', input.stageRun),
+        runUrl: String(input.stageRun?.url || ''),
+      };
+    }
+    if (input.stageQueryError) {
+      return {
+        id: 'deploy_prod',
+        label: 'Promote to Production',
+        status: 'blocked',
+        badge: 'Unknown',
+        enabled: false,
+        primaryCta: 'Promote',
+        requiresConfirm: true,
+        reason: 'Unable to verify upstream status',
+      };
+    }
+    const stageConclusion = String(input.stageRun?.conclusion || '').trim().toLowerCase();
+    const stageRunStatus = String(input.stageRun?.status || '').trim().toLowerCase();
+    const stageRunFailed =
+      stageRunStatus === 'completed' &&
+      (stageConclusion === 'failure' ||
+        stageConclusion === 'cancelled' ||
+        stageConclusion === 'timed_out' ||
+        stageConclusion === 'action_required' ||
+        stageConclusion === 'startup_failure');
+    if (stageRunFailed) {
+      return {
+        id: 'deploy_prod',
+        label: 'Promote to Production',
+        status: 'blocked',
+        badge: 'Waiting for Staging',
+        enabled: false,
+        primaryCta: 'Promote',
+        secondaryCta: 'Fix in Chat',
+        requiresConfirm: true,
+        reason: 'Latest Staging deploy failed — fix Staging before promoting to Production.',
+        runId: String(input.stageRun?.databaseId || ''),
         runUrl: String(input.stageRun?.url || ''),
       };
     }
@@ -1540,18 +1580,7 @@ export function computeReleasePipelineState(input = {}) {
         reason: roleDeployLockReason,
       };
     }
-    if (anyDeployActive) {
-      return {
-        id: 'rollback_prod',
-        label: 'Rollback Production',
-        status: 'waiting',
-        badge: 'Waiting',
-        enabled: false,
-        primaryCta: 'Rollback',
-        requiresConfirm: true,
-        reason: 'Waiting for active deploy to finish before rolling back.',
-      };
-    }
+    // Emergency rollback must NEVER lock on CI or Staging runs — only guard when a rollback itself is running.
     if (input.rollbackStatus === 'running') {
       return {
         id: 'rollback_prod',

@@ -5694,9 +5694,13 @@ async function handleToolCall(name, args = {}) {
             // keep chosen without jobs
           }
         }
-        return { latest: chosen, lastSuccess };
-      } catch {
-        return { latest: null, lastSuccess: null };
+        return { latest: chosen, lastSuccess, queryError: '' };
+      } catch (err) {
+        return {
+          latest: null,
+          lastSuccess: null,
+          queryError: String(err?.message || 'Unable to verify upstream status'),
+        };
       }
     };
     const stageHistory = fetchRunHistory(stageTarget.file, stageRef, 'stage', isSharedDeployWorkflow);
@@ -5891,6 +5895,7 @@ async function handleToolCall(name, args = {}) {
         sha: targetShaForCi,
       },
       stageConfigured: Boolean(stageTarget.file || stack.gates?.deployStage || stack.gates?.deployStageFast),
+      stageQueryError: String(stageHistory.queryError || ''),
       stageRun,
       stageDeployedSha,
       stageDeployedDigest,
