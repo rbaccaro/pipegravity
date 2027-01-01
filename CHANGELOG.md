@@ -2,6 +2,23 @@
 
 All notable changes to **PipeGravity** are documented here. Dates are in UTC.
 
+## [0.9.0] — 2027-01-01
+
+### Added
+- **Zero-secret GitHub hosting readiness inspector** (#99, #101): added pure `inspectGithubHostingReadiness` (`src/server/ci-strategy.mjs`) and read-only `app_inspect_gh_hosting_readiness` (`src/server/server.mjs`) comparing local `.github/workflows/*.yml` against live GitHub `actions/variables`, `actions/secrets`, and `environments` **names only** (never values), detecting missing `environment:` blocks, missing vars/secrets/environments, and keyless OIDC/WIF vs legacy static JSON keys.
+- **1-click GitHub Environment bootstrap** (#101): added idempotent Admin-gated `app_ensure_gh_environments` (`PUT repos/:owner/:repo/environments/:name`) wired to **`Create Missing Environments`** in **Settings → Hosting**.
+- **Adaptive `Setup WIF` / `Manage WIF` & hosting-agnostic 4-workflow prompts** (#98, #101): auto-detects all 4 workflows (including new `workflows.ci` detection in `src/server/detector.mjs`) and injects live detected gaps into the chat prompt.
+- **Read-only Version Comparison strip** (#98): displays `main <sha> → staging <sha> → prod <sha>` with a 1-line GitHub next-step instruction directly in the **Publish** popover.
+- **Unified `Advanced Settings` (`Admin` badge) cards** (#98): consolidated all admin controls into a single bottom card on **Preview** (Server Config, Auto-Fix), **Git** (GitHub Protection + `Edit CODEOWNERS (PR)` + `Manage Collaborators ↗`, Pull Request, CI), and **Hosting** (Hosting Connection / Workflows / WIF) — hidden from regular Builders.
+
+### Changed
+- **Fail-closed upstream dependency locks & always-unlocked Rollback** (#97): `Deploy to Staging` locks as `Waiting for CI` on `missing`/`starting`/`queued`/`in_progress`/`waiting`; `Promote to Production` locks as `Waiting for Staging` on active or failed Staging deploys (and `Unknown` on `stageQueryError`); `Rollback Production` **never** locks on CI or Staging runs.
+- **Streamlined read-only `Hosting` tab** (#98): removed legacy GCP forms (`renderWifLinkCard`, `Google Cloud (Connected)`, manual workflow inputs) — reducing `ui/app.html` from `716 KiB` to **`~695 KiB`**. Strictly Admin-only (`canAdminRepo === true`).
+
+### Fixed
+- Fixed `findCliBinary is not defined` in `app_inspect_gh_hosting_readiness` and `app_ensure_gh_environments` (#100, #101) by using `resolveGhBin()`.
+- Fixed duplicate `[data-ext-url]` listeners and updated `openUrlOrPane` to route external `https://` links directly through `app.openLink({ url })` (#102).
+
 ## [0.8.1] — 2027-01-01
 
 ### Fixed
