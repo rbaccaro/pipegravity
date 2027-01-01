@@ -444,6 +444,50 @@ let selectedCiChecksWorkspace = '';
 let activeCiCheckInfoId = '';
 let autoStartedPreviewWorkspace = '';
 let ciPrefetchedWorkspace = '';
+
+type GhHostingReadinessReport = {
+  workspace: string;
+  ok?: boolean;
+  queryError?: string;
+  repoSlug?: string;
+  ready?: boolean;
+  usesOidc?: boolean;
+  usesLegacyKeys?: boolean;
+  missingVars?: string[];
+  missingSecrets?: string[];
+  missingEnvs?: string[];
+  missingEnvBlocks?: string[];
+  gaps?: Array<{ kind: string; label: string; detail: string }>;
+};
+let ghHostingReadinessCache: GhHostingReadinessReport | null = null;
+let ghHostingReadinessLoading = false;
+let ghEnsureEnvsBusy = false;
+
+async function loadGhHostingReadiness(force = false) {
+  if (!snapshot?.workspace || ghHostingReadinessLoading) return;
+  if (!force && ghHostingReadinessCache?.workspace === snapshot.workspace) return;
+  const targetWs = snapshot.workspace;
+  ghHostingReadinessLoading = true;
+  if (activeDrawer === 'settings' && settingsScope === 'hosting') renderSettingsDrawer();
+  try {
+    const res = await callAppTool('app_inspect_gh_hosting_readiness', {});
+    const data = res.structuredContent as Omit<GhHostingReadinessReport, 'workspace'> | undefined;
+    if (data && snapshot?.workspace === targetWs) {
+      ghHostingReadinessCache = { workspace: targetWs, ...data };
+    }
+  } catch (err) {
+    if (snapshot?.workspace === targetWs) {
+      ghHostingReadinessCache = {
+        workspace: targetWs,
+        ok: false,
+        queryError: err instanceof Error ? err.message : 'Unable to inspect GitHub hosting readiness.',
+      };
+    }
+  } finally {
+    ghHostingReadinessLoading = false;
+    if (activeDrawer === 'settings' && settingsScope === 'hosting') renderSettingsDrawer();
+  }
+}
 let failedRunSummaryCache = new Map<string, string>();
 let envFixValueDraft = '';
 let envFixBusy = false;
@@ -7203,6 +7247,13 @@ function renderSettingsDrawer() {
         : '') || '';
     const hasExistingDeployWorkflows = Boolean(detectedStageWf && detectedProdWf);
 
+    const readiness = ghHostingReadinessCache?.workspace === snapshot?.workspace ? ghHostingReadinessCache : null;
+    if (!readiness && !ghHostingReadinessLoading && g.remoteUrl) {
+      void loadGhHostingReadiness(false);
+    }
+    const readinessGaps = Array.isArray(readiness?.gaps) ? readiness!.gaps! : [];
+    const missingEnvsList = Array.isArray(readiness?.missingEnvs) ? readiness!.missingEnvs! : [];
+
     const buildHostingAgnosticPrompt = () => {
       const base = s.baseBranch || g.defaultBranch || 'main';
       if (hasExistingDeployWorkflows) {
@@ -7212,15 +7263,24 @@ function renderSettingsDrawer() {
           `- **Production:** \`.github/workflows/${detectedProdWf}\``,
           detectedRollbackWf ? `- **Rollback:** \`.github/workflows/${detectedRollbackWf}\`` : null,
         ].filter(Boolean);
+        const gapLines =
+          readinessGaps.length > 0
+            ? [
+                '',
+                '### Detected Gaps (Zero-Secret Scan)',
+                ...readinessGaps.map((gap) => `- **${gap.label}:** ${gap.detail}`),
+              ]
+            : [];
         return [
           `Manage the hosting provider connection in **GitHub** for **${s.projectName}** (default branch \`${base}\`) using the existing deployment workflows:`,
           '',
           ...existingList,
+          ...gapLines,
           '',
           '### What to do (do NOT recreate the workflows from scratch)',
           '- Inspect the existing `.github/workflows/*.yml` files listed above and list every hosting variable (`vars.*`), secret (`secrets.*`), and GitHub Environment (`staging`, `production`) they reference.',
-          '- Check which values are already configured vs missing/stale on GitHub (via `gh variable list`, `gh secret list`, and `gh api repos/:owner/:repo/environments`). Never print or log secret values.',
-          '- Walk me through configuring or updating the hosting provider connection in **GitHub** (project/app IDs, region, service names, live URLs, WIF/OIDC or deploy token, required reviewers).',
+          '- Prefer **keyless OIDC / WIF** auth (never create or store static service-account JSON keys).',
+          '- Never print or log secret values.',
           detectedRollbackWf
             ? '- Verify rollback stays independent of CI and Staging locks.'
             : '- Optionally add `.github/workflows/rollback-production.yml` (`4 · Rollback Production`, always unlocked with a `ROLLBACK-PRODUCTION` confirmation input).',
@@ -7300,13 +7360,38 @@ function renderSettingsDrawer() {
     const prodLiveUrl = String(draft.prodUrl || s.prodUrl || '').trim();
     const environmentsReadOnlyCardHtml = `<div class="pg-subcard" data-hosting-environments-readonly="1">
       <div class="pg-card-head">
-        <strong style="font-size:12.5px;">Environments &amp; Live URLs</strong>
-        <span class="pg-badge success">Read-Only</span>
+        <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;">Environments &amp; Live URLs <span class="pg-badge success">Read-Only</span></strong>
+        <button id="btn-rescan-gh-hosting" class="pg-pub-link-btn" type="button" ${ghHostingReadinessLoading ? 'disabled' : ''}>${ghHostingReadinessLoading ? 'Scanning…' : 'Re-Scan'}</button>
       </div>
       <div class="pg-subtitle" style="font-size:11px;line-height:1.4;">
         All hosting credentials, variables (<code>vars.*</code>), secrets (<code>secrets.*</code>), and deployment approvals live exclusively in GitHub.
       </div>
+      ${(() => {
+        if (ghHostingReadinessLoading && !readiness) {
+          return `<div class="pg-subtitle" style="font-size:10.5px;">Checking GitHub variables, secrets, and environments (names only)…</div>`;
+        }
+        if (!readiness) return '';
+        const badges: string[] = [];
+        if (readiness.ready) badges.push('<span class="pg-badge success">GitHub Hosting Ready ✓</span>');
+        else if (readinessGaps.length > 0) badges.push(`<span class="pg-badge warning">${readinessGaps.length} gap(s) detected</span>`);
+        if (readiness.usesOidc) badges.push('<span class="pg-badge success">Keyless OIDC/WIF</span>');
+        if (readiness.usesLegacyKeys) badges.push('<span class="pg-badge danger">Static Key Detected</span>');
+        const gapListHtml = readinessGaps.length > 0
+          ? `<div style="display:flex;flex-direction:column;gap:3px;padding:6px 8px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:10.5px;color:var(--pg-text-secondary);">
+               ${readinessGaps.map((gap) => `<div>• <strong>${escapeHtml(gap.label)}</strong> — ${escapeHtml(gap.detail)}</div>`).join('')}
+             </div>`
+          : '';
+        const errHtml = readiness.queryError
+          ? `<div class="pg-subtitle" style="font-size:10px;color:var(--pg-warning);">${escapeHtml(readiness.queryError)}</div>`
+          : '';
+        return `<div style="display:flex;flex-direction:column;gap:5px;">
+          ${badges.length > 0 ? `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">${badges.join('')}</div>` : ''}
+          ${gapListHtml}
+          ${errHtml}
+        </div>`;
+      })()}
       <div class="pg-actions-row" style="flex-wrap:wrap;">
+        ${missingEnvsList.length > 0 ? `<button id="btn-ensure-gh-envs" class="pg-btn primary" type="button" ${ghEnsureEnvsBusy ? 'disabled' : ''}>${ghEnsureEnvsBusy ? 'Creating…' : `Create Missing Environments (${missingEnvsList.length})`}</button>` : ''}
         ${stageLiveUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(stageLiveUrl)}" type="button">Staging ↗</button>` : ''}
         ${prodLiveUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(prodLiveUrl)}" type="button">Production ↗</button>` : ''}
         ${envBaseUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(envBaseUrl)}" type="button">GitHub Environments ↗</button>` : ''}
@@ -7336,6 +7421,26 @@ function renderSettingsDrawer() {
       showGcloudIgnoreHint,
     ];
 
+    body.querySelector('#btn-rescan-gh-hosting')?.addEventListener('click', () => {
+      void loadGhHostingReadiness(true);
+    });
+    body.querySelector('#btn-ensure-gh-envs')?.addEventListener('click', async () => {
+      if (ghEnsureEnvsBusy || missingEnvsList.length === 0) return;
+      ghEnsureEnvsBusy = true;
+      renderSettingsDrawer();
+      try {
+        const res = await callAppTool('app_ensure_gh_environments', { environments: missingEnvsList });
+        const data = res.structuredContent as { ok?: boolean; created?: string[]; error?: string; errors?: string[] } | undefined;
+        if (data?.ok) {
+          showToast(`Created GitHub Environment(s): ${(data.created || missingEnvsList).join(', ')}.`);
+        } else {
+          showToast(data?.error || (data?.errors || []).join('; ') || 'Could not create GitHub Environments.');
+        }
+      } finally {
+        ghEnsureEnvsBusy = false;
+        void loadGhHostingReadiness(true);
+      }
+    });
     body.querySelector('#btn-send-agnostic-wf-prompt')?.addEventListener('click', () => {
       void sendPromptToAgent(
         buildHostingAgnosticPrompt(),
