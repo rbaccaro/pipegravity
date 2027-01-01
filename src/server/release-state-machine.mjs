@@ -643,10 +643,15 @@ export function resolveWorkspaceRole(input = {}) {
   const co = input?.codeownersContent
     ? isUserInCodeowners(input.codeownersContent, input.ghLogin || '')
     : { hasFile: false, matched: false };
-  const codeownersMismatch = Boolean(co.hasFile && co.matched && !isAdminOrMaintain);
-  const codeownersWarning = codeownersMismatch
-    ? `Listed in CODEOWNERS, but GitHub permission is ${ghPermission} (need Admin or Maintain). Ask a repo admin to update your access on GitHub.`
-    : '';
+  const ghLoginLabel = String(input?.ghLogin || '').trim() ? `@${String(input.ghLogin).trim()}` : 'your GitHub handle';
+  const codeownersTooLow = Boolean(co.hasFile && co.matched && !isAdminOrMaintain);
+  const codeownersMissingSelf = Boolean(co.hasFile && !co.matched && isAdminOrMaintain);
+  const codeownersMismatch = codeownersTooLow || codeownersMissingSelf;
+  const codeownersWarning = codeownersTooLow
+    ? `Listed in CODEOWNERS, but GitHub permission is ${ghPermission} (need Admin or Maintain). To fix: ask a repo Admin to grant Maintain or Admin under GitHub Settings → Collaborators & teams.`
+    : codeownersMissingSelf
+      ? `You have GitHub ${ghPermission}, but .github/CODEOWNERS restricts repo admin controls to listed owners. To remove this restriction: add ${ghLoginLabel} to .github/CODEOWNERS (or remove the restricting rule) and commit to your default branch.`
+      : '';
   const canAdminRepo = isAdminOrMaintain && (!co.hasFile || co.matched);
   const canAccessHosting = hasCloud;
 

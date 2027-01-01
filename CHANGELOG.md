@@ -2,6 +2,23 @@
 
 All notable changes to **PipeGravity** are documented here. Dates are in UTC.
 
+## [0.8.0] — 2027-01-01
+
+### Added
+- **Two-level permissions & role enforcement** (`src/server/release-state-machine.mjs`, `src/server/server.mjs`): added `isUserInCodeowners(content, login)` with GitHub **last-matching-rule-wins** semantics, extended `resolveWorkspaceRole` so GitHub `viewerPermission` is checked **first and wins** over `CODEOWNERS`, wired `.github/CODEOWNERS` + `ghLogin` into `app_get_ci_status`, and enforced `canAdminRepo` in `app_apply_ci_strategy`.
+- **Actionable restriction guidance** (`src/server/release-state-machine.mjs`, `src/ui/app.ts`): shows a **Permission Status + Refresh** banner in **Settings → Git → Repository** explaining why admin options are restricted and exactly how to remove the restriction (including when a GitHub `ADMIN`/`MAINTAIN` is not listed in `.github/CODEOWNERS`, when listed in `CODEOWNERS` with lower GitHub access, or when a Builder needs Admin/Maintain access).
+- **Split Pull Request & CI cards** (`src/ui/app.ts`): separated **CI & PR** into **Pull Request** (first) and **CI** (single column, `n selected` badge, collapsed **Optional / heavy**), and moved **GitHub Protection** into **Repository**.
+- **Baseline GitHub governance hardening** (`src/server/ci-strategy.mjs`, `src/server/server.mjs`): added `allow_auto_merge: false` to `buildDefaultRepoMergeSettingsPayload()` and best-effort `default_workflow_permissions: 'read'`, `secret_scanning`, and `secret_scanning_push_protection` to `app_setup_repo_governance`.
+
+### Changed
+- **Builder-safe UI & Hosting tab access** (`src/ui/app.ts`): hid mutation/admin controls from regular Builders (`Rename App`, `Advanced Server Config`, `Auto-Fix Preview Errors`, `Repository → Change / Unlink / GitHub Protection`, `Branch → Clean`, `Pull Request`, `CI`, and Deploy/Promote/Rollback cards). Allowed Repo Owners (`canAdminRepo`) to view the **Hosting** tab so they can connect their cloud account.
+- **Streamlined CI check catalog** (`src/server/connection-model.mjs`): removed redundant `secret_scan` check (`14` → `13` unique checks) now covered by GitHub secret scanning & push protection.
+- **Clean PR workflow naming & native branch auto-delete** (#91, #92): renamed `.github/workflows/ci.yml` → `.github/workflows/pr-validation.yml` (`Pull Request Checks`) and removed `.github/workflows/automerge.yml` so human merges trigger native `delete_branch_on_merge: true`.
+
+### Fixed
+- Fixed `canReview` privilege leak (`isReviewer || true` → `isReviewer`) in `resolveWorkspaceRole`.
+- Fixed undefined `buildGithubStepEnv` in `app_apply_ci_strategy`, `app_setup_repo_governance`, and `app_merge_and_cleanup_pr` by using `resolveGhAccountEnvStrict` + `buildChildEnv`.
+
 ## [0.7.0] — 2026-12-31
 
 ### Added

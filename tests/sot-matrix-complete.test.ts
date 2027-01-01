@@ -696,6 +696,13 @@ describe('Single-SOT release state machine matrix', () => {
     expect(repoOwner.canAccessHosting).toBe(false);
     expect(repoOwner.codeownersMismatch).toBe(false);
 
+    // Admin restricted by CODEOWNERS: GH ADMIN, but NOT listed -> actionable instructions to remove restriction
+    const restrictedAdmin = resolveWorkspaceRole({ ghPermission: 'ADMIN', codeownersContent: co, ghLogin: 'carol', hasCloudAuth: false });
+    expect(restrictedAdmin.canAdminRepo).toBe(false);
+    expect(restrictedAdmin.codeownersMismatch).toBe(true);
+    expect(restrictedAdmin.codeownersWarning).toContain('@carol');
+    expect(restrictedAdmin.codeownersWarning).toContain('.github/CODEOWNERS');
+
     // Cloud owner: cloud auth present, GH READ -> Hosting allowed, repo admin & review NOT allowed
     const cloudOwner = resolveWorkspaceRole({ ghPermission: 'READ', codeownersContent: co, ghLogin: 'bob', hasCloudAuth: true });
     expect(cloudOwner.canAccessHosting).toBe(true);
