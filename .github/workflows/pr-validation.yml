@@ -1,9 +1,8 @@
-name: 1 · Pull Request Checks
+name: Pull Request Checks
 
 on:
   pull_request:
     branches: [main]
-  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
