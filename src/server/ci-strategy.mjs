@@ -643,3 +643,134 @@ export function buildDefaultCodeownersContent(ownerHandle) {
     '',
   ].join('\n');
 }
+
+const LEGACY_KEY_SECRET_RE = /(?:_SA_KEY|_SERVICE_ACCOUNT_KEY|_JSON|_CREDENTIALS|GOOGLE_APPLICATION_CREDENTIALS)$/i;
+const OIDC_MARKER_RE = /(?:id-token:\s*write|workload_identity_provider|role-to-assume|aws-actions\/configure-aws-credentials|google-github-actions\/auth)/i;
+
+/**
+ * Pure, zero-secret GitHub hosting readiness inspector.
+ * Scans workflow YAML contents locally for referenced `vars.*`, `secrets.*`,
+ * `environment:` declarations, and OIDC/WIF vs legacy static key usage, then
+ * compares against live GitHub **names only** (never values).
+ *
+ * @param {{
+ *   workflows?: Array<{ file: string, content: string }>,
+ *   ghVariables?: string[],
+ *   ghSecrets?: string[],
+ *   ghEnvironments?: string[],
+ * }} [input]
+ */
+export function inspectGithubHostingReadiness(input = {}) {
+  const workflows = Array.isArray(input?.workflows) ? input.workflows : [];
+  const ghVars = new Set((input?.ghVariables || []).map((v) => String(v || '').trim()).filter(Boolean));
+  const ghSecrets = new Set((input?.ghSecrets || []).map((v) => String(v || '').trim()).filter(Boolean));
+  const ghEnvs = new Set((input?.ghEnvironments || []).map((v) => String(v || '').trim().toLowerCase()).filter(Boolean));
+
+  const referencedVars = new Set();
+  const referencedSecrets = new Set();
+  const declaredEnvs = new Set();
+  const missingEnvBlocks = [];
+  let usesOidc = false;
+  let usesLegacyKeys = false;
+
+  for (const wf of workflows) {
+    const file = String(wf?.file || '').trim();
+    const content = String(wf?.content || '');
+    if (!content) continue;
+
+    for (const m of content.matchAll(/\bvars\.([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+      referencedVars.add(m[1]);
+    }
+    for (const m of content.matchAll(/\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+      if (m[1] !== 'GITHUB_TOKEN') referencedSecrets.add(m[1]);
+    }
+    if (OIDC_MARKER_RE.test(content)) usesOidc = true;
+
+    let fileHasEnv = false;
+    for (const m of content.matchAll(/^[ \t]*environment:[ \t]*(?:\{[ \t]*name:[ \t]*)?["']?([A-Za-z0-9_.-]+)["']?/gm)) {
+      const envName = String(m[1] || '').trim().toLowerCase();
+      if (envName) {
+        declaredEnvs.add(envName);
+        fileHasEnv = true;
+      }
+    }
+    for (const m of content.matchAll(/^\s*name:\s*["']?([A-Za-z0-9_.-]+)["']?\s*$/gm)) {
+      const prevChunk = content.slice(Math.max(0, (m.index || 0) - 60), m.index || 0);
+      if (/environment:\s*$/m.test(prevChunk)) {
+        declaredEnvs.add(String(m[1] || '').trim().toLowerCase());
+        fileHasEnv = true;
+      }
+    }
+
+    const isDeployFile = /^(?:deploy|promote|rollback)[-_a-z0-9]*\.ya?ml$/i.test(file);
+    if (isDeployFile && !fileHasEnv) {
+      missingEnvBlocks.push(file);
+    }
+  }
+
+  for (const sec of referencedSecrets) {
+    if (LEGACY_KEY_SECRET_RE.test(sec)) usesLegacyKeys = true;
+  }
+
+  const missingVars = Array.from(referencedVars).filter((v) => !ghVars.has(v)).sort();
+  const missingSecrets = Array.from(referencedSecrets).filter((v) => !ghSecrets.has(v)).sort();
+  const missingEnvs = Array.from(declaredEnvs).filter((e) => !ghEnvs.has(e)).sort();
+
+  const gaps = [];
+  if (workflows.length === 0) {
+    gaps.push({
+      kind: 'no_workflows',
+      label: 'No deployment workflows detected',
+      detail: 'Scaffold the 4 ordered workflows (pr-validation, deploy-staging, promote-production, rollback-production).',
+    });
+  }
+  if (missingEnvBlocks.length > 0) {
+    gaps.push({
+      kind: 'missing_env_block',
+      label: `Missing environment: block (${missingEnvBlocks.length})`,
+      detail: `Add environment: staging/production to ${missingEnvBlocks.join(', ')}.`,
+    });
+  }
+  if (missingEnvs.length > 0) {
+    gaps.push({
+      kind: 'missing_env',
+      label: `Missing GitHub Environment (${missingEnvs.length})`,
+      detail: `Create environment(s) on GitHub: ${missingEnvs.join(', ')}.`,
+    });
+  }
+  if (missingVars.length > 0) {
+    gaps.push({
+      kind: 'missing_var',
+      label: `Missing GitHub Variable (${missingVars.length})`,
+      detail: `Set repo/env variable(s) on GitHub: ${missingVars.join(', ')}.`,
+    });
+  }
+  if (missingSecrets.length > 0) {
+    gaps.push({
+      kind: 'missing_secret',
+      label: `Missing GitHub Secret (${missingSecrets.length})`,
+      detail: `Set secret name(s) on GitHub (never paste values into chat): ${missingSecrets.join(', ')}.`,
+    });
+  }
+  if (usesLegacyKeys) {
+    gaps.push({
+      kind: 'legacy_key',
+      label: 'Legacy static key secret detected',
+      detail: 'Prefer keyless OIDC / Workload Identity Federation (WIF) instead of long-lived JSON keys.',
+    });
+  }
+
+  return {
+    ready: gaps.length === 0 && workflows.length > 0,
+    usesOidc,
+    usesLegacyKeys,
+    referencedVars: Array.from(referencedVars).sort(),
+    referencedSecrets: Array.from(referencedSecrets).sort(),
+    declaredEnvs: Array.from(declaredEnvs).sort(),
+    missingVars,
+    missingSecrets,
+    missingEnvs,
+    missingEnvBlocks: missingEnvBlocks.sort(),
+    gaps,
+  };
+}
