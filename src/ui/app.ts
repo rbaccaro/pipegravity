@@ -98,7 +98,7 @@ const SETTINGS_SCOPES: readonly SettingsScope[] = [
 const SCOPE_TAGLINES: Record<SettingsScope, string> = {
   general: 'Live preview command, port & fast check',
   github: 'Account, PR conventions, metadata kit & CI-ready skill',
-  hosting: 'Hosting account, project, region & linked services',
+  hosting: 'GitHub Actions deployment workflows & environments',
   quality: 'Automated checks & feature roadmap',
   help: 'Updates, quick guide & plugin support',
 };
@@ -354,6 +354,8 @@ let ciStatusCache: {
   } | null;
   stageLastSuccessRun?: { databaseId?: number; url?: string; status?: string; conclusion?: string; headSha?: string; createdAt?: string } | null;
   prodLastSuccessRun?: { databaseId?: number; url?: string; status?: string; conclusion?: string; headSha?: string; createdAt?: string } | null;
+  stageDeployedSha?: string;
+  prodDeployedSha?: string;
   stageValidForHead: boolean;
   gates?: { stage: { allowed: boolean; reason: string }; prod: { allowed: boolean; reason: string } };
   releaseState?: {
@@ -3286,8 +3288,52 @@ function renderPublishPopover() {
                   staleBranchesList.length > 0 ||
                   (showPublishRunLog && run && !['deploy_stage', 'deploy_stage_fast', 'stage_e2e', 'deploy_prod', 'rollback_prod'].includes(run.step)),
               );
+              const versionCompareHtml = (() => {
+                if (!ciForWs || (!hasStage && !hasProd)) return '';
+                const baseName = snapshot.stack.baseBranch || g.defaultBranch || 'main';
+                const shortId = (sha: string) => {
+                  const clean = String(sha || '').trim();
+                  return clean ? clean.slice(0, 7) : '';
+                };
+                const mainSha = shortId(ciForWs.stageRemoteSha || ciForWs.remoteSha || ciForWs.headSha || '');
+                const stageSha = shortId(ciForWs.stageDeployedSha || ciForWs.stageLastSuccessRun?.headSha || '');
+                const prodSha = shortId(ciForWs.prodDeployedSha || ciForWs.prodLastSuccessRun?.headSha || '');
+                const stageMatch = Boolean(mainSha && stageSha && mainSha === stageSha);
+                const prodMatch = Boolean(stageSha && prodSha && stageSha === prodSha);
+                const chipStyle = (state: 'ok' | 'drift' | 'missing') =>
+                  `display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:4px;font-size:10px;border:1px solid ${
+                    state === 'ok'
+                      ? 'var(--pg-success)'
+                      : state === 'drift'
+                        ? 'var(--pg-warning)'
+                        : 'var(--pg-border)'
+                  };background:var(--pg-bg-surface);color:var(--pg-text-primary);`;
+                const stageChipState = !stageSha ? 'missing' : stageMatch ? 'ok' : 'drift';
+                const prodChipState = !prodSha ? 'missing' : prodMatch ? 'ok' : 'drift';
+                let hintText = '';
+                if (hasStage && !stageSha) {
+                  hintText = 'Staging version not recorded yet — run 2 · Deploy to Staging on GitHub (or check Settings → Hosting).';
+                } else if (hasStage && !stageMatch) {
+                  hintText = `Staging (${stageSha}) is behind ${baseName} (${mainSha}) — run 2 · Deploy to Staging on GitHub once CI is green.`;
+                } else if (hasProd && !prodSha) {
+                  hintText = 'Production version not recorded yet — run 3 · Promote to Production on GitHub after Staging passes.';
+                } else if (hasProd && !prodMatch) {
+                  hintText = `Production (${prodSha}) is behind Staging (${stageSha}) — run 3 · Promote to Production on GitHub to promote ${stageSha}.`;
+                } else {
+                  hintText = `All environments match ${baseName} (${mainSha || stageSha || prodSha}).`;
+                }
+                return `<div style="display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:7px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);" data-version-compare="1">
+                  <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;font-size:10px;color:var(--pg-text-muted);">
+                    <span style="${chipStyle(mainSha ? 'ok' : 'missing')}"><strong>${escapeHtml(baseName)}</strong> <code>${escapeHtml(mainSha || '—')}</code></span>
+                    ${hasStage ? `<span>→</span><span style="${chipStyle(stageChipState)}"><strong>staging</strong> <code>${escapeHtml(stageSha || 'none')}</code>${stageMatch ? ' ✓' : stageSha ? ' ↑' : ''}</span>` : ''}
+                    ${hasProd ? `<span>→</span><span style="${chipStyle(prodChipState)}"><strong>prod</strong> <code>${escapeHtml(prodSha || 'none')}</code>${prodMatch ? ' ✓' : prodSha ? ' ↑' : ''}</span>` : ''}
+                  </div>
+                  <div class="pg-subtitle" style="font-size:10px;line-height:1.35;">${escapeHtml(hintText)}</div>
+                </div>`;
+              })();
               return `<div style="display:flex;flex-direction:column;gap:6px;">
               ${nextActionHtml}
+              ${versionCompareHtml}
               ${prePushHtml}
               <details class="pg-pub-stage ${prIsCurrent ? 'is-current' : ''}" ${prHasDetails ? 'open' : ''}>
                 <summary class="pg-pub-stage-header-row" style="cursor:pointer;list-style:none;">
@@ -5281,8 +5327,7 @@ function renderSettingsDrawer() {
 
   const canAccessHostingTab =
     ciStatusCache?.workspace === snapshot.workspace &&
-    (ciStatusCache?.releaseState?.canAccessHosting === true ||
-      ciStatusCache?.releaseState?.canAdminRepo === true);
+    ciStatusCache?.releaseState?.canAdminRepo === true;
   if (settingsScope === 'hosting' && !canAccessHostingTab) {
     settingsScope = 'general';
   }
@@ -5421,30 +5466,6 @@ function renderSettingsDrawer() {
                </div>`
             : ''
         }
-        ${
-          isRepoAdmin
-            ? `<details class="pg-details" style="margin-top:2px;">
-          <summary>Advanced Server Config</summary>
-          <div class="pg-field-grid">
-            <label class="pg-field-label">Start Command
-              <input id="set-dev-cmd" class="pg-input mono" type="text" value="${escapeHtml(draft.devCommand)}" />
-            </label>
-            <label class="pg-field-label">Preview Port
-              <input id="set-dev-port" class="pg-input mono" type="number" value="${draft.devPort}" />
-            </label>
-            <label class="pg-field-label">Fast Check Command (optional)
-              <input id="set-g-fast" class="pg-input mono" type="text" placeholder="npm run lint" value="${escapeHtml(draft.fastCheck)}" />
-            </label>
-          </div>
-          <div class="pg-actions-row" style="margin-top:8px;">
-            <button id="btn-save-settings" class="pg-btn primary" type="button">Save</button>
-            <button id="btn-export-config" class="pg-btn" type="button">Export JSON</button>
-            <button id="btn-reset-settings" class="pg-btn" ${!snapshot.hasLocalOverrides ? 'disabled' : ''} type="button">Reset</button>
-            ${s.hasConfigFile && s.configFileUri ? `<button id="btn-open-config-file" class="pg-file-chip" type="button">.pipegravity.json ↗</button>` : ''}
-          </div>
-        </details>`
-            : ''
-        }
       </div>
 
       <div class="pg-subcard">
@@ -5515,13 +5536,40 @@ function renderSettingsDrawer() {
 
       ${
         isRepoAdmin
-          ? `<div class="pg-subcard">
-        <div class="pg-switch-row">
-          <div>
-            <strong style="font-size:12.5px;">Auto-Fix Preview Errors</strong>
-            <div class="pg-subtitle">Quietly ask Antigravity to fix new preview or check errors in the background.</div>
+          ? `<div class="pg-subcard" data-advanced-settings="preview">
+        <div class="pg-card-head">
+          <strong style="font-size:12.5px;">Advanced Settings</strong>
+          <span class="pg-badge" style="font-size:9.5px;font-weight:500;">Admin</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">Server Config</span>
+          <div class="pg-field-grid">
+            <label class="pg-field-label">Start Command
+              <input id="set-dev-cmd" class="pg-input mono" type="text" value="${escapeHtml(draft.devCommand)}" />
+            </label>
+            <label class="pg-field-label">Preview Port
+              <input id="set-dev-port" class="pg-input mono" type="number" value="${draft.devPort}" />
+            </label>
+            <label class="pg-field-label">Fast Check Command (optional)
+              <input id="set-g-fast" class="pg-input mono" type="text" placeholder="npm run lint" value="${escapeHtml(draft.fastCheck)}" />
+            </label>
           </div>
-          <input id="toggle-auto-heal" class="pg-toggle-input" type="checkbox" ${snapshot.autoHeal ? 'checked' : ''} aria-label="Auto-Fix Preview Errors" />
+          <div class="pg-actions-row">
+            <button id="btn-save-settings" class="pg-btn primary" type="button">Save</button>
+            <button id="btn-export-config" class="pg-btn" type="button">Export JSON</button>
+            <button id="btn-reset-settings" class="pg-btn" ${!snapshot.hasLocalOverrides ? 'disabled' : ''} type="button">Reset</button>
+            ${s.hasConfigFile && s.configFileUri ? `<button id="btn-open-config-file" class="pg-file-chip" type="button">.pipegravity.json ↗</button>` : ''}
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;padding-top:8px;border-top:1px solid var(--pg-border);">
+          <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">Automation</span>
+          <div class="pg-switch-row">
+            <div>
+              <strong style="font-size:12px;">Auto-Fix Preview Errors</strong>
+              <div class="pg-subtitle">Quietly ask Antigravity to fix new preview or check errors in the background.</div>
+            </div>
+            <input id="toggle-auto-heal" class="pg-toggle-input" type="checkbox" ${snapshot.autoHeal ? 'checked' : ''} aria-label="Auto-Fix Preview Errors" />
+          </div>
         </div>
       </div>`
           : ''
@@ -5821,21 +5869,7 @@ function renderSettingsDrawer() {
                          ${g.ghAuthenticated && !ciStatusLoading ? `<button id="btn-refresh-repo-perms" class="pg-pub-link-btn" type="button" style="flex-shrink:0;font-size:10px;">Refresh</button>` : ''}
                        </div>`;
                      }
-                     return `<div style="display:flex;flex-direction:column;gap:5px;padding-top:8px;margin-top:4px;border-top:1px solid var(--pg-border);">
-                     <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">GitHub Protection</span>
-                     <button id="btn-setup-repo-governance" class="pg-btn" type="button" ${isRunning || !g.ghAuthenticated ? 'disabled' : ''} style="height:28px;font-size:11px;justify-content:center;" title="${g.ghAuthenticated ? 'Requires Admin/Maintain permission: applies squash-only + auto-delete, protect-main ruleset, CODEOWNERS, and ordered workflows 1-4' : 'Connect your GitHub account first to set up repo ruleset and workflows'}">Setup Default Ruleset &amp; Workflows</button>
-                     <details>
-                       <summary style="font-size:10px;color:var(--pg-text-muted);cursor:pointer;">What this configures on GitHub (6 rules)</summary>
-                       <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px 8px;margin-top:5px;font-size:10px;color:var(--pg-text-secondary);">
-                         <span>✓ Squash-only merges</span>
-                         <span>✓ Auto-merge off</span>
-                         <span>✓ Auto-delete branches</span>
-                         <span>✓ Read-only Actions token</span>
-                         <span>✓ Secret scanning + push guard</span>
-                         <span>✓ <code>protect-main</code> ruleset</span>
-                       </div>
-                     </details>
-                   </div>`;
+                     return '';
                    })()}`
               : `
             <div class="pg-subtitle">Not connected to a remote repository yet. Create a private GitHub backup or link an existing repo URL.</div>
@@ -6047,11 +6081,44 @@ function renderSettingsDrawer() {
 
           ${
             isRepoAdmin
-              ? `<div class="pg-subcard">
+              ? `<div class="pg-subcard" data-advanced-settings="git">
             <div class="pg-card-head">
-              <strong style="font-size:12.5px;">Pull Request</strong>
+              <strong style="font-size:12.5px;">Advanced Settings</strong>
+              <span class="pg-badge" style="font-size:9.5px;font-weight:500;">Admin</span>
             </div>
-            <div style="display:flex;flex-direction:column;gap:6px;">
+            ${
+              g.remoteUrl
+                ? `<div style="display:flex;flex-direction:column;gap:5px;">
+                     <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">GitHub Protection</span>
+                     <button id="btn-setup-repo-governance" class="pg-btn" type="button" ${isRunning || !g.ghAuthenticated ? 'disabled' : ''} style="height:28px;font-size:11px;justify-content:center;" title="${g.ghAuthenticated ? 'Requires Admin/Maintain permission: applies squash-only + auto-delete, protect-main ruleset, CODEOWNERS, and ordered workflows 1-4' : 'Connect your GitHub account first to set up repo ruleset and workflows'}">Setup Default Ruleset &amp; Workflows</button>
+                     <details>
+                       <summary style="font-size:10px;color:var(--pg-text-muted);cursor:pointer;">What this configures on GitHub (6 rules)</summary>
+                       <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px 8px;margin-top:5px;font-size:10px;color:var(--pg-text-secondary);">
+                         <span>✓ Squash-only merges</span>
+                         <span>✓ Auto-merge off</span>
+                         <span>✓ Auto-delete branches</span>
+                         <span>✓ Read-only Actions token</span>
+                         <span>✓ Secret scanning + push guard</span>
+                         <span>✓ <code>protect-main</code> ruleset</span>
+                       </div>
+                     </details>
+                     <div class="pg-subtitle" style="font-size:10px;line-height:1.35;margin-top:4px;">
+                       <strong>Roles:</strong> give Builders <code>Write</code> (keep out of <code>CODEOWNERS</code>); give Reviewers/Owners <code>Maintain</code>/<code>Admin</code> + list them in <code>.github/CODEOWNERS</code>.
+                     </div>
+                     <div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;">
+                       ${allowMsg ? `<button id="btn-edit-codeowners-pr" class="pg-btn" type="button" style="height:24px;padding:0 8px;font-size:10.5px;">${ICONS.sparkles} Edit CODEOWNERS (PR)</button>` : ''}
+                       ${(() => {
+                         const rm = String(g.remoteUrl || '').match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
+                         return rm
+                           ? `<button class="pg-btn" type="button" data-open-url="${escapeHtml(`https://github.com/${rm[1]}/${rm[2]}/settings/access`)}" style="height:24px;padding:0 8px;font-size:10.5px;">Manage Collaborators ↗</button>`
+                           : '';
+                       })()}
+                     </div>
+                   </div>`
+                : ''
+            }
+            <div style="display:flex;flex-direction:column;gap:6px;${g.remoteUrl ? 'padding-top:8px;border-top:1px solid var(--pg-border);' : ''}">
+              <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">Pull Request</span>
               <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--pg-text-secondary);cursor:pointer;">
                 <input id="set-use-pr-template" type="checkbox" ${s.github?.prTemplate ? 'checked' : ''} />
                 <span>Fill PR description from template automatically</span>
@@ -6060,9 +6127,6 @@ function renderSettingsDrawer() {
                 <input id="set-conv-title" type="checkbox" ${s.github?.requireConventionalTitle ? 'checked' : ''} />
                 <span>Require Conventional Commit PR titles (<code>feat: ...</code>)</span>
               </label>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--pg-border);">
-              <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">Push Options</span>
               ${
                 Object.keys(s.github?.pushEnv || {}).length > 0
                   ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 8px;border-radius:6px;background:var(--pg-bg-elevated);font-size:11px;">
@@ -6072,17 +6136,13 @@ function renderSettingsDrawer() {
                   : `<div class="pg-subtitle" style="font-size:10.5px;">If a repo blocks pushes with a local hook, a 1-click button appears right in Publish.</div>`
               }
             </div>
-          </div>`
-              : ''
-          }
-
-          ${
-            ciStatusCache?.workspace === snapshot?.workspace && ciStatusCache?.releaseState?.canAdminRepo === true
-              ? `<div class="pg-subcard">
-            <div class="pg-card-head">
-              <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;">CI <span class="pg-badge" style="font-size:9.5px;font-weight:500;">${selectedCiChecks.size} selected</span></strong>
-              <button id="btn-reset-ci-checks" class="pg-btn" type="button" style="height:22px;padding:0 8px;font-size:10px;" title="Reset selection to recommended checks detected in this project">Reset</button>
-            </div>
+            ${
+              ciStatusCache?.workspace === snapshot?.workspace && ciStatusCache?.releaseState?.canAdminRepo === true
+                ? `<div style="display:flex;flex-direction:column;gap:6px;padding-top:8px;border-top:1px solid var(--pg-border);">
+              <div class="pg-card-head">
+                <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;display:inline-flex;align-items:center;gap:6px;">CI <span class="pg-badge" style="font-size:9px;font-weight:500;text-transform:none;letter-spacing:0;">${selectedCiChecks.size} selected</span></span>
+                <button id="btn-reset-ci-checks" class="pg-btn" type="button" style="height:22px;padding:0 8px;font-size:10px;" title="Reset selection to recommended checks detected in this project">Reset</button>
+              </div>
             ${(() => {
               const rec = recommendDefaultCiChecks(snapshot?.ciStack?.commands);
               if (snapshot?.workspace && selectedCiChecksWorkspace !== snapshot.workspace) {
@@ -6173,6 +6233,9 @@ function renderSettingsDrawer() {
                 <div class="pg-subtitle" style="font-size:10px;text-align:center;">Writes <code>.github/workflows/pipegravity-ci.yml</code></div>
               </div>`;
             })()}
+          </div>`
+                : ''
+            }
           </div>`
               : ''
           }
@@ -6484,6 +6547,20 @@ function renderSettingsDrawer() {
       }
     });
 
+    document.getElementById('btn-edit-codeowners-pr')?.addEventListener('click', () => {
+      const base = s.baseBranch || g.defaultBranch || 'main';
+      void sendPromptToAgent(
+        [
+          `Inspect \`.github/CODEOWNERS\` in **${s.projectName}** (default branch \`${base}\`) and help me update the repository owners deterministically:`,
+          '',
+          '- Show me the current `.github/CODEOWNERS` rules and owners first.',
+          '- Ask which GitHub `@username` or `@org/team` handles should own `*` (or specific paths like `/.github/workflows/`).',
+          '- Reminder: GitHub **Collaborator roles** (`Read` / `Write` / `Maintain` / `Admin`) are managed directly on GitHub under **Settings → Collaborators & teams** — not in this file.',
+          `- Make the edit on a new branch and open a **Draft PR** (do not push directly to \`${base}\`).`,
+        ].join('\n'),
+        'Asked Antigravity to inspect and update .github/CODEOWNERS via Draft PR…',
+      );
+    });
     document.getElementById('btn-setup-repo-governance')?.addEventListener('click', async () => {
       const btn = document.getElementById('btn-setup-repo-governance') as HTMLButtonElement | null;
       if (btn) {
@@ -7113,702 +7190,183 @@ function renderSettingsDrawer() {
       </div>`;
     };
 
-    body.innerHTML = `
-      ${renderWifLinkCard()}
-      ${
-        cloudConn.state === 'connected'
-          ? `<div class="pg-subcard" data-cloud-readonly="1">
-               <div class="pg-card-head">
-                 <strong style="font-size:12.5px;">Google Cloud (Connected)</strong>
-                 <span class="pg-badge success">Read-Only</span>
-               </div>
-               <div class="pg-subtitle" style="font-size:11px;">Locked so nothing changes by accident. Disconnect to switch account, project, region, or services.</div>
-               <div class="pg-field-grid">
-                 ${cloudConn.account ? `<label class="pg-field-label">Account<input class="pg-input mono" type="text" readonly value="${escapeHtml(cloudConn.account)}" /></label>` : ''}
-                 ${cloudConn.projectId ? `<label class="pg-field-label">Project<input class="pg-input mono" type="text" readonly value="${escapeHtml(cloudConn.projectId)}" /></label>` : ''}
-                 ${cloudConn.region ? `<label class="pg-field-label">Region<input class="pg-input mono" type="text" readonly value="${escapeHtml(cloudConn.region)}" /></label>` : ''}
-                 ${cloudConn.stageService || cloudConn.stageWorkflow ? `<label class="pg-field-label">Staging<input class="pg-input mono" type="text" readonly value="${escapeHtml(cloudConn.stageService || cloudConn.stageWorkflow)}" /></label>` : ''}
-                 ${cloudConn.prodService || cloudConn.prodWorkflow ? `<label class="pg-field-label">Production<input class="pg-input mono" type="text" readonly value="${escapeHtml(cloudConn.prodService || cloudConn.prodWorkflow)}" /></label>` : ''}
-               </div>
-               <div class="pg-actions-row nowrap">
-                 <button id="btn-cloud-readonly-disconnect" class="pg-btn" type="button">Disconnect</button>
-                 ${cloudConn.stageService || cloudConn.prodService ? `<button id="btn-trace-cloud-services" class="pg-btn" ${cloudTraceLoading ? 'disabled' : ''} type="button">${cloudTraceLoading ? 'Tracing…' : 'Trace'}</button>` : ''}
-                 ${draft.prodUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(draft.prodUrl)}" type="button">Production ↗</button>` : ''}
-                 ${draft.stageUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(draft.stageUrl)}" type="button">Staging ↗</button>` : ''}
-               </div>
-               ${
-                 Object.keys(cloudServiceTraces).length > 0
-                   ? `<div style="display:flex;flex-direction:column;gap:4px;padding-top:6px;border-top:1px solid var(--pg-border);font-size:10.5px;">
-                        ${Object.values(cloudServiceTraces)
-                          .map(
-                            (t) => `<div style="padding:5px 7px;border-radius:6px;background:var(--pg-bg-elevated);">
-                              <strong class="mono">${escapeHtml(t.service)}</strong>
-                              <div class="pg-subtitle" style="font-size:10px;">
-                                SQL: <span class="mono">${escapeHtml(t.cloudSqlInstances.join(', ') || 'none')}</span>
-                                ${t.databaseName ? ` · DB: <span class="mono">${escapeHtml(t.databaseName)}</span>` : ''}
-                                ${t.imageTag ? ` · Tag: <span class="mono">${escapeHtml(t.imageTag)}</span>` : ''}
-                              </div>
-                            </div>`,
-                          )
-                          .join('')}
-                      </div>`
-                   : ''
-               }
-             </div>`
-          : ''
-      }
-      <details class="pg-details">
-        <summary>Advanced: GitHub Actions Deploy Workflows</summary>
-        <div class="pg-field-grid" style="padding-top:6px;">
-          <label class="pg-field-label">Staging Workflow File
-            <input id="set-wf-stage" class="pg-input mono" type="text" placeholder="deploy-stage.yml" value="${escapeHtml(s.workflows?.stage?.file || '')}" />
-          </label>
-          <label class="pg-field-label">Production Workflow File
-            <input id="set-wf-prod" class="pg-input mono" type="text" placeholder="deploy-prod.yml" value="${escapeHtml(s.workflows?.prod?.file || '')}" />
-          </label>
-        </div>
-      </details>
-      ${
-        cloudConn.state !== 'connected' && showGcloudIgnoreHint
-          ? `<div class="pg-pub-preview-gate" role="status" style="padding:8px 10px;gap:5px;">
-               <div style="font-size:11.5px;font-weight:600;color:var(--pg-warning);">Tip: Add a <code>.gcloudignore</code> file</div>
-               <div class="pg-subtitle" style="font-size:11px;">Cloud Run <code>--source .</code> uploads are faster and smaller when <code>.git</code>, <code>test-results</code>, <code>playwright-report</code>, and caches are excluded.</div>
-               <button id="btn-create-gcloudignore" class="pg-btn" style="align-self:flex-start;height:24px;padding:0 8px;font-size:11px;" type="button">Create .gcloudignore</button>
-             </div>`
-          : ''
-      }
-      ${
-        cloudConn.state !== 'connected' && (draft.prodUrl || draft.stageUrl || draft.prodService || draft.stageService)
-          ? `
-        <div class="pg-subcard">
-          <div class="pg-card-head">
-            <strong style="font-size:12.5px;">Your Published Website</strong>
-            ${
-              s.ecosystem.cloud.providerLabel
-                ? `<span class="pg-badge success">${escapeHtml(s.ecosystem.cloud.providerLabel)}</span>`
-                : `<span class="pg-badge success">Live</span>`
-            }
-          </div>
-          <div class="pg-pub-url-group">
-            ${
-              draft.prodUrl || draft.prodService
-                ? `<div class="pg-pub-url-row" style="padding:7px 10px;">
-                     <div style="min-width:0;flex:1;">
-                       <div class="pg-subtitle" style="font-size:10.5px;">Production${draft.prodService ? ` · <code>${escapeHtml(draft.prodService)}</code>` : ''}</div>
-                       <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;" title="${escapeHtml(draft.prodUrl || draft.prodService)}">${escapeHtml(draft.prodUrl ? formatDisplayHost(draft.prodUrl) : draft.prodService)}</strong>
-                     </div>
-                     <div class="pg-actions-row" style="flex-shrink:0;">
-                       ${draft.prodUrl ? `<button class="pg-header-icon-btn" data-copy-url="${escapeHtml(draft.prodUrl)}" type="button" title="Copy Production URL">${ICONS.copy}</button>` : ''}
-                       ${draft.prodUrl ? `<button class="pg-header-icon-btn" data-ext-url="${escapeHtml(draft.prodUrl)}" type="button" title="Open Production">${ICONS.external}</button>` : ''}
-                       <button class="pg-header-icon-btn" data-req-unbind-url="prod" type="button" title="Unlink Production from this app (live cloud service untouched)">×</button>
-                     </div>
-                   </div>`
-                : ''
-            }
-            ${
-              draft.stageUrl || draft.stageService
-                ? `<div class="pg-pub-url-row" style="padding:7px 10px;">
-                     <div style="min-width:0;flex:1;">
-                       <div class="pg-subtitle" style="font-size:10.5px;">Preview / Staging${draft.stageService ? ` · <code>${escapeHtml(draft.stageService)}</code>` : ''}</div>
-                       <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;" title="${escapeHtml(draft.stageUrl || draft.stageService)}">${escapeHtml(draft.stageUrl ? formatDisplayHost(draft.stageUrl) : draft.stageService)}</strong>
-                     </div>
-                     <div class="pg-actions-row" style="flex-shrink:0;">
-                       ${draft.stageUrl ? `<button class="pg-header-icon-btn" data-copy-url="${escapeHtml(draft.stageUrl)}" type="button" title="Copy Preview URL">${ICONS.copy}</button>` : ''}
-                       ${draft.stageUrl ? `<button class="pg-header-icon-btn" data-ext-url="${escapeHtml(draft.stageUrl)}" type="button" title="Open Preview">${ICONS.external}</button>` : ''}
-                       <button class="pg-header-icon-btn" data-req-unbind-url="stage" type="button" title="Unlink Staging from this app (live cloud service untouched)">×</button>
-                     </div>
-                   </div>`
-                : ''
-            }
-            ${
-              draft.prodUrl &&
-              draft.stageUrl &&
-              normalizeCloudUrl(draft.prodUrl) === normalizeCloudUrl(draft.stageUrl)
-                ? `<div class="pg-subtitle" style="color:var(--pg-warning);font-size:11px;padding:2px 2px 0;">
-                     Staging and Production currently point to the same URL. Unlink one or pick a separate service below.
-                   </div>`
-                : ''
-            }
-            ${
-              confirmUnbindUrlTarget
-                ? `<div class="pg-confirm-box" style="margin-top:4px;">
-                     <span>Unlink <strong>${confirmUnbindUrlTarget === 'prod' ? 'Production' : 'Staging'}</strong> from this app? Your live cloud service stays completely untouched.</span>
-                     <div class="pg-actions-row">
-                       <button id="btn-confirm-unbind-url" class="pg-btn danger" type="button">Unlink ${confirmUnbindUrlTarget === 'prod' ? 'Production' : 'Staging'}</button>
-                       <button id="btn-cancel-unbind-url" class="pg-btn" type="button">Cancel</button>
-                     </div>
-                   </div>`
-                : ''
-            }
-          </div>
-          <div class="pg-actions-row">
-            <button id="btn-hosting-open-publish" class="pg-btn primary" type="button">Open Publish Menu →</button>
-          </div>
-        </div>`
-          : ''
-      }
+    const wfMap = s.workflows as
+      | { ci?: { file?: string }; stage?: { file?: string }; prod?: { file?: string }; rollback?: { file?: string } }
+      | undefined;
+    const detectedStageWf = String(wfMap?.stage?.file || '').trim();
+    const detectedProdWf = String(wfMap?.prod?.file || '').trim();
+    const detectedRollbackWf = String(wfMap?.rollback?.file || '').trim();
+    const detectedCiWf =
+      String(wfMap?.ci?.file || '').trim() ||
+      (ciStatusCache?.workspace === snapshot?.workspace
+        ? (ciStatusCache?.releaseState?.steps?.target_ci as { workflowFile?: string } | undefined)?.workflowFile || ''
+        : '') || '';
+    const hasExistingDeployWorkflows = Boolean(detectedStageWf && detectedProdWf);
 
-      ${cloudConn.state === 'connected' ? '' : `<div class="pg-subcard">
-        <div class="pg-card-head">
-          <strong style="font-size:12.5px;">Google Cloud</strong>
-          <span class="pg-badge">${draft.gcpProjectId ? 'Link services or Skip' : 'Not connected'}</span>
-        </div>
-        <div class="pg-subtitle" style="margin-top:-2px;">
-          Select your Google account, project, and region, then link Staging/Production services (or Skip).
-        </div>
+    const buildHostingAgnosticPrompt = () => {
+      const base = s.baseBranch || g.defaultBranch || 'main';
+      if (hasExistingDeployWorkflows) {
+        const existingList = [
+          detectedCiWf ? `- **CI:** \`.github/workflows/${detectedCiWf}\`` : null,
+          `- **Staging:** \`.github/workflows/${detectedStageWf}\``,
+          `- **Production:** \`.github/workflows/${detectedProdWf}\``,
+          detectedRollbackWf ? `- **Rollback:** \`.github/workflows/${detectedRollbackWf}\`` : null,
+        ].filter(Boolean);
+        return [
+          `Manage the hosting provider connection in **GitHub** for **${s.projectName}** (default branch \`${base}\`) using the existing deployment workflows:`,
+          '',
+          ...existingList,
+          '',
+          '### What to do (do NOT recreate the workflows from scratch)',
+          '- Inspect the existing `.github/workflows/*.yml` files listed above and list every hosting variable (`vars.*`), secret (`secrets.*`), and GitHub Environment (`staging`, `production`) they reference.',
+          '- Check which values are already configured vs missing/stale on GitHub (via `gh variable list`, `gh secret list`, and `gh api repos/:owner/:repo/environments`). Never print or log secret values.',
+          '- Walk me through configuring or updating the hosting provider connection in **GitHub** (project/app IDs, region, service names, live URLs, WIF/OIDC or deploy token, required reviewers).',
+          detectedRollbackWf
+            ? '- Verify rollback stays independent of CI and Staging locks.'
+            : '- Optionally add `.github/workflows/rollback-production.yml` (`4 · Rollback Production`, always unlocked with a `ROLLBACK-PRODUCTION` confirmation input).',
+          '- Open any workflow or config changes on a new branch as a **Draft PR** (do not push directly to `' + base + '`).',
+        ].join('\n');
+      }
+      return [
+        `Set up GitHub Actions deployment workflows for **${s.projectName}** (default branch \`${base}\`) following PipeGravity's hosting-agnostic 4-workflow standard:`,
+        '',
+        '1. **`.github/workflows/pr-validation.yml`** — display name `1 · Pull Request & Main Checks`',
+        '   - Runs on `pull_request` to `' + base + '` (single heavy CI pass per PR; do not re-run full CI on deploy/promote).',
+        '   - Keep least-privilege `permissions: contents: read` and pinned 40-char action SHAs.',
+        '',
+        '2. **`.github/workflows/deploy-staging.yml`** — display name `2 · Deploy to Staging`',
+        '   - Manual `workflow_dispatch` (or gated post-merge trigger) deploying the exact commit SHA to the **staging** GitHub Environment.',
+        '   - Fails closed unless required checks on the target HEAD SHA passed.',
+        '   - Add a `run-name:` showing target + ref, and include a post-deploy smoke/health check.',
+        '',
+        '3. **`.github/workflows/promote-production.yml`** — display name `3 · Promote to Production`',
+        '   - Manual `workflow_dispatch` requiring an explicit confirmation input (`PROMOTE-PRODUCTION`).',
+        '   - Targets the **production** GitHub Environment; waits for Staging to succeed (never runs while Staging is active or failed).',
+        '   - Promotes the verified Staging artifact/digest whenever supported by the host, with a post-deploy health check.',
+        '',
+        '4. **`.github/workflows/rollback-production.yml`** — display name `4 · Rollback Production`',
+        '   - Manual `workflow_dispatch` requiring an explicit confirmation input (`ROLLBACK-PRODUCTION`).',
+        '   - **Never** lock on CI or Staging runs — emergency rollback must always remain available.',
+        '   - Restores the previous known-good Production revision/deployment and runs a health check.',
+        '',
+        '### Hosting & Secrets Convention',
+        '- Keep **all** hosting config, credentials, and keys in **GitHub** (never in local plugin state):',
+        '  - Repo/Environment **Variables** (`vars.*`) for project/app IDs, regions, service names, and public URLs.',
+        '  - Repo/Environment **Secrets** (`secrets.*`) for API keys, tokens, or DB URLs.',
+        '  - GitHub **Environments** (`staging`, `production`) for protection rules, required reviewers, and live URLs.',
+        '- Detect my hosting provider (Cloud Run, Firebase Hosting/App Hosting, Vercel, Netlify, AWS, Fly, Railway, etc.) from this repo — or ask me which host I use before writing the deploy steps.',
+        '- Open the changes on a new branch as a **Draft PR** (do not push directly to `' + base + '`).',
+      ].join('\n');
+    };
+
+    const wfCheckRow = (label: string, file: string, fallback: string) =>
+      file
+        ? `<span>✓ <strong>${escapeHtml(label)}</strong> <code style="font-size:9.5px;opacity:0.8;">${escapeHtml(file)}</code></span>`
+        : `<span style="opacity:0.65;">○ <strong>${escapeHtml(label)}</strong> <code style="font-size:9.5px;opacity:0.8;">${escapeHtml(fallback)}</code></span>`;
+
+    const hostingAgnosticCardHtml = `<div class="pg-subcard" data-advanced-settings="hosting" data-hosting-agnostic-workflows="1" data-workflows-detected="${hasExistingDeployWorkflows ? '1' : '0'}">
+      <div class="pg-card-head">
+        <strong style="font-size:12.5px;">Advanced Settings</strong>
+        <span class="pg-badge" style="font-size:9.5px;font-weight:500;">Admin</span>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+        <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">${hasExistingDeployWorkflows ? 'Hosting Connection (GitHub Actions)' : 'Deployment Workflows (Any Host)'}</span>
+        <span class="pg-badge ${hasExistingDeployWorkflows ? 'success' : 'warning'}">${hasExistingDeployWorkflows ? 'Workflows Detected' : '4-Workflow Standard'}</span>
+      </div>
+      <div class="pg-subtitle" style="font-size:11px;line-height:1.4;">
         ${
-          false
-            ? `<div>`
-            : `
-          <div style="border-top:1px solid var(--pg-border);padding-top:10px;display:flex;flex-direction:column;gap:8px;">
-            <div class="pg-card-head">
-              <strong style="font-size:12px;">Google Cloud Account for This App</strong>
-              <div class="pg-actions-row" style="gap:4px;">
-                ${
-                  cloudReauthRequired
-                    ? `<span class="pg-badge warning">Re-auth needed</span>`
-                    : draft.gcpAccount && draft.gcpProjectId
-                      ? `<span class="pg-badge success">Isolated ✓</span>`
-                      : draft.gcpAccount
-                        ? `<span class="pg-badge success">Account Saved</span>`
-                        : `<span class="pg-badge">Per-App</span>`
-                }
-                <button id="btn-cloud-refresh-accounts" class="pg-header-icon-btn" ${cloudAccountsLoading ? 'disabled' : ''} type="button" title="Refresh signed-in accounts" aria-label="Refresh signed-in accounts">${ICONS.reload}</button>
-              </div>
-            </div>
-            <div class="pg-subtitle" style="margin-top:-4px;">
-              Applies only to <strong>${escapeHtml(formatDisplayProjectName(s.projectName))}</strong> — never changes your global <code>gcloud</code> defaults.
-            </div>
-            ${
-              !cloudGcloudInstalled
-                ? (() => {
-                    const inst = getCliInstallCommand('gcloud', detectUiPlatform());
-                    return `<div class="pg-subcard" style="background:var(--pg-bg-elevated);padding:7px 10px;gap:4px;">
-                      <div class="pg-subtitle" style="font-size:11px;color:var(--pg-warning);">Google Cloud CLI (<code>gcloud</code>) is not installed on this computer. You can still enter a Project ID &amp; Region manually below.</div>
-                      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-                        <code style="font-size:10.5px;">${escapeHtml(inst.command)}</code>
-                        <button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(inst.url)}">${escapeHtml(inst.label)} ↗</button>
-                      </div>
-                    </div>`;
-                  })()
-                : ''
-            }
-            <div class="pg-field-grid" style="min-width:0;">
-              <label class="pg-field-label" style="min-width:0;">1. Google Account
-                <select id="set-gcp-account" class="pg-input mono" style="width:100%;min-width:0;height:28px;font-size:11.5px;box-sizing:border-box;">
-                  <option value="">${cloudAccountsLoading ? 'Loading signed-in accounts…' : 'Select Google account…'}</option>
-                  ${accountOptions
-                    .map(
-                      (email) =>
-                        `<option value="${escapeHtml(email)}" ${email === draft.gcpAccount ? 'selected' : ''}>${escapeHtml(email)}</option>`,
-                    )
-                    .join('')}
-                </select>
-                <div class="pg-actions-row nowrap" style="margin-top:6px;">
-                  <button id="btn-cloud-login" class="pg-btn ${cloudReauthRequired ? 'primary' : ''}" ${cloudLoginInFlight ? 'disabled' : ''} type="button" title="Add or re-authenticate a Google account">
-                    ${cloudLoginInFlight ? 'Signing in…' : cloudReauthRequired ? 'Re-auth' : '+ Add'}
-                  </button>
-                  ${
-                    !cloudLoginInFlight && draft.gcpAccount
-                      ? `<button id="btn-cloud-req-disconnect" class="pg-btn" type="button" title="Unpin Google Cloud from this app only (keeps your gcloud sign-in)">Unpin</button>
-                         <button id="btn-cloud-req-revoke" class="pg-btn" ${cloudRevokeInFlight ? 'disabled' : ''} type="button" title="Sign this Google account out of gcloud on this computer">Remove</button>`
-                      : ''
-                  }
-                </div>
-              </label>
-              ${
-                confirmDisconnectCloudApp && draft.gcpAccount
-                  ? `<div class="pg-confirm-box">
-                       <span>Disconnect <strong>${escapeHtml(draft.gcpAccount)}</strong> from <strong>${escapeHtml(formatDisplayProjectName(s.projectName))}</strong> only? Keeps your <code>gcloud</code> sign-in active for other apps.</span>
-                       ${
-                         draft.stageUrl || draft.prodUrl
-                           ? `<label style="display:flex;align-items:center;gap:6px;font-size:11px;cursor:pointer;margin-top:2px;">
-                                <input id="chk-disconnect-clear-urls" type="checkbox" ${disconnectAlsoClearUrls ? 'checked' : ''} />
-                                Also clear bound Staging / Production URLs for this app
-                              </label>`
-                           : ''
-                       }
-                       <div class="pg-actions-row">
-                         <button id="btn-cloud-confirm-disconnect" class="pg-btn primary" type="button">Disconnect from App</button>
-                         <button id="btn-cloud-cancel-disconnect" class="pg-btn" type="button">Cancel</button>
-                       </div>
-                     </div>`
-                  : ''
-              }
-              ${
-                cloudLoginInFlight
-                  ? `<div class="pg-subcard" style="background:var(--pg-bg-elevated);padding:8px 10px;gap:6px;">
-                       <div class="pg-subtitle" style="font-size:11.5px;">
-                         ${
-                           cloudLoginAuthUrl
-                             ? 'Need a clean or Incognito browser? Copy the sign-in link and paste it there:'
-                             : 'Waiting for Google sign-in in your browser…'
-                         }
-                       </div>
-                       <div class="pg-actions-row">
-                         ${
-                           cloudLoginAuthUrl
-                             ? `<button id="btn-cloud-copy-auth-url" class="pg-btn primary" type="button">${ICONS.copy} Copy Sign-In Link</button>`
-                             : ''
-                         }
-                         <button id="btn-cloud-cancel-login" class="pg-btn" type="button">Cancel</button>
-                       </div>
-                     </div>`
-                  : ''
-              }
-              ${
-                confirmRevokeCloudAccount && confirmRevokeCloudAccount === draft.gcpAccount
-                  ? `<div class="pg-confirm-box">
-                       <span><strong>Machine-wide sign-out:</strong> Revoke <strong>${escapeHtml(confirmRevokeCloudAccount)}</strong> from <code>gcloud</code> on your entire computer? This affects other apps using it. To unlink only this app, use <strong>Disconnect from App</strong>.</span>
-                       <div class="pg-actions-row">
-                         <button id="btn-cloud-confirm-revoke" class="pg-btn danger" ${cloudRevokeInFlight ? 'disabled' : ''} type="button">${cloudRevokeInFlight ? 'Revoking…' : 'Revoke from Machine'}</button>
-                         <button id="btn-cloud-switch-to-disconnect" class="pg-btn" type="button">Disconnect from App Instead</button>
-                         <button id="btn-cloud-cancel-revoke" class="pg-btn" type="button">Cancel</button>
-                       </div>
-                     </div>`
-                  : ''
-              }
-
-              ${
-                draft.gcpAccount && !cloudReauthRequired
-                  ? `<label class="pg-field-label" style="min-width:0;">2. Cloud Project
-                <select id="set-gcp-project-select" class="pg-input mono" style="width:100%;min-width:0;height:28px;font-size:11.5px;box-sizing:border-box;">
-                  <option value="">${
-                    cloudProjectsLoading
-                      ? 'Loading projects…'
-                      : draft.gcpAccount
-                        ? projectsForAccount.length
-                          ? 'Select GCP project…'
-                          : 'No projects yet — click + New'
-                        : 'Select a Google account first…'
-                  }</option>
-                  ${projectsForAccount
-                    .map(
-                      (p) =>
-                        `<option value="${escapeHtml(p.projectId)}" ${p.projectId === draft.gcpProjectId ? 'selected' : ''}>${escapeHtml(p.projectId)}${p.name && p.name !== p.projectId ? ` — ${escapeHtml(p.name)}` : ''}</option>`,
-                    )
-                    .join('')}
-                  <option value="__manual__" ${showManualProjectInput ? 'selected' : ''}>Enter Project ID manually…</option>
-                </select>
-                <div class="pg-actions-row nowrap" style="margin-top:6px;">
-                  <button id="btn-toggle-create-gcp-project" class="pg-btn" ${!draft.gcpAccount ? 'disabled' : ''} type="button" title="Create a new GCP project under this account">+ New</button>
-                  <button id="btn-cloud-refresh-projects" class="pg-btn" ${!draft.gcpAccount || cloudProjectsLoading ? 'disabled' : ''} type="button" title="Refresh GCP projects">↻ Refresh</button>
-                </div>
-              </label>`
-                  : ''
-              }
-              ${
-                showManualProjectInput
-                  ? `<div class="pg-actions-row" style="gap:6px;">
-                      <input id="set-gcp-project" class="pg-input mono" style="flex:1;" type="text" placeholder="my-gcp-project-id" value="${escapeHtml(draft.gcpProjectId)}" />
-                      <button id="btn-save-cloud-identity" class="pg-btn primary" type="button">Save ID</button>
-                    </div>`
-                  : ''
-              }
-              ${
-                draft.gcpAccount && (hasZeroProjects || showCreateGcpProject)
-                  ? `<div class="pg-subcard" style="background:var(--pg-bg-elevated);padding:8px 10px;margin:2px 0;">
-                      <div class="pg-subtitle" style="margin-bottom:6px;">
-                        ${
-                          hasZeroProjects
-                            ? `No GCP projects exist yet for <strong>${escapeHtml(draft.gcpAccount)}</strong>. Create one here:`
-                            : `Create a new GCP project under <strong>${escapeHtml(draft.gcpAccount)}</strong>:`
-                        }
-                      </div>
-                      <div class="pg-actions-row" style="gap:6px;">
-                        <input id="set-new-gcp-project-id" class="pg-input mono" style="flex:1;" type="text" placeholder="my-app-1234" value="${escapeHtml(newGcpProjectIdDraft)}" />
-                        <button id="btn-create-gcp-project" class="pg-btn primary" ${cloudCreateProjectInFlight ? 'disabled' : ''} type="button">
-                          ${cloudCreateProjectInFlight ? 'Creating…' : 'Create'}
-                        </button>
-                      </div>
-                      <div class="pg-actions-row" style="margin-top:6px;gap:6px;">
-                        ${
-                          allowMsg
-                            ? `<button id="btn-ask-create-gcp-project" class="pg-btn" type="button">${ICONS.sparkles} Ask Agent</button>`
-                            : ''
-                        }
-                        <button id="btn-open-gcp-console" class="pg-btn" type="button">Cloud Console ↗</button>
-                      </div>
-                    </div>`
-                  : ''
-              }
-
-              ${
-                activeProvider === 'cloudrun' && draft.gcpAccount && !cloudReauthRequired && draft.gcpProjectId
-                  ? `<label class="pg-field-label" style="min-width:0;">3. Default Deploy Region
-                       <select id="set-gcp-region-select" class="pg-input mono" style="width:100%;min-width:0;height:28px;font-size:11.5px;box-sizing:border-box;">
-                         <option value="">All regions (choose default deploy region)…</option>
-                         ${COMMON_GCP_REGIONS.map(
-                           (r) => `<option value="${r}" ${r === draft.gcpRegion ? 'selected' : ''}>${r}</option>`,
-                         ).join('')}
-                         <option value="__custom__" ${showCustomRegionInput ? 'selected' : ''}>Custom region…</option>
-                       </select>
-                     </label>
-                     ${
-                       showCustomRegionInput
-                         ? `<div class="pg-actions-row" style="gap:6px;">
-                              <input id="set-gcp-region" class="pg-input mono" style="flex:1;" type="text" placeholder="e.g. us-central1, europe-west1" value="${escapeHtml(draft.gcpRegion)}" />
-                              <button id="btn-save-cloud-region" class="pg-btn primary" type="button">Save Region</button>
-                            </div>`
-                         : ''
-                     }`
-                  : ''
-              }
-            </div>
-            ${
-              cloudAuthError
-                ? `<div class="pg-subtitle" style="color:var(--pg-danger);">${escapeHtml(cloudAuthError)}</div>`
-                : ''
-            }
-            <div class="pg-actions-row" style="padding-top:2px;">
-              ${
-                activeProvider === 'firebase'
-                  ? `<button id="btn-setup-firebase" class="pg-btn ${hasBoundSlot ? '' : 'primary'}" style="flex:1;" type="button">${ICONS.sparkles} ${hasBoundSlot ? 'Manage / Add Hosting Site in Chat' : 'Set Up Firebase Hosting in Chat'}</button>`
-                  : `<button id="btn-setup-cloudrun" class="pg-btn ${hasBoundSlot ? '' : 'primary'}" style="flex:1;" type="button">${ICONS.sparkles} ${hasBoundSlot ? 'Manage / Add Another Service in Chat' : 'Set Up Google Cloud Run in Chat'}</button>`
-              }
-            </div>
-            ${
-              draft.gcpAccount && draft.gcpProjectId
-                ? `
-              <div style="border-top:1px solid var(--pg-border);padding-top:10px;margin-top:2px;display:flex;flex-direction:column;gap:8px;">
-                <div class="pg-card-head">
-                  <strong style="font-size:12px;">${activeProvider === 'firebase' ? 'Existing Firebase Hosting Sites' : 'Existing Cloud Resources'}</strong>
-                  <div class="pg-actions-row" style="gap:6px;">
-                    ${
-                      isResourcesLoading
-                        ? `<span class="pg-badge">Scanning…</span>`
-                        : cloudReauthRequired
-                          ? `<span class="pg-badge warning">Re-auth needed</span>`
-                          : discoveredResources
-                            ? `<span class="pg-badge ${scopedDiscoveredCount > 0 ? 'success' : ''}">${scopedDiscoveredCount} found</span>`
-                            : ''
-                    }
-                    <button id="btn-cloud-refresh-resources" class="pg-btn" ${isResourcesLoading ? 'disabled' : ''} type="button" title="Refresh Cloud Run &amp; Cloud SQL resources">↻</button>
-                    ${
-                      draft.gcpProjectId
-                        ? `<button id="btn-cloud-skip-service-link" class="pg-btn" type="button" title="Finish connecting without linking a service yet">Skip</button>`
-                        : ''
-                    }
-                  </div>
-                </div>
-                ${
-                  Array.isArray(snapshot.cloudConflicts) && snapshot.cloudConflicts.length > 0
-                    ? `<div class="pg-diag-banner" role="alert">
-                         <div style="font-size:11.5px;font-weight:600;color:var(--pg-danger);">${ICONS.alert} Resource Conflict Across Workspaces</div>
-                         ${snapshot.cloudConflicts
-                           .slice(0, 3)
-                           .map(
-                             (c) =>
-                               `<div class="pg-subtitle" style="font-size:11px;"><code>${escapeHtml(c.resource)}</code> is already linked to <strong>${escapeHtml(c.otherProjectName)}</strong> — linking or deploying here could overwrite another app!</div>`,
-                           )
-                           .join('')}
-                       </div>`
-                    : ''
-                }
-                ${
-                  s.ecosystem.cloud.dataTargets?.projectId &&
-                  draft.gcpProjectId &&
-                  s.ecosystem.cloud.dataTargets.projectId !== draft.gcpProjectId
-                    ? `<div class="pg-pub-health-strip" style="font-size:11px;">
-                         <span>ℹ App config (${escapeHtml(s.ecosystem.cloud.dataTargets.sources.join(', ') || 'config')}) points database/auth to <code>${escapeHtml(s.ecosystem.cloud.dataTargets.projectId)}</code>${s.ecosystem.cloud.dataTargets.databaseId ? ` (DB: <code>${escapeHtml(s.ecosystem.cloud.dataTargets.databaseId)}</code>)` : ''}, while compute uses <code>${escapeHtml(draft.gcpProjectId)}</code>.</span>
-                       </div>`
-                    : ''
-                }
-                ${
-                  activeProvider === 'cloudrun' &&
-                  discoveredResources &&
-                  draft.gcpRegion &&
-                  (otherRegionCount > 0 || showAllCloudRegions)
-                    ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;margin-top:-4px;">
-                         <span class="pg-subtitle" style="font-size:11px;">
-                           ${
-                             showAllCloudRegions
-                               ? `Showing all regions (${allCloudRunCount})`
-                               : `Filtered to <code>${escapeHtml(draft.gcpRegion)}</code> · ${otherRegionCount} in other region${otherRegionCount === 1 ? '' : 's'}`
-                           }
-                         </span>
-                         <button id="btn-cloud-toggle-all-regions" class="pg-pub-link-btn" style="font-size:11px;" type="button">
-                           ${showAllCloudRegions ? `Filter to ${escapeHtml(draft.gcpRegion)}` : 'Show all'}
-                         </button>
-                       </div>`
-                    : ''
-                }
-                ${
-                  isResourcesLoading
-                    ? `<div class="pg-subtitle">${activeProvider === 'firebase' ? `Scanning Firebase Hosting sites in <code>${escapeHtml(draft.gcpProjectId)}</code>…` : `Scanning Cloud Run services, jobs &amp; Cloud SQL in <code>${escapeHtml(draft.gcpProjectId)}</code>…`}</div>`
-                    : cloudReauthRequired
-                      ? `<div class="pg-subcard" style="background:var(--pg-bg-elevated);padding:8px 10px;gap:6px;">
-                           <div class="pg-subtitle" style="color:var(--pg-warning);">Session expired for <strong>${escapeHtml(draft.gcpAccount)}</strong>. Re-authenticate to load existing resources.</div>
-                           <div class="pg-actions-row">
-                             <button id="btn-cloud-resources-reauth" class="pg-btn primary" type="button">Re-auth Google Account</button>
-                           </div>
-                         </div>`
-                      : cloudResourcesError
-                        ? `<div class="pg-subtitle" style="color:var(--pg-danger);">${escapeHtml(cloudResourcesError)}</div>`
-                        : discoveredResources && scopedDiscoveredCount === 0
-                          ? `<div class="pg-subtitle">${activeProvider === 'firebase' ? `No Firebase Hosting sites found in <code>${escapeHtml(draft.gcpProjectId)}</code> yet.` : otherRegionCount > 0 ? `No resources in <code>${escapeHtml(draft.gcpRegion)}</code> (${otherRegionCount} available in other regions).` : `No deployed Cloud Run services, jobs, or Cloud SQL instances found in <code>${escapeHtml(draft.gcpProjectId)}</code> yet.`}</div>`
-                          : discoveredResources
-                            ? `
-                              ${
-                                activeProvider === 'cloudrun' && visibleServices.length > 0
-                                  ? (() => {
-                                      const suggested = suggestStageAndProdServices(visibleServices);
-                                      const pairHtml =
-                                        suggested.hasSuggestion && suggested.stage && suggested.prod
-                                          ? `<div class="pg-pub-health-strip" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;font-size:11px;">
-                                               <span>Suggested: <strong class="mono">${escapeHtml(suggested.stage.name || '')}</strong> (Stage) · <strong class="mono">${escapeHtml(suggested.prod.name || '')}</strong> (Prod)</span>
-                                               <button id="btn-link-suggested-pair" class="pg-btn primary" type="button" data-sug-stage="${escapeHtml(suggested.stage.name || '')}" data-sug-stage-url="${escapeHtml(suggested.stage.url || '')}" data-sug-prod="${escapeHtml(suggested.prod.name || '')}" data-sug-prod-url="${escapeHtml(suggested.prod.url || '')}" style="height:24px;padding:0 8px;font-size:10.5px;flex-shrink:0;">Link Both</button>
-                                             </div>`
-                                          : '';
-                                      return `<div style="display:flex;flex-direction:column;gap:6px;">
-                                       ${pairHtml}
-                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud Run Services (${visibleServices.length})</div>
-                                       ${visibleServices
-                                         .map((svc) => {
-                                           const serviceUrls = Array.from(
-                                             new Set(
-                                               [
-                                                 ...svc.customDomains.map(normalizeCloudUrl),
-                                                 normalizeCloudUrl(svc.url),
-                                               ].filter(Boolean),
-                                             ),
-                                           );
-                                           const primaryUrl = serviceUrls[0] || '';
-                                           const normStage = normalizeCloudUrl(draft.stageUrl);
-                                           const normProd = normalizeCloudUrl(draft.prodUrl);
-                                           const isStage = Boolean(
-                                             (draft.stageService && draft.stageService === svc.name) ||
-                                               (normStage && serviceUrls.includes(normStage)),
-                                           );
-                                           const isProd = Boolean(
-                                             (draft.prodService && draft.prodService === svc.name) ||
-                                               (normProd && serviceUrls.includes(normProd)),
-                                           );
-                                           const openUrl =
-                                             (isProd && normProd) ||
-                                             (isStage && normStage) ||
-                                             primaryUrl;
-                                           return `<div class="pg-pub-url-row" style="flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px;">
-                                             <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;">
-                                               <div style="min-width:0;flex:1;">
-                                                 <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;" title="${escapeHtml(svc.name)}">${escapeHtml(svc.name)}</strong>
-                                                 ${
-                                                   primaryUrl
-                                                     ? `<div class="pg-subtitle mono" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(serviceUrls.join(' · '))}">${escapeHtml(formatDisplayHost(primaryUrl))}${svc.customDomains.length > 1 ? ` (+${svc.customDomains.length - 1})` : ''}</div>`
-                                                     : ''
-                                                 }
-                                               </div>
-                                               ${svc.region ? `<span class="pg-badge" style="flex-shrink:0;">${escapeHtml(svc.region)}</span>` : ''}
-                                             </div>
-                                             ${
-                                               primaryUrl
-                                                 ? `<div class="pg-actions-row" style="gap:5px;flex-wrap:wrap;">
-                                                      <button class="pg-btn ${isStage ? 'primary' : ''}" data-bind-cloud-target="stage" data-bind-cloud-url="${escapeHtml(primaryUrl)}" data-bind-cloud-service="${escapeHtml(svc.name)}" data-bind-cloud-region="${escapeHtml(svc.region)}" data-bind-cloud-is-bound="${isStage ? '1' : '0'}" data-bind-cloud-opposite-bound="${isProd ? '1' : '0'}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isStage ? 'Click to unlink Staging (live service untouched)' : 'Link as Staging'}">${isStage ? 'Staging ✓' : 'Use as Staging'}</button>
-                                                      <button class="pg-btn ${isProd ? 'primary' : ''}" data-bind-cloud-target="prod" data-bind-cloud-url="${escapeHtml(primaryUrl)}" data-bind-cloud-service="${escapeHtml(svc.name)}" data-bind-cloud-region="${escapeHtml(svc.region)}" data-bind-cloud-is-bound="${isProd ? '1' : '0'}" data-bind-cloud-opposite-bound="${isStage ? '1' : '0'}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isProd ? 'Click to unlink Production (live service untouched)' : 'Link as Production'}">${isProd ? 'Production ✓' : 'Use as Production'}</button>
-                                                      <button class="pg-btn" data-ext-url="${escapeHtml(openUrl)}" type="button" title="Open live URL">Open ↗</button>
-                                                    </div>`
-                                                 : ''
-                                             }
-                                           </div>`;
-                                         })
-                                         .join('')}
-                                     </div>`;
-                                    })()
-                                  : ''
-                              }
-                              ${
-                                activeProvider === 'firebase' && discoveredResources.hostingSites.length > 0
-                                  ? `<div style="display:flex;flex-direction:column;gap:6px;">
-                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Firebase Hosting Sites (${discoveredResources.hostingSites.length})</div>
-                                       ${discoveredResources.hostingSites
-                                         .map((site) => {
-                                           const siteUrl = normalizeCloudUrl(site.url);
-                                           const isStage = Boolean(
-                                             siteUrl && normalizeCloudUrl(draft.stageUrl) === siteUrl,
-                                           );
-                                           const isProd = Boolean(
-                                             siteUrl && normalizeCloudUrl(draft.prodUrl) === siteUrl,
-                                           );
-                                           return `<div class="pg-pub-url-row" style="flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px;">
-                                             <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;">
-                                               <div style="min-width:0;flex:1;">
-                                                 <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;">${escapeHtml(site.siteId)}</strong>
-                                                 <div class="pg-subtitle mono" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(siteUrl)}">${escapeHtml(formatDisplayHost(siteUrl))}</div>
-                                               </div>
-                                               <span class="pg-badge" style="flex-shrink:0;">Hosting</span>
-                                             </div>
-                                             <div class="pg-actions-row" style="gap:5px;flex-wrap:wrap;">
-                                               <button class="pg-btn ${isStage ? 'primary' : ''}" data-bind-cloud-target="stage" data-bind-cloud-url="${escapeHtml(siteUrl)}" data-bind-cloud-service="" data-bind-cloud-region="" data-bind-cloud-is-bound="${isStage ? '1' : '0'}" data-bind-cloud-opposite-bound="${isProd ? '1' : '0'}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isStage ? 'Click to unlink Staging (live site untouched)' : 'Link as Staging'}">${isStage ? 'Staging ✓' : 'Use as Staging'}</button>
-                                               <button class="pg-btn ${isProd ? 'primary' : ''}" data-bind-cloud-target="prod" data-bind-cloud-url="${escapeHtml(siteUrl)}" data-bind-cloud-service="" data-bind-cloud-region="" data-bind-cloud-is-bound="${isProd ? '1' : '0'}" data-bind-cloud-opposite-bound="${isStage ? '1' : '0'}" ${cloudResourceBindingInFlight ? 'disabled' : ''} type="button" title="${isProd ? 'Click to unlink Production (live site untouched)' : 'Link as Production'}">${isProd ? 'Production ✓' : 'Use as Production'}</button>
-                                               <button class="pg-btn" data-ext-url="${escapeHtml(siteUrl)}" type="button" title="Open live URL">Open ↗</button>
-                                             </div>
-                                           </div>`;
-                                         })
-                                         .join('')}
-                                     </div>`
-                                  : ''
-                              }
-                              ${
-                                  activeProvider === 'cloudrun' && visibleJobs.length > 0
-                                    ? (() => {
-                                        const linkedJobsSet = new Set(s.cloud?.linkedJobs || []);
-                                        return `<div style="display:flex;flex-direction:column;gap:4px;">
-                                         <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud Run Jobs (${visibleJobs.length})</div>
-                                         ${visibleJobs
-                                           .map((job) => {
-                                             const isLinked = linkedJobsSet.has(job.name);
-                                             return `<div class="pg-pub-url-row" style="padding:6px 10px;">
-                                               <div style="min-width:0;flex:1;">
-                                                 <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;">${escapeHtml(job.name)}</strong>
-                                                 <div class="pg-subtitle" style="font-size:10.5px;">${escapeHtml(job.region || 'managed')}${job.latestExecution ? ` · ${escapeHtml(job.latestExecution)}` : ''}</div>
-                                               </div>
-                                               <div class="pg-actions-row" style="gap:5px;flex-shrink:0;">
-                                                 <button class="pg-btn ${isLinked ? 'primary' : ''}" data-toggle-linked-kind="linkedJobs" data-toggle-linked-id="${escapeHtml(job.name)}" type="button" style="height:24px;padding:0 8px;font-size:10.5px;">${isLinked ? 'Linked ✓' : 'Link'}</button>
-                                                 <span class="pg-badge ${/SUCCEED|READY/i.test(job.status) ? 'success' : ''}">${escapeHtml(job.status)}</span>
-                                               </div>
-                                             </div>`;
-                                           })
-                                           .join('')}
-                                       </div>`;
-                                      })()
-                                    : ''
-                                }
-                                ${
-                                  activeProvider === 'cloudrun' &&
-                                  ((discoveredResources.firestoreDatabases?.length || 0) > 0 ||
-                                    (discoveredResources.sqlDatabases?.length || 0) > 0)
-                                    ? (() => {
-                                        const linkedDbSet = new Set(s.cloud?.linkedDatabases || []);
-                                        const allDbs = [
-                                          ...(discoveredResources.firestoreDatabases || []).map((db) => ({
-                                            id: db.id,
-                                            label: `Firestore · ${db.name}`,
-                                            meta: [db.location, db.type].filter(Boolean).join(' · '),
-                                          })),
-                                          ...(discoveredResources.sqlDatabases || []).map((db) => ({
-                                            id: db.id,
-                                            label: `SQL · ${db.instance}/${db.name}`,
-                                            meta: db.charset || 'Cloud SQL',
-                                          })),
-                                        ];
-                                        const appDbs = allDbs.filter((d) => linkedDbSet.has(d.id));
-                                        const otherDbs = allDbs.filter((d) => !linkedDbSet.has(d.id));
-                                        const renderDbRow = (d: { id: string; label: string; meta: string }, isLinked: boolean) =>
-                                          `<div class="pg-pub-url-row" style="padding:6px 10px;">
-                                             <div style="min-width:0;flex:1;">
-                                               <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;">${escapeHtml(d.label)}</strong>
-                                               <div class="pg-subtitle" style="font-size:10.5px;">${escapeHtml(d.meta)}</div>
-                                             </div>
-                                             <button class="pg-btn ${isLinked ? 'primary' : ''}" data-toggle-linked-kind="linkedDatabases" data-toggle-linked-id="${escapeHtml(d.id)}" type="button" style="height:24px;padding:0 8px;font-size:10.5px;flex-shrink:0;">${isLinked ? 'Linked ✓' : 'Link'}</button>
-                                           </div>`;
-                                        return `<div style="display:flex;flex-direction:column;gap:5px;">
-                                          <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Databases (${allDbs.length})</div>
-                                          ${appDbs.map((d) => renderDbRow(d, true)).join('')}
-                                          ${
-                                            appDbs.length > 0 && otherDbs.length > 0
-                                              ? `<details class="pg-details" style="padding:5px 8px;">
-                                                   <summary style="font-size:11px;color:var(--pg-text-secondary);">Other Databases in ${escapeHtml(draft.gcpProjectId)} (${otherDbs.length})</summary>
-                                                   <div style="display:flex;flex-direction:column;gap:4px;margin-top:6px;">
-                                                     ${otherDbs.map((d) => renderDbRow(d, false)).join('')}
-                                                   </div>
-                                                 </details>`
-                                              : otherDbs.map((d) => renderDbRow(d, false)).join('')
-                                          }
-                                        </div>`;
-                                      })()
-                                    : ''
-                                }
-                              ${
-                                activeProvider === 'cloudrun' && visibleSqlInstances.length > 0
-                                  ? `<div style="display:flex;flex-direction:column;gap:4px;">
-                                       <div class="pg-subtitle" style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.04em;">Cloud SQL Instances (${visibleSqlInstances.length})</div>
-                                       ${visibleSqlInstances
-                                         .map(
-                                           (sql) => `<div class="pg-pub-url-row" style="padding:6px 10px;">
-                                             <div style="min-width:0;flex:1;">
-                                               <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;">${escapeHtml(sql.name)}</strong>
-                                               <div class="pg-subtitle" style="font-size:10.5px;">${escapeHtml([sql.databaseVersion, sql.region].filter(Boolean).join(' · '))}</div>
-                                             </div>
-                                             <span class="pg-badge ${sql.state === 'RUNNABLE' ? 'success' : ''}" style="flex-shrink:0;">${escapeHtml(sql.state)}</span>
-                                           </div>`,
-                                         )
-                                         .join('')}
-                                     </div>`
-                                  : ''
-                              }
-                            `
-                            : ''
-                }
-                ${
-                  pendingCloudBind
-                    ? `<div class="pg-confirm-box">
-                         ${
-                           pendingCloudBind.reason === 'duplicate'
-                             ? `<span><strong>${escapeHtml(pendingCloudBind.serviceName || formatDisplayHost(pendingCloudBind.url))}</strong> is already linked as <strong>${pendingCloudBind.target === 'prod' ? 'Staging' : 'Production'}</strong>. Move it to <strong>${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</strong> (recommended), or use it for both?</span>
-                                <div class="pg-actions-row">
-                                  <button id="btn-cloud-bind-move" class="pg-btn primary" type="button">Move to ${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</button>
-                                  <button id="btn-cloud-bind-both" class="pg-btn" type="button">Use for Both</button>
-                                  <button id="btn-cloud-bind-cancel" class="pg-btn" type="button">Cancel</button>
-                                </div>`
-                             : pendingCloudBind.serviceName
-                               ? `<span><strong>${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</strong> currently uses <code>${escapeHtml(formatDisplayHost(pendingCloudBind.existingUrl))}</code>. Link <code>${escapeHtml(pendingCloudBind.serviceName)}</code> while keeping that custom domain, or replace the URL?</span>
-                                  <div class="pg-actions-row" style="flex-wrap:wrap;">
-                                    <button id="btn-cloud-bind-keep-url" class="pg-btn primary" type="button">Link service &amp; keep ${escapeHtml(formatDisplayHost(pendingCloudBind.existingUrl))}</button>
-                                    <button id="btn-cloud-bind-confirm" class="pg-btn" type="button">Replace URL with ${escapeHtml(formatDisplayHost(pendingCloudBind.url))}</button>
-                                    <button id="btn-cloud-bind-cancel" class="pg-btn" type="button">Cancel</button>
-                                  </div>`
-                               : `<span>Replace current <strong>${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</strong> (<code>${escapeHtml(formatDisplayHost(pendingCloudBind.existingUrl))}</code>) with <code>${escapeHtml(formatDisplayHost(pendingCloudBind.url))}</code>?</span>
-                                  <div class="pg-actions-row">
-                                    <button id="btn-cloud-bind-confirm" class="pg-btn ${pendingCloudBind.target === 'prod' ? 'danger' : 'primary'}" type="button">Replace ${pendingCloudBind.target === 'prod' ? 'Production' : 'Staging'}</button>
-                                    <button id="btn-cloud-bind-cancel" class="pg-btn" type="button">Cancel</button>
-                                  </div>`
-                         }
-                       </div>`
-                    : ''
-                }
-                ${
-                  Array.isArray(snapshot.cloudConflicts) && snapshot.cloudConflicts.length > 0
-                    ? `<div class="pg-diag-banner" role="alert">
-                         <div style="font-size:11.5px;font-weight:600;color:var(--pg-danger);">${ICONS.alert} Resource Conflict Across Workspaces</div>
-                         ${snapshot.cloudConflicts
-                           .slice(0, 3)
-                           .map(
-                             (c) =>
-                               `<div class="pg-subtitle" style="font-size:11px;"><code>${escapeHtml(c.resource)}</code> is already linked to <strong>${escapeHtml(c.otherProjectName)}</strong> — linking or deploying here could overwrite another app!</div>`,
-                           )
-                           .join('')}
-                       </div>`
-                    : ''
-                }
-                ${
-                  s.ecosystem.cloud.dataTargets?.projectId &&
-                  draft.gcpProjectId &&
-                  s.ecosystem.cloud.dataTargets.projectId !== draft.gcpProjectId
-                    ? `<div class="pg-pub-health-strip" style="font-size:11px;">
-                         <span>ℹ App config (${escapeHtml(s.ecosystem.cloud.dataTargets.sources.join(', ') || 'config')}) points database/auth to <code>${escapeHtml(s.ecosystem.cloud.dataTargets.projectId)}</code>${s.ecosystem.cloud.dataTargets.databaseId ? ` (DB: <code>${escapeHtml(s.ecosystem.cloud.dataTargets.databaseId)}</code>)` : ''}, while compute uses <code>${escapeHtml(draft.gcpProjectId)}</code>.</span>
-                       </div>`
-                    : ''
-                }
-                ${
-                  activeProvider === 'cloudrun' &&
-                  discoveredResources &&
-                  discoveredResources.warnings.length > 0
-                    ? `<details class="pg-details" style="margin-top:0;">
-                         <summary style="font-size:11px;">Discovery notes (${discoveredResources.warnings.length})</summary>
-                         <div class="pg-subtitle" style="margin-top:4px;font-size:10.5px;display:flex;flex-direction:column;gap:2px;">
-                           ${discoveredResources.warnings.map((w) => `<div>• ${escapeHtml(w)}</div>`).join('')}
-                         </div>
-                       </details>`
-                    : ''
-                }
-              </div>`
-                : ''
-            }
-          </div>`
+          hasExistingDeployWorkflows
+            ? 'Deployment workflows already exist in this repo. Audit and manage your hosting provider connection, variables (<code>vars.*</code>), secrets (<code>secrets.*</code>), and Environments directly in GitHub:'
+            : "Works with Cloud Run, Firebase, Vercel, Netlify, AWS, Fly, or any host. Store deploy settings &amp; keys in GitHub (<code>vars.*</code> / <code>secrets.*</code> / Environments) and generate the 4 ordered workflows matching PipeGravity's proven pipeline:"
         }
-      </div>`}
+      </div>
+      <div style="display:flex;flex-direction:column;gap:3px;font-size:10.5px;color:var(--pg-text-secondary);padding:6px 8px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);">
+        ${wfCheckRow('1 · Pull Request & Main Checks', detectedCiWf, 'pr-validation.yml')}
+        ${wfCheckRow('2 · Deploy to Staging', detectedStageWf, 'deploy-staging.yml')}
+        ${wfCheckRow('3 · Promote to Production', detectedProdWf, 'promote-production.yml')}
+        ${wfCheckRow('4 · Rollback Production', detectedRollbackWf, 'rollback-production.yml')}
+      </div>
+      <div class="pg-actions-row">
+        ${allowMsg ? `<button id="btn-send-agnostic-wf-prompt" class="pg-btn primary" type="button">${ICONS.sparkles} ${hasExistingDeployWorkflows ? 'Manage Hosting Connection in Chat' : 'Build Workflows in Chat'}</button>` : ''}
+        <button id="btn-copy-agnostic-wf-prompt" class="pg-btn" type="button">Copy Prompt</button>
+      </div>
+    </div>`;
+
+    const envBaseUrl = (() => {
+      const m = String(g.remoteUrl || '').match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
+      return m ? `https://github.com/${m[1]}/${m[2]}/settings/environments` : '';
+    })();
+    const stageLiveUrl = String(draft.stageUrl || s.stageUrl || '').trim();
+    const prodLiveUrl = String(draft.prodUrl || s.prodUrl || '').trim();
+    const environmentsReadOnlyCardHtml = `<div class="pg-subcard" data-hosting-environments-readonly="1">
+      <div class="pg-card-head">
+        <strong style="font-size:12.5px;">Environments &amp; Live URLs</strong>
+        <span class="pg-badge success">Read-Only</span>
+      </div>
+      <div class="pg-subtitle" style="font-size:11px;line-height:1.4;">
+        All hosting credentials, variables (<code>vars.*</code>), secrets (<code>secrets.*</code>), and deployment approvals live exclusively in GitHub.
+      </div>
+      <div class="pg-actions-row" style="flex-wrap:wrap;">
+        ${stageLiveUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(stageLiveUrl)}" type="button">Staging ↗</button>` : ''}
+        ${prodLiveUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(prodLiveUrl)}" type="button">Production ↗</button>` : ''}
+        ${envBaseUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(envBaseUrl)}" type="button">GitHub Environments ↗</button>` : ''}
+        ${!stageLiveUrl && !prodLiveUrl && !envBaseUrl ? `<span class="pg-subtitle" style="font-size:10.5px;">Connect a GitHub repository in <strong>Git</strong> to view environment links.</span>` : ''}
+      </div>
+    </div>`;
+
+    body.innerHTML = `
+      ${environmentsReadOnlyCardHtml}
+      ${hostingAgnosticCardHtml}
     `;
 
+    // Legacy cloud helpers remain off-screen until v0.9.0 removes cloud-integrations.mjs
+    void [
+      suggestStageAndProdServices,
+      confirmDisconnectCloudApp,
+      cloudGcloudInstalled,
+      cloudServiceTraces,
+      renderWifLinkCard,
+      isResourcesLoading,
+      otherRegionCount,
+      scopedDiscoveredCount,
+      hasBoundSlot,
+      accountOptions,
+      showManualProjectInput,
+      showCustomRegionInput,
+      showGcloudIgnoreHint,
+    ];
+
+    body.querySelector('#btn-send-agnostic-wf-prompt')?.addEventListener('click', () => {
+      void sendPromptToAgent(
+        buildHostingAgnosticPrompt(),
+        hasExistingDeployWorkflows
+          ? 'Asked Antigravity to audit and manage the GitHub hosting connection…'
+          : 'Asked Antigravity to scaffold the 4 hosting-agnostic deployment workflows…',
+      );
+    });
+    body.querySelector('#btn-copy-agnostic-wf-prompt')?.addEventListener('click', async () => {
+      const text = buildHostingAgnosticPrompt();
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(
+          hasExistingDeployWorkflows
+            ? 'Copied hosting connection management prompt.'
+            : 'Copied hosting-agnostic 4-workflow prompt.',
+        );
+      } catch {
+        showToast(
+          hasExistingDeployWorkflows
+            ? 'Could not copy automatically — use "Manage Hosting Connection in Chat".'
+            : 'Could not copy automatically — use "Build Workflows in Chat".',
+        );
+      }
+    });
+    body.querySelectorAll('[data-ext-url]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const u = btn.getAttribute('data-ext-url') || '';
+        if (u) void openUrlOrPane(u);
+      });
+    });
     body.querySelectorAll('[data-hosting-provider]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextProv = (btn as HTMLElement).dataset.hostingProvider as

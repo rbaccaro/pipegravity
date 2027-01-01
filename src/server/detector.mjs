@@ -1888,8 +1888,23 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
     'rollback-prod.yml',
     'rollback.yml',
   ]);
+  const autoCiWorkflow = (() => {
+    const candidates = ['pr-validation.yml', 'ci.yml', 'checks.yml', 'main.yml'];
+    for (const file of candidates) {
+      if (fs.existsSync(path.join(workspaceDir, '.github', 'workflows', file))) {
+        return { file, ref: baseBranch };
+      }
+    }
+    return null;
+  })();
 
   const resolvedWorkflows = {
+    ci: mergedOverrides.workflows?.ci?.file
+      ? {
+          file: String(mergedOverrides.workflows.ci.file).trim(),
+          ref: String(mergedOverrides.workflows.ci.ref || baseBranch).trim(),
+        }
+      : autoCiWorkflow,
     stage: mergedOverrides.workflows?.stage?.file
       ? {
           file: String(mergedOverrides.workflows.stage.file).trim(),
