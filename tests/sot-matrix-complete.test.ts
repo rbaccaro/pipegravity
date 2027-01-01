@@ -1,5 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import {
+  buildDefaultCodeownersContent,
+  buildDefaultProtectMainRuleset,
+  buildDefaultRepoMergeSettingsPayload,
+} from '../src/server/ci-strategy.mjs';
+import { detectWorkspaceStack } from '../src/server/detector.mjs';
+import { buildPipegravityFourWorkflowPlan } from '../src/server/gcloud-deploy.mjs';
 import {
   buildWorkflowFixInChatPrompt,
   detectProdWifUpgradeOpportunity,
@@ -11,9 +21,13 @@ import {
   classifyDeployWorkflowRun,
   computeReleasePipelineState,
   didTargetJobSucceed,
+  evaluateHeadCiReadiness,
   formatDeployRunHeaderLabel,
   getStepNextStepHint,
+  isDeployWorkflowRef,
+  isRequiredCheckWorkflowRef,
   resolveLastSuccessfulTargetRun,
+  stripWorkflowOrderPrefix,
 } from '../src/server/release-state-machine.mjs';
 
 const SHA_1 = '1111111111111111111111111111111111111111';
@@ -461,5 +475,195 @@ describe('Single-SOT release state machine matrix', () => {
     expect(prompt).toContain('show the exact diff before pushing');
     expect(prompt).toContain('re-run only failed jobs');
     expect(prompt).toContain('or Production');
+  });
+
+  it('auto-detects separate 4-file workflow layout AND legacy deploy.yml fallback in any repo', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-wf-detect-'));
+    const tmpLegacy = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-wf-legacy-'));
+    try {
+      const wfDir = path.join(tmp, '.github', 'workflows');
+      fs.mkdirSync(wfDir, { recursive: true });
+      fs.writeFileSync(path.join(wfDir, 'deploy-staging.yml'), 'name: Deploy to Staging\non:\n  workflow_dispatch:\n', 'utf8');
+      fs.writeFileSync(path.join(wfDir, 'promote-production.yml'), 'name: Promote to Production\non:\n  workflow_dispatch:\n', 'utf8');
+      fs.writeFileSync(path.join(wfDir, 'rollback-production.yml'), 'name: Rollback Production\non:\n  workflow_dispatch:\n', 'utf8');
+      const stack = detectWorkspaceStack(tmp, {});
+      expect(stack.workflows?.stage?.file).toBe('deploy-staging.yml');
+      expect(stack.workflows?.prod?.file).toBe('promote-production.yml');
+      expect(stack.workflows?.prod?.requireConfirm).toBe(true);
+      expect(stack.workflows?.rollback?.file).toBe('rollback-production.yml');
+      expect(stack.workflows?.rollback?.requireConfirm).toBe(true);
+
+      const legacyDir = path.join(tmpLegacy, '.github', 'workflows');
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(legacyDir, 'deploy.yml'),
+        'name: Deploy\non:\n  workflow_dispatch:\n    inputs:\n      target:\n        options:\n          - staging\n          - promote-production\n',
+        'utf8',
+      );
+      const legacy = detectWorkspaceStack(tmpLegacy, {});
+      expect(legacy.workflows?.stage?.file).toBe('deploy.yml');
+      expect(legacy.workflows?.stage?.inputs?.target).toBe('staging');
+      expect(legacy.workflows?.prod?.file).toBe('deploy.yml');
+      expect(legacy.workflows?.prod?.inputs?.target).toBe('promote-production');
+      expect(legacy.workflows?.rollback).toBeNull();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+      fs.rmSync(tmpLegacy, { recursive: true, force: true });
+    }
+  });
+
+  it('generates the ordered 4-workflow plan with checkout before WIF auth, pinned SHAs, and confirmation gates', () => {
+    const plan = buildPipegravityFourWorkflowPlan({
+      baseBranch: 'main',
+      stageService: 'web-stage',
+      prodService: 'web-prod',
+      healthPath: '/api/health',
+      prYaml: 'name: 1 · Pull Request & Main Checks\non:\n  pull_request:\n',
+    });
+    expect(plan.ok).toBe(true);
+    expect(plan.files.map((f) => f.path)).toEqual([
+      '.github/workflows/pr-validation.yml',
+      '.github/workflows/deploy-staging.yml',
+      '.github/workflows/promote-production.yml',
+      '.github/workflows/rollback-production.yml',
+    ]);
+    const [, stageFile, prodFile, rollbackFile] = plan.files;
+    expect(stageFile.yaml).toContain('name: 2 · Deploy to Staging');
+    expect(stageFile.yaml).toContain('run-name:');
+    expect(stageFile.yaml.indexOf('actions/checkout@')).toBeLessThan(stageFile.yaml.indexOf('google-github-actions/auth@'));
+    expect(prodFile.yaml).toContain('name: 3 · Promote to Production');
+    expect(prodFile.yaml).toContain('PROMOTE-PRODUCTION');
+    expect(prodFile.yaml.indexOf('actions/checkout@')).toBeLessThan(prodFile.yaml.indexOf('google-github-actions/auth@'));
+    expect(rollbackFile.yaml).toContain('name: 4 · Rollback Production');
+    expect(rollbackFile.yaml).toContain('ROLLBACK-PRODUCTION');
+    expect(rollbackFile.yaml.indexOf('actions/checkout@')).toBeLessThan(rollbackFile.yaml.indexOf('google-github-actions/auth@'));
+  });
+
+  it('hardens HEAD CI readiness lock: strips prefixes, ignores deploy workflows, fails closed on starting/in_progress/failure/queryError', () => {
+    // Prefix stripping & filename-first classification
+    expect(stripWorkflowOrderPrefix('1 · Pull Request & Main Checks')).toBe('Pull Request & Main Checks');
+    expect(stripWorkflowOrderPrefix('2 - Deploy to Staging')).toBe('Deploy to Staging');
+    expect(isDeployWorkflowRef({ path: '.github/workflows/deploy-staging.yml', workflowName: '2 · Deploy to Staging' })).toBe(true);
+    expect(isDeployWorkflowRef({ path: '.github/workflows/promote-production.yml', workflowName: '3 · Promote to Production' })).toBe(true);
+    expect(isDeployWorkflowRef({ path: '.github/workflows/rollback-production.yml', workflowName: '4 · Rollback Production' })).toBe(true);
+    expect(isRequiredCheckWorkflowRef({ path: '.github/workflows/pr-validation.yml', workflowName: '1 · Pull Request & Main Checks' })).toBe(true);
+    expect(isRequiredCheckWorkflowRef({ path: '.github/workflows/semgrep.yml', workflowName: 'Security' })).toBe(true);
+    expect(isRequiredCheckWorkflowRef({ path: '.github/workflows/deploy-staging.yml', workflowName: '2 · Deploy to Staging' })).toBe(false);
+
+    // 1. Prefixed check workflow in_progress locks Deploy (even if deploy workflow finished)
+    const active = evaluateHeadCiReadiness({
+      headSha: SHA_2,
+      baseBranch: 'main',
+      runs: [
+        { databaseId: 10, path: '.github/workflows/deploy-staging.yml', workflowName: '2 · Deploy to Staging', status: 'completed', conclusion: 'success', headSha: SHA_2 },
+        { databaseId: 11, path: '.github/workflows/pr-validation.yml', workflowName: '1 · Pull Request & Main Checks', status: 'in_progress', conclusion: '', headSha: SHA_2, url: 'https://github.com/o/r/actions/runs/11' },
+      ],
+    });
+    expect(active.status).toBe('in_progress');
+    expect(active.badge).toBe('Waiting for CI');
+    expect(active.url).toBe('https://github.com/o/r/actions/runs/11');
+    expect(active.shouldAutoPoll).toBe(true);
+
+    // 2. Just-merged commit with 0 check runs yet stays locked as "Waiting for CI to start…"
+    const starting = evaluateHeadCiReadiness({
+      headSha: SHA_2,
+      baseBranch: 'main',
+      headCommitAgeSec: 12,
+      graceWindowSec: 60,
+      runs: [],
+    });
+    expect(starting.status).toBe('starting');
+    expect(starting.reason).toBe('Waiting for CI to start…');
+    expect(starting.shouldAutoPoll).toBe(true);
+
+    // 3. After grace window with still 0 check runs -> missing (locked)
+    const missing = evaluateHeadCiReadiness({
+      headSha: SHA_2,
+      baseBranch: 'main',
+      headCommitAgeSec: 120,
+      graceWindowSec: 60,
+      runs: [],
+    });
+    expect(missing.status).toBe('missing');
+    expect(missing.shouldAutoPoll).toBe(false);
+
+    // 4. Failed/cancelled/timed_out check run locks Deploy with Fix in Chat metadata
+    const failed = evaluateHeadCiReadiness({
+      headSha: SHA_2,
+      baseBranch: 'main',
+      runs: [
+        { databaseId: 22, path: '.github/workflows/pr-validation.yml', workflowName: '1 · Pull Request & Main Checks', status: 'completed', conclusion: 'timed_out', headSha: SHA_2, url: 'https://github.com/o/r/actions/runs/22' },
+      ],
+    });
+    expect(failed.status).toBe('failure');
+    expect(failed.reason).toBe('Fix failing CI on main first');
+    expect(failed.runId).toBe('22');
+
+    // 5. gh query error fails closed as unknown
+    const errored = evaluateHeadCiReadiness({
+      headSha: SHA_2,
+      baseBranch: 'main',
+      queryError: 'HTTP 502 Bad Gateway',
+      runs: [],
+    });
+    expect(errored.status).toBe('unknown');
+    expect(errored.reason).toBe('Unable to check CI status');
+
+    // 6. State machine enforces lock for starting, unknown, and failure (with Fix in Chat)
+    const smStarting = computeReleasePipelineState({
+      baseBranch: 'main',
+      targetBranchSha: SHA_2,
+      stageConfigured: true,
+      targetCi: { status: 'starting', reason: 'Waiting for CI to start…' },
+    });
+    expect(smStarting.steps.deploy_stage.enabled).toBe(false);
+    expect(smStarting.steps.deploy_stage.badge).toBe('Waiting for CI');
+
+    const smUnknown = computeReleasePipelineState({
+      baseBranch: 'main',
+      targetBranchSha: SHA_2,
+      stageConfigured: true,
+      targetCi: { status: 'unknown', reason: 'Unable to check CI status' },
+    });
+    expect(smUnknown.steps.deploy_stage.enabled).toBe(false);
+    expect(smUnknown.steps.deploy_stage.badge).toBe('Unknown');
+
+    const smFailed = computeReleasePipelineState({
+      baseBranch: 'main',
+      targetBranchSha: SHA_2,
+      stageConfigured: true,
+      targetCi: { status: 'failure', runId: '22', url: 'https://github.com/o/r/actions/runs/22', reason: 'Fix failing CI on main first' },
+    });
+    expect(smFailed.steps.deploy_stage.enabled).toBe(false);
+    expect(smFailed.steps.deploy_stage.secondaryCta).toBe('Fix in Chat');
+    expect(smFailed.steps.deploy_stage.reason).toBe('Fix failing CI on main first');
+  });
+
+  it('builds default GitHub repo governance payloads (squash-only, auto-delete, strict ruleset, CODEOWNERS)', () => {
+    const merge = buildDefaultRepoMergeSettingsPayload();
+    expect(merge).toEqual({
+      allow_squash_merge: true,
+      allow_merge_commit: false,
+      allow_rebase_merge: false,
+      delete_branch_on_merge: true,
+    });
+
+    const ruleset = buildDefaultProtectMainRuleset({
+      requiredCheckContexts: ['Gate / Deterministic Verify'],
+    });
+    expect(ruleset.name).toBe('protect-main');
+    expect(ruleset.enforcement).toBe('active');
+    expect(ruleset.conditions.ref_name.include).toEqual(['~DEFAULT_BRANCH']);
+    const prRule = ruleset.rules.find((r) => r.type === 'pull_request') as { parameters: Record<string, unknown> };
+    expect(prRule.parameters.require_code_owner_review).toBe(true);
+    expect(prRule.parameters.dismiss_stale_reviews_on_push).toBe(true);
+    expect(prRule.parameters.allowed_merge_methods).toEqual(['squash']);
+    const checkRule = ruleset.rules.find((r) => r.type === 'required_status_checks') as { parameters: Record<string, unknown> };
+    expect(checkRule.parameters.strict_required_status_checks_policy).toBe(true);
+    expect(checkRule.parameters.required_status_checks).toEqual([{ context: 'Gate / Deterministic Verify' }]);
+
+    const codeowners = buildDefaultCodeownersContent('@octocat');
+    expect(codeowners).toContain('/.github/ @octocat');
+    expect(codeowners).toContain('/.github/CODEOWNERS @octocat');
   });
 });

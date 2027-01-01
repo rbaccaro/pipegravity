@@ -924,6 +924,8 @@ export function shouldAutoPollCiRun(status) {
   if (status.releaseState?.activeGlobalRun?.target === 'ci') return true;
   if (status.releaseState?.steps?.target_ci?.status === 'running') return true;
   if (status.releaseState?.steps?.deploy_stage?.badge === 'Waiting for CI') return true;
+  const targetCiSt = String(status.releaseState?.steps?.target_ci?.status || '').toLowerCase();
+  if (targetCiSt === 'waiting' || targetCiSt === 'starting') return true;
   return false;
 }
 

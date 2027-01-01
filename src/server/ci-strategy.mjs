@@ -447,12 +447,10 @@ export function buildPipegravityCiWorkflow({
   const yaml = [
     `${PIPEGRAVITY_CI_MARKER} (strategy: ${safeStrategy}, stack: ${stackInfo.stack})`,
     '# Remove the line above if you edit this file manually; PipeGravity will never overwrite hand edits.',
-    'name: PipeGravity CI',
+    'name: 1 · Pull Request & Main Checks',
     '',
     'on:',
     '  pull_request:',
-    `    branches: [${yamlQuote(safeBase)}]`,
-    '  push:',
     `    branches: [${yamlQuote(safeBase)}]`,
     '',
     'concurrency:',
@@ -464,7 +462,7 @@ export function buildPipegravityCiWorkflow({
     '',
     'jobs:',
     '  checks:',
-    `    name: Checks (${safeStrategy})`,
+    `    name: PR Checks (${safeStrategy})`,
     '    runs-on: ubuntu-latest',
     '    timeout-minutes: 15',
     '    steps:',
@@ -482,7 +480,7 @@ export function buildPipegravityCiWorkflow({
     '            echo "::error::Required CI checks did not succeed (result=${{ needs.checks.result }})."',
     '            exit 1',
     '          fi',
-    '          echo "All required PipeGravity CI checks passed."',
+    '          echo "All required Pull Request & Main Checks passed."',
     '',
   ].join('\n');
 
@@ -554,4 +552,93 @@ export function writePipegravityCiWorkflow(
     duplicateWorkflows,
     message: `${built.message}${dupNote}`,
   };
+}
+
+/**
+ * Default GitHub repository merge settings for PipeGravity-managed repos:
+ * squash-only merges + automatic remote branch deletion after reviewer merge.
+ */
+export function buildDefaultRepoMergeSettingsPayload() {
+  return {
+    allow_squash_merge: true,
+    allow_merge_commit: false,
+    allow_rebase_merge: false,
+    delete_branch_on_merge: true,
+  };
+}
+
+/**
+ * Default GitHub `protect-main` Ruleset payload:
+ * - Blocks branch deletion and force-push; enforces linear history.
+ * - Requires PR with squash-only merges, dismisses stale reviews on push,
+ *   and requires Code Owner review so builders cannot weaken CI workflows.
+ * - Enables `strict_required_status_checks_policy: true` so CI runs once per PR
+ *   against the latest default branch.
+ *
+ * @param {{
+ *   rulesetName?: string,
+ *   requiredCheckContexts?: string[],
+ *   enforcement?: 'active' | 'evaluate',
+ * }} [opts]
+ */
+export function buildDefaultProtectMainRuleset(opts = {}) {
+  const rulesetName = String(opts?.rulesetName || 'protect-main').trim() || 'protect-main';
+  const contexts = Array.isArray(opts?.requiredCheckContexts)
+    ? opts.requiredCheckContexts.map((c) => String(c || '').trim()).filter(Boolean)
+    : [];
+  const rules = [
+    { type: 'deletion' },
+    { type: 'non_fast_forward' },
+    { type: 'required_linear_history' },
+    {
+      type: 'pull_request',
+      parameters: {
+        required_approving_review_count: 0,
+        dismiss_stale_reviews_on_push: true,
+        required_reviewers: [],
+        require_code_owner_review: true,
+        require_last_push_approval: false,
+        required_review_thread_resolution: true,
+        allowed_merge_methods: ['squash'],
+      },
+    },
+  ];
+  if (contexts.length > 0) {
+    rules.push({
+      type: 'required_status_checks',
+      parameters: {
+        strict_required_status_checks_policy: true,
+        do_not_enforce_on_create: true,
+        required_status_checks: contexts.map((context) => ({ context })),
+      },
+    });
+  }
+  return {
+    name: rulesetName,
+    target: 'branch',
+    enforcement: opts?.enforcement === 'evaluate' ? 'evaluate' : 'active',
+    conditions: {
+      ref_name: {
+        exclude: [],
+        include: ['~DEFAULT_BRANCH'],
+      },
+    },
+    rules,
+  };
+}
+
+/**
+ * Default `.github/CODEOWNERS` content protecting workflow and CODEOWNERS files.
+ * @param {string} ownerHandle
+ * @returns {string}
+ */
+export function buildDefaultCodeownersContent(ownerHandle) {
+  const clean = String(ownerHandle || '').trim().replace(/^@+/, '');
+  if (!clean) return '';
+  return [
+    '# Protect CI and release workflows so only Code Owners can change them.',
+    `/.github/ @${clean}`,
+    `/.github/CODEOWNERS @${clean}`,
+    '',
+  ].join('\n');
 }

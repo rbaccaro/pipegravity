@@ -255,6 +255,288 @@ export function formatDeployRunHeaderLabel(environment, wfFile = '', runId = '')
 }
 
 /**
+ * Strip numeric sidebar ordering prefixes (e.g. "1 · ", "2 - ", "3. ") from workflow display names.
+ * @param {string} name
+ * @returns {string}
+ */
+export function stripWorkflowOrderPrefix(name) {
+  return String(name || '')
+    .trim()
+    .replace(/^\d+\s*[·•:\-.)]\s*/, '')
+    .trim();
+}
+
+const KNOWN_CHECK_WORKFLOW_FILES = new Set([
+  'pr-validation.yml',
+  'pr-validation.yaml',
+  'ci.yml',
+  'ci.yaml',
+  'pipegravity-ci.yml',
+  'pipegravity-ci.yaml',
+  'semgrep.yml',
+  'semgrep.yaml',
+]);
+
+const KNOWN_DEPLOY_WORKFLOW_RE = /^(?:pipegravity-)?(?:deploy|promote|rollback)(?:[-_].+)?\.ya?ml$/i;
+const KNOWN_DEPLOY_NAME_RE = /\b(deploy|promote|rollback)\b/i;
+const KNOWN_CHECK_NAME_RE = /\b(pull\s*request|main\s*checks?|ci|security|semgrep|lint|test|verify|check)\b/i;
+
+/**
+ * Extracts basename of a workflow file path (e.g. `.github/workflows/pr-validation.yml` -> `pr-validation.yml`).
+ * @param {string} rawPath
+ * @returns {string}
+ */
+function workflowFileBasename(rawPath) {
+  const s = String(rawPath || '').trim().replace(/\\/g, '/');
+  if (!s) return '';
+  const parts = s.split('/');
+  return parts[parts.length - 1].toLowerCase();
+}
+
+/**
+ * Returns true if the workflow run/ref is a deploy, promote, or rollback workflow
+ * (ignored when computing default-branch CI readiness).
+ * @param {{ path?: string, workflowName?: string, name?: string } | null | undefined} ref
+ * @returns {boolean}
+ */
+export function isDeployWorkflowRef(ref) {
+  if (!ref || typeof ref !== 'object') return false;
+  const file = workflowFileBasename(ref.path || '');
+  if (file) {
+    if (KNOWN_CHECK_WORKFLOW_FILES.has(file)) return false;
+    if (KNOWN_DEPLOY_WORKFLOW_RE.test(file)) return true;
+  }
+  const cleanName = stripWorkflowOrderPrefix(ref.workflowName || ref.name || '');
+  if (!cleanName) return false;
+  return KNOWN_DEPLOY_NAME_RE.test(cleanName);
+}
+
+/**
+ * Returns true if the workflow run/ref should be treated as a required check workflow.
+ * Prefers stable workflow filenames, strips numeric ordering prefixes (`1 · `),
+ * ignores deploy/promote/rollback workflows, and treats ANY other non-deploy workflow as required.
+ * @param {{ path?: string, workflowName?: string, name?: string } | null | undefined} ref
+ * @returns {boolean}
+ */
+export function isRequiredCheckWorkflowRef(ref) {
+  if (!ref || typeof ref !== 'object') return false;
+  if (isDeployWorkflowRef(ref)) return false;
+  const file = workflowFileBasename(ref.path || '');
+  if (file && KNOWN_CHECK_WORKFLOW_FILES.has(file)) return true;
+  const cleanName = stripWorkflowOrderPrefix(ref.workflowName || ref.name || '');
+  if (cleanName && KNOWN_CHECK_NAME_RE.test(cleanName)) return true;
+  // Default fail-closed rule: treat ANY non-deploy workflow as a required check.
+  return true;
+}
+
+/**
+ * Evaluates default-branch HEAD CI readiness strictly by exact SHA + non-deploy check workflows.
+ * Fail-closed on query errors, active runs, failed/cancelled/timed_out runs, and zero-run grace window.
+ *
+ * @param {{
+ *   runs?: Array<{ databaseId?: number | string, status?: string, conclusion?: string, headSha?: string, url?: string, workflowName?: string, name?: string, path?: string }> | null,
+ *   headSha?: string,
+ *   baseBranch?: string,
+ *   queryError?: string | null,
+ *   headCommitAgeSec?: number | null,
+ *   graceWindowSec?: number,
+ *   fallbackCi?: { total?: number, passed?: number, failed?: number, pending?: number, ciPassed?: boolean } | null,
+ * }} [input]
+ * @returns {{
+ *   status: 'idle' | 'starting' | 'in_progress' | 'failure' | 'missing' | 'unknown' | 'success',
+ *   badge: string,
+ *   reason: string,
+ *   url: string,
+ *   runId: string,
+ *   workflowName: string,
+ *   workflowFile: string,
+ *   shouldAutoPoll: boolean,
+ *   checksCount: number,
+ * }}
+ */
+export function evaluateHeadCiReadiness(input = {}) {
+  const baseBranch = String(input?.baseBranch || 'main').trim() || 'main';
+  const headSha = String(input?.headSha || '').trim();
+  const targetLower = headSha.toLowerCase();
+  const graceSec = Number.isFinite(Number(input?.graceWindowSec)) ? Number(input.graceWindowSec) : 60;
+
+  if (input?.queryError) {
+    return {
+      status: 'unknown',
+      badge: 'Unknown',
+      reason: 'Unable to check CI status',
+      url: '',
+      runId: '',
+      workflowName: '',
+      workflowFile: '',
+      shouldAutoPoll: false,
+      checksCount: 0,
+    };
+  }
+
+  if (!targetLower) {
+    return {
+      status: 'idle',
+      badge: 'Unchecked',
+      reason: `Check CI status for ${baseBranch}.`,
+      url: '',
+      runId: '',
+      workflowName: '',
+      workflowFile: '',
+      shouldAutoPoll: false,
+      checksCount: 0,
+    };
+  }
+
+  const allRuns = Array.isArray(input?.runs) ? input.runs : [];
+  const checkRuns = allRuns.filter((r) => {
+    const sha = String(r?.headSha || '').trim().toLowerCase();
+    return sha === targetLower && isRequiredCheckWorkflowRef(r);
+  });
+
+  const activeRun = checkRuns.find((r) => {
+    const st = String(r?.status || '').trim().toLowerCase();
+    return st === 'queued' || st === 'in_progress' || st === 'waiting' || st === 'requested' || st === 'pending';
+  });
+  if (activeRun) {
+    return {
+      status: 'in_progress',
+      badge: 'Waiting for CI',
+      reason: 'Waiting for CI…',
+      url: String(activeRun.url || ''),
+      runId: String(activeRun.databaseId || ''),
+      workflowName: stripWorkflowOrderPrefix(activeRun.workflowName || activeRun.name || ''),
+      workflowFile: workflowFileBasename(activeRun.path || ''),
+      shouldAutoPoll: true,
+      checksCount: checkRuns.length,
+    };
+  }
+
+  const failedRun = checkRuns.find((r) => {
+    const st = String(r?.status || '').trim().toLowerCase();
+    const con = String(r?.conclusion || '').trim().toLowerCase();
+    return (
+      st === 'completed' &&
+      (con === 'failure' || con === 'cancelled' || con === 'timed_out' || con === 'action_required' || con === 'startup_failure')
+    );
+  });
+  if (failedRun) {
+    return {
+      status: 'failure',
+      badge: 'Failed',
+      reason: `Fix failing CI on ${baseBranch} first`,
+      url: String(failedRun.url || ''),
+      runId: String(failedRun.databaseId || ''),
+      workflowName: stripWorkflowOrderPrefix(failedRun.workflowName || failedRun.name || ''),
+      workflowFile: workflowFileBasename(failedRun.path || ''),
+      shouldAutoPoll: false,
+      checksCount: checkRuns.length,
+    };
+  }
+
+  if (checkRuns.length === 0) {
+    const fb = input?.fallbackCi || null;
+    if (fb && Number(fb.pending || 0) > 0) {
+      return {
+        status: 'in_progress',
+        badge: 'Waiting for CI',
+        reason: 'Waiting for CI…',
+        url: '',
+        runId: '',
+        workflowName: '',
+        workflowFile: '',
+        shouldAutoPoll: true,
+        checksCount: Number(fb.total || 0),
+      };
+    }
+    if (fb && Number(fb.failed || 0) > 0) {
+      return {
+        status: 'failure',
+        badge: 'Failed',
+        reason: `Fix failing CI on ${baseBranch} first`,
+        url: '',
+        runId: '',
+        workflowName: '',
+        workflowFile: '',
+        shouldAutoPoll: false,
+        checksCount: Number(fb.total || 0),
+      };
+    }
+    if (fb && fb.ciPassed && Number(fb.total || 0) > 0) {
+      return {
+        status: 'success',
+        badge: 'Passed',
+        reason: `All required CI checks passed on ${baseBranch}@${targetLower.slice(0, 7)}.`,
+        url: '',
+        runId: '',
+        workflowName: '',
+        workflowFile: '',
+        shouldAutoPoll: false,
+        checksCount: Number(fb.total || 0),
+      };
+    }
+    const age = input?.headCommitAgeSec;
+    const withinGrace = age == null || (Number.isFinite(Number(age)) && Number(age) <= graceSec);
+    if (withinGrace) {
+      return {
+        status: 'starting',
+        badge: 'Waiting for CI',
+        reason: 'Waiting for CI to start…',
+        url: '',
+        runId: '',
+        workflowName: '',
+        workflowFile: '',
+        shouldAutoPoll: true,
+        checksCount: 0,
+      };
+    }
+    return {
+      status: 'missing',
+      badge: 'Missing',
+      reason: `No CI run reported for ${baseBranch}@${targetLower.slice(0, 7)}.`,
+      url: '',
+      runId: '',
+      workflowName: '',
+      workflowFile: '',
+      shouldAutoPoll: false,
+      checksCount: 0,
+    };
+  }
+
+  const hasSuccess = checkRuns.some((r) => {
+    const st = String(r?.status || '').trim().toLowerCase();
+    const con = String(r?.conclusion || '').trim().toLowerCase();
+    return st === 'completed' && con === 'success';
+  });
+  if (hasSuccess) {
+    const okRun = checkRuns.find((r) => String(r?.conclusion || '').trim().toLowerCase() === 'success') || checkRuns[0];
+    return {
+      status: 'success',
+      badge: 'Passed',
+      reason: `All required CI checks passed on ${baseBranch}@${targetLower.slice(0, 7)}.`,
+      url: String(okRun?.url || ''),
+      runId: String(okRun?.databaseId || ''),
+      workflowName: stripWorkflowOrderPrefix(okRun?.workflowName || okRun?.name || ''),
+      workflowFile: workflowFileBasename(okRun?.path || ''),
+      shouldAutoPoll: false,
+      checksCount: checkRuns.length,
+    };
+  }
+
+  return {
+    status: 'missing',
+    badge: 'Missing',
+    reason: `No CI run reported for ${baseBranch}@${targetLower.slice(0, 7)}.`,
+    url: '',
+    runId: '',
+    workflowName: '',
+    workflowFile: '',
+    shouldAutoPoll: false,
+    checksCount: checkRuns.length,
+  };
+}
+
+/**
  * Plain-English "Next Step" hint for any pipeline step card (single SOT).
  * @param {Pick<ReleaseStepState, 'status' | 'badge' | 'primaryCta' | 'reason'> | null | undefined} step
  * @returns {string}
@@ -347,7 +629,7 @@ export function resolveWorkspaceRole(input = {}) {
  *   prChecks?: { total?: number, passed?: number, failed?: number, pending?: number } | null,
  *   prMergeable?: boolean,
  *   prStatus?: 'idle' | 'running' | 'passed' | 'failed',
- *   targetCi?: { status?: 'idle' | 'queued' | 'in_progress' | 'success' | 'failure' | 'missing', passed?: number, total?: number, failed?: number, pending?: number, url?: string, sha?: string } | null,
+ *   targetCi?: { status?: 'idle' | 'starting' | 'queued' | 'in_progress' | 'waiting' | 'requested' | 'success' | 'failure' | 'cancelled' | 'timed_out' | 'missing' | 'unknown', passed?: number, total?: number, failed?: number, pending?: number, url?: string, runId?: string, workflowName?: string, workflowFile?: string, reason?: string, sha?: string } | null,
  *   stageConfigured?: boolean,
  *   stageRun?: { databaseId?: number | string, status?: string, conclusion?: string, headSha?: string, url?: string, activeStepName?: string, imageDigest?: string } | null,
  *   stageDeployedSha?: string,
@@ -400,7 +682,14 @@ export function computeReleasePipelineState(input = {}) {
   const prodActive = isActiveRemoteRun(input.prodRun);
   const anyDeployActive = stageActive || prodActive;
   const ciStatus = String(input.targetCi?.status || 'idle').toLowerCase();
-  const ciActive = ciStatus === 'queued' || ciStatus === 'in_progress';
+  const ciActive =
+    ciStatus === 'starting' ||
+    ciStatus === 'queued' ||
+    ciStatus === 'in_progress' ||
+    ciStatus === 'waiting' ||
+    ciStatus === 'requested';
+  const ciFailed = ciStatus === 'failure' || ciStatus === 'cancelled' || ciStatus === 'timed_out';
+  const ciUnknown = ciStatus === 'unknown';
 
   /** @type {{ target: 'stage' | 'prod' | 'ci', runId: string, url: string, label: string, activeStepName: string } | null} */
   const activeGlobalRun = prodActive
@@ -626,7 +915,7 @@ export function computeReleasePipelineState(input = {}) {
         targetSha,
       };
     }
-    if (ciStatus === 'failure') {
+    if (ciFailed) {
       return {
         id: 'target_ci',
         label,
@@ -635,8 +924,21 @@ export function computeReleasePipelineState(input = {}) {
         enabled: true,
         primaryCta: 'Re-run failed',
         secondaryCta: 'Fix in Chat',
-        reason: `CI failed on ${baseBranch}${shaSuffix} — fix or re-run failed jobs before deploying.`,
+        reason: input.targetCi?.reason || `CI failed on ${baseBranch}${shaSuffix} — fix or re-run failed jobs before deploying.`,
+        runId: String(input.targetCi?.runId || ''),
         runUrl: input.targetCi?.url || '',
+        targetSha,
+      };
+    }
+    if (ciUnknown) {
+      return {
+        id: 'target_ci',
+        label,
+        status: 'blocked',
+        badge: 'Unknown',
+        enabled: true,
+        primaryCta: 'Refresh',
+        reason: input.targetCi?.reason || 'Unable to check CI status',
         targetSha,
       };
     }
@@ -759,8 +1061,24 @@ export function computeReleasePipelineState(input = {}) {
         badge: 'Waiting for CI',
         enabled: false,
         primaryCta: 'Deploy',
-        reason: `Waiting for CI on ${baseBranch}${targetShort ? `@${targetShort}` : ''} before deploying.`,
+        reason:
+          ciStatus === 'starting'
+            ? input.targetCi?.reason || 'Waiting for CI to start…'
+            : input.targetCi?.reason || `Waiting for CI on ${baseBranch}${targetShort ? `@${targetShort}` : ''} before deploying.`,
+        runId: String(input.targetCi?.runId || ''),
         runUrl: String(input.targetCi?.url || ''),
+        targetSha,
+      };
+    }
+    if (ciUnknown) {
+      return {
+        id: 'deploy_stage',
+        label: 'Deploy to Staging',
+        status: 'blocked',
+        badge: 'Unknown',
+        enabled: false,
+        primaryCta: 'Deploy',
+        reason: input.targetCi?.reason || 'Unable to check CI status',
         targetSha,
       };
     }
@@ -768,16 +1086,18 @@ export function computeReleasePipelineState(input = {}) {
       return {
         id: 'deploy_stage',
         label: 'Deploy to Staging',
-        status: ciStatus === 'failure' || ciStatus === 'cancelled' ? 'blocked' : 'waiting',
-        badge: 'Locked',
+        status: ciFailed ? 'blocked' : 'waiting',
+        badge: ciFailed ? 'Failed' : 'Locked',
         enabled: false,
         primaryCta: 'Deploy',
+        ...(ciFailed ? { secondaryCta: 'Fix in Chat' } : {}),
         reason:
-          ciStatus === 'failure' || ciStatus === 'cancelled'
-            ? `Fix failing CI on ${baseBranch} first`
+          ciFailed
+            ? input.targetCi?.reason || `Fix failing CI on ${baseBranch} first`
             : ciStatus === 'missing'
-              ? `No CI run reported for ${baseBranch}${targetShort ? `@${targetShort}` : ''}.`
-              : `Waiting for green CI on ${baseBranch}${targetShort ? `@${targetShort}` : ''}.`,
+              ? input.targetCi?.reason || `No CI run reported for ${baseBranch}${targetShort ? `@${targetShort}` : ''}.`
+              : input.targetCi?.reason || `Waiting for green CI on ${baseBranch}${targetShort ? `@${targetShort}` : ''}.`,
+        runId: String(input.targetCi?.runId || ''),
         runUrl: String(input.targetCi?.url || ''),
         targetSha,
       };

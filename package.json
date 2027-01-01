@@ -1,7 +1,7 @@
 {
   "name": "pipegravity",
-  "version": "0.6.0",
-  "description": "Open-source (Apache-2.0) streamlined HMR live preview, visual element selector, Antigravity project context (AGENTS.md), Lint & Playwright checks, GitHub collaboration, and Google Cloud / Firebase publishing plugin for Google Antigravity.",
+  "version": "0.7.0",
+  "description": "Open-source (Apache-2.0) streamlined HMR live preview, visual element selector, Antigravity project context (AGENTS.md), Lint & Playwright checks, GitHub PR/ruleset governance, and read-only Cloud Run / Firebase release status plugin for Google Antigravity.",
   "license": "Apache-2.0",
   "type": "module",
   "author": {

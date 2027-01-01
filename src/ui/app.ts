@@ -12,7 +12,6 @@ import {
   buildWorkflowFixInChatPrompt,
   buildWorkspaceDisconnectPatch,
   classifyMissingRequiredCheckError,
-  createProdConfirmController,
   detectProdWifUpgradeOpportunity,
   evaluatePreflightOutcome,
   extractPrePushEnvHint,
@@ -99,7 +98,7 @@ const SETTINGS_SCOPES: readonly SettingsScope[] = [
 const SCOPE_TAGLINES: Record<SettingsScope, string> = {
   general: 'Live preview command, port & fast check',
   github: 'Account, PR conventions, metadata kit & CI-ready skill',
-  hosting: 'Google Cloud account, project, region & linked services',
+  hosting: 'Hosting account, project, region & linked services',
   quality: 'Automated checks & feature roadmap',
   help: 'Updates, quick guide & plugin support',
 };
@@ -366,7 +365,8 @@ let ciStatusCache: {
     canReview?: boolean;
     nextAction?: { id: string; label: string; reason: string; blocked: boolean };
     steps: {
-      deploy_stage?: { status: string; badge: string; enabled: boolean; primaryCta: string; secondaryCta?: string; reason: string; imageDigest?: string; runUrl?: string };
+      target_ci?: { status: string; label?: string; badge: string; reason: string; runId?: string; runUrl?: string };
+      deploy_stage?: { status: string; badge: string; enabled: boolean; primaryCta: string; secondaryCta?: string; reason: string; imageDigest?: string; runId?: string; runUrl?: string };
       deploy_prod?: { status: string; badge: string; enabled: boolean; primaryCta: string; secondaryCta?: string; reason: string; imageDigest?: string };
       rollback_prod?: { status: string; badge: string; enabled: boolean; primaryCta: string; secondaryCta?: string; reason: string };
     };
@@ -425,7 +425,6 @@ let pendingMergePrSha = '';
 let pendingPrWorkspace = '';
 let pendingProdWorkspace = '';
 let pendingPrTitleDraft = '';
-const wfProdConfirm = createProdConfirmController();
 let workflowPreflightCache: {
   target: 'stage' | 'prod';
   ok: boolean;
@@ -433,8 +432,6 @@ let workflowPreflightCache: {
   missingSecrets: string[];
   settingsUrl: string;
 } | null = null;
-let deployDispatchBusy: 'stage' | 'prod' | null = null;
-let deployDispatchError = '';
 let ciPollTimer: number | null = null;
 let selectedCiChecks = new Set<string>(['lint', 'typecheck', 'test', 'build', 'secret_scan']);
 let selectedCiChecksWorkspace = '';
@@ -1183,7 +1180,6 @@ function setPublishPopoverOpen(open: boolean) {
     syncCiAutoPolling();
   } else {
     stopCiAutoPolling();
-    wfProdConfirm.cancel();
     pendingPrAction = null;
     pendingPrTitleDraft = '';
     pendingProdAction = null;
@@ -2403,11 +2399,10 @@ function renderRunConsoleBlock(run: NonNullable<PipeGravitySnapshot['currentRun'
                        : ''
                    }
                    ${
-                     showDeployFixBtn
-                       ? `<button id="btn-deploy-stage-first" class="pg-pill-btn" type="button" data-deploy-step="${stageDeployStepForFix}" title="Update your live Preview server before re-checking">${ICONS.cloud} Deploy Fix to Preview</button>`
+                     !['deploy_stage', 'deploy_stage_fast', 'deploy_prod', 'rollback_prod'].includes(run.step)
+                       ? `<button id="btn-rerun-step" class="pg-pill-btn" type="button" title="Re-run ${escapeHtml(run.label)}">${ICONS.reload} Re-run</button>`
                        : ''
                    }
-                   <button id="btn-rerun-step" class="pg-pill-btn" type="button" title="Re-run ${escapeHtml(run.label)}">${ICONS.reload} Re-run</button>
                    ${
                      allowMsg
                        ? `<button id="btn-quiet-failure" class="pg-pill-btn" type="button" title="Fix quietly in background">${ICONS.zap}</button>`
@@ -2487,7 +2482,7 @@ function bindRunConsoleListeners(rootEl: HTMLElement) {
       applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
     }
   });
-  rootEl.querySelectorAll('[data-deploy-stage-card], #btn-deploy-stage-first').forEach((btn) => {
+  rootEl.querySelectorAll('[data-deploy-stage-card]').forEach((btn) => {
     btn.addEventListener('click', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
@@ -2742,7 +2737,7 @@ function renderPublishPopover() {
                 </div>`
               : '';
             const preflightHtml =
-              (workflowPreflightCache && !workflowPreflightCache.ok
+              workflowPreflightCache && !workflowPreflightCache.ok
                 ? `<div class="pg-diag-banner" role="alert" style="margin:4px 0;">
                     <div style="font-size:11px;font-weight:600;color:var(--pg-warning);">Missing GitHub Actions config (${escapeHtml(workflowPreflightCache.target)})</div>
                     <div class="pg-subtitle" style="font-size:10.5px;">Names only — add these in GitHub Settings → Secrets and variables → Actions:</div>
@@ -2755,13 +2750,7 @@ function renderPublishPopover() {
                       <button id="btn-preflight-recheck" class="pg-pub-link-btn" type="button">↻ Re-check</button>
                     </div>
                   </div>`
-                : '') +
-              (deployDispatchError
-                ? `<div class="pg-diag-banner" role="alert" style="margin:4px 0;">
-                    <div style="font-size:11px;font-weight:600;color:var(--pg-danger);">Deploy blocked / failed</div>
-                    <div class="pg-subtitle" style="font-size:10.5px;word-break:break-word;">${escapeHtml(deployDispatchError)}</div>
-                  </div>`
-                : '');
+                : '';
             const deployRows = resolveDeployRows({
               stageWf,
               prodWf,
@@ -2894,14 +2883,8 @@ function renderPublishPopover() {
                   ${statusText ? `<span class="pg-subtitle" style="font-size:10px;">${escapeHtml(missingCheckClass.classification === 'waiting_for_ci' ? 'Waiting for CI' : isActive ? statusText : `${envLabel}${elapsed ? ` · ${elapsed}` : ''}`)}</span>` : ''}
                   ${run?.url ? `<button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(run.url)}">${isActive ? 'Live run ↗' : 'View run ↗'}</button>` : ''}
                   ${
-                    isActive && run?.databaseId
-                      ? `<button class="pg-pub-link-btn" type="button" data-cancel-workflow-run="${escapeHtml(String(run.databaseId))}" style="color:var(--pg-danger);" title="Cancel active GitHub Actions run #${escapeHtml(String(run.databaseId))}">Cancel Run</button>`
-                      : ''
-                  }
-                  ${
                     !hideInlineError && run?.conclusion === 'failure' && run?.databaseId && missingCheckClass.classification !== 'waiting_for_ci'
-                      ? `<button class="pg-pub-link-btn" type="button" data-fix-workflow-run="${escapeHtml(String(run.databaseId))}" data-fix-workflow-name="${escapeHtml(wfFile)}" data-fix-workflow-url="${escapeHtml(run.url || '')}">Fix in Chat</button>
-                         <button class="pg-pub-link-btn" type="button" data-rerun-workflow-target="${target}" data-rerun-workflow-id="${escapeHtml(String(run.databaseId))}">Re-run failed</button>`
+                      ? `<button class="pg-pub-link-btn" type="button" data-fix-workflow-run="${escapeHtml(String(run.databaseId))}" data-fix-workflow-name="${escapeHtml(wfFile)}" data-fix-workflow-url="${escapeHtml(run.url || '')}">Fix in Chat</button>`
                       : ''
                   }
                   ${extraInlineHtml}
@@ -2936,7 +2919,7 @@ function renderPublishPopover() {
                         ? `<div class="pg-confirm-box" style="margin-top:2px;gap:5px;">
                              <span>Missing non-secret env var <strong class="mono">${escapeHtml(missingEnv.varName)}</strong> on <code class="mono">${escapeHtml(svcName)}</code> (${escapeHtml(projId)} · ${escapeHtml(reg)}):</span>
                              <input class="pg-input mono" type="text" data-env-fix-input="${escapeHtml(missingEnv.varName)}" placeholder="Enter value for ${escapeHtml(missingEnv.varName)}" value="${escapeHtml(envFixValueDraft)}" style="height:26px;font-size:11px;" />
-                             <button class="pg-btn primary" type="button" data-apply-env-fix="${escapeHtml(missingEnv.varName)}" data-env-fix-service="${escapeHtml(svcName)}" data-env-fix-project="${escapeHtml(projId)}" data-env-fix-region="${escapeHtml(reg)}" data-env-fix-target="${target}" ${envFixBusy ? 'disabled' : ''} style="align-self:flex-start;height:26px;font-size:11px;">${envFixBusy ? 'Updating…' : 'Set on Service & Re-run Deploy'}</button>
+                             <button class="pg-btn primary" type="button" data-apply-env-fix="${escapeHtml(missingEnv.varName)}" data-env-fix-service="${escapeHtml(svcName)}" data-env-fix-project="${escapeHtml(projId)}" data-env-fix-region="${escapeHtml(reg)}" data-env-fix-target="${target}" ${envFixBusy ? 'disabled' : ''} style="align-self:flex-start;height:26px;font-size:11px;">${envFixBusy ? 'Updating…' : 'Set on Service'}</button>
                            </div>`
                         : ''
                 }
@@ -2949,12 +2932,12 @@ function renderPublishPopover() {
               const prodElapsedSec = ciForWs?.prodRun?.createdAt
                 ? Math.max(0, Math.floor((Date.now() - Date.parse(ciForWs.prodRun.createdAt)) / 1000))
                 : 0;
-              const stageRunning =
-                deployDispatchBusy === 'stage' ||
-                Boolean(ciForWs?.stageRun?.status && ciForWs.stageRun.status.toLowerCase() !== 'completed');
-              const prodRunning =
-                deployDispatchBusy === 'prod' ||
-                Boolean(ciForWs?.prodRun?.status && ciForWs.prodRun.status.toLowerCase() !== 'completed');
+              const stageRunning = Boolean(
+                ciForWs?.stageRun?.status && ciForWs.stageRun.status.toLowerCase() !== 'completed',
+              );
+              const prodRunning = Boolean(
+                ciForWs?.prodRun?.status && ciForWs.prodRun.status.toLowerCase() !== 'completed',
+              );
               const stageBtnState = deployRows.stageRow
                 ? resolvePublishButtonState({
                     stepLabel: 'Run',
@@ -3012,8 +2995,6 @@ function renderPublishPopover() {
               const prodFailed = ciForWs?.prodRun?.conclusion === 'failure' || rsProd?.status === 'failed';
               const stageIsCurrent = nextAction.id === 'deploy_stage';
               const prodIsCurrent = nextAction.id === 'promote_prod' || nextAction.id === 'deploy_prod';
-              const stageDisabled = rsStage ? !rsStage.enabled || stageRunning || prodRunning : Boolean(stageBtnState?.disabled);
-              const prodDisabled = rsProd ? !rsProd.enabled || stageRunning || prodRunning : Boolean(prodBtnState?.disabled);
               const stageOpen = Boolean(logForStage || stageRunning || stageFailed);
               const prodOpen = Boolean(logForProd || prodRunning || prodFailed);
               // Strict per-environment footers (shared by both workflow & local branches — never leak Staging runs or stale failures into Up to Date!)
@@ -3033,19 +3014,10 @@ function renderPublishPopover() {
                       <summary class="pg-pub-stage-header-row" style="cursor:pointer;list-style:none;">
                         <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.cloud}<span>Deploy to Staging</span></span>
                         <span class="pg-badge ${stageUpToDate ? 'success' : badgeClass(stageBtnState?.state || 'blocked')}">${escapeHtml(stageUpToDate ? 'Up to Date' : stageRunning ? 'Running' : rsStage?.badge || stageBtnState?.badge || 'Locked')}</span>
-                        <button id="btn-ci-deploy-stage" class="pg-pub-stage-run-btn" type="button" ${stageUpToDate || stageDisabled ? 'disabled' : ''} title="${escapeHtml(rsStage?.reason || stageBtnState?.reason || `Dispatch ${deployRows.stageRow.workflowFile}`)}">${ICONS.play}<span>${escapeHtml(stageRunning ? 'Deploying…' : stageUpToDate ? 'Up to Date' : 'Deploy')}</span></button>
                       </summary>
                       <div style="display:flex;flex-direction:column;gap:4px;padding:6px 4px 2px;border-top:1px solid var(--pg-border);margin-top:4px;">
-                        ${rsStage?.reason || stageBtnState?.reason ? `<div class="pg-subtitle" style="font-size:10px;${stageFailed ? 'color:var(--pg-danger);' : ''}">${escapeHtml(rsStage?.reason || stageBtnState?.reason || '')}${rsStage?.badge === 'Waiting for CI' && rsStage?.runUrl ? ` <button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(rsStage.runUrl)}">Live CI ↗</button>` : ''}</div>` : ''}
-                        ${renderRunMetaStrip(
-                          stageFooterRun,
-                          deployRows.stageRow.workflowFile,
-                          'stage',
-                          stageUpToDate && !stageRunning && !prodRunning && !isRunning
-                            ? `<button id="btn-ci-redeploy-stage" class="pg-pub-link-btn" type="button" title="Secondary action: redeploy to Staging">${escapeHtml(rsStage?.secondaryCta || 'Redeploy')}</button>`
-                            : '',
-                          logForStage,
-                        )}
+                        ${rsStage?.reason || stageBtnState?.reason ? `<div class="pg-subtitle" style="font-size:10px;${stageFailed ? 'color:var(--pg-danger);' : ''}">${escapeHtml(rsStage?.reason || stageBtnState?.reason || '')}${rsStage?.badge === 'Waiting for CI' && rsStage?.runUrl ? ` <button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(rsStage.runUrl)}">Live CI ↗</button>` : ''}${rsStage?.secondaryCta === 'Fix in Chat' && rsStage?.runId ? ` <button class="pg-pub-link-btn" type="button" data-fix-workflow-run="${escapeHtml(rsStage.runId)}" data-fix-workflow-name="${escapeHtml(ciForWs?.releaseState?.steps?.target_ci?.label || deployRows.stageRow.workflowFile)}" data-fix-workflow-url="${escapeHtml(rsStage.runUrl || '')}">Fix in Chat</button>` : ''}</div>` : ''}
+                        ${renderRunMetaStrip(stageFooterRun, deployRows.stageRow.workflowFile, 'stage', '', logForStage)}
                         ${logForStage && run ? renderRunConsoleBlock(run) : ''}
                       </div>
                     </details>`
@@ -3055,7 +3027,6 @@ function renderPublishPopover() {
                         snapshot?.steps.deploy_stage_fast?.status === 'passed';
                       const useRsStage = Boolean(rsStage);
                       const isStageSynced = useRsStage ? stageUpToDate : localStagePassed && !stageRunning;
-                      const isStageBtnDisabled = isRunning || stageRunning || prodRunning || (useRsStage ? !rsStage!.enabled : localStagePassed);
                       const stageBadge = stageRunning
                         ? `<span class="pg-badge warning">Running</span>`
                         : isStageSynced
@@ -3065,29 +3036,15 @@ function renderPublishPopover() {
                             : `<span class="pg-badge success">Ready</span>`;
                       const stageReason = stageRunning
                         ? rsStage?.reason || ''
-                        : rsStage?.reason || (localStagePassed ? 'Staging deploy already passed for this run.' : 'Ready to deploy to Staging.');
-                      const stageLabel = stageRunning
-                        ? 'Deploying…'
-                        : isStageSynced
-                          ? 'Up to Date'
-                          : 'Deploy';
+                        : rsStage?.reason || (localStagePassed ? 'Staging deploy already passed for this run.' : 'Run Deploy to Staging from GitHub Actions.');
                       return `<details class="pg-pub-stage ${stageIsCurrent ? 'is-current' : ''}" ${stageOpen ? 'open' : ''}>
                         <summary class="pg-pub-stage-header-row" style="cursor:pointer;list-style:none;">
                           <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.cloud}<span>Deploy to Staging</span></span>
                           ${stageBadge}
-                          <button class="pg-pub-stage-run-btn" type="button" data-run-local-step="${deployRows.stageRow.step}" ${isStageBtnDisabled ? 'disabled' : ''} title="${escapeHtml(stageReason || 'Deploy to Staging')}">${ICONS.play}<span>${escapeHtml(stageLabel)}</span></button>
                         </summary>
                         <div style="display:flex;flex-direction:column;gap:4px;padding:6px 4px 2px;border-top:1px solid var(--pg-border);margin-top:4px;">
                           ${stageReason ? `<div class="pg-subtitle" style="font-size:10px;">${escapeHtml(stageReason)}</div>` : ''}
-                          ${renderRunMetaStrip(
-                            stageFooterRun,
-                            ciForWs?.stageRef || 'stage',
-                            'stage',
-                            isStageSynced && !stageRunning && !prodRunning && !isRunning
-                              ? `<button class="pg-pub-link-btn" type="button" data-run-local-step="${deployRows.stageRow.step}" title="Secondary action: redeploy to Staging">${escapeHtml(rsStage?.secondaryCta || 'Redeploy')}</button>`
-                              : '',
-                            logForStage,
-                          )}
+                          ${renderRunMetaStrip(stageFooterRun, ciForWs?.stageRef || 'stage', 'stage', '', logForStage)}
                           ${logForStage && run ? renderRunConsoleBlock(run) : ''}
                         </div>
                       </details>`;
@@ -3099,7 +3056,6 @@ function renderPublishPopover() {
                       <summary class="pg-pub-stage-header-row" style="cursor:pointer;list-style:none;">
                         <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.globe}<span>Promote to Prod</span></span>
                         <span class="pg-badge ${prodUpToDate ? 'success' : prodRunning ? 'warning' : badgeClass(prodBtnState?.state || 'blocked')}">${escapeHtml(prodUpToDate ? 'Up to Date' : prodRunning ? 'Running' : rsProd?.badge || prodBtnState?.badge || 'Locked')}</span>
-                        <button id="btn-ci-promote-prod" class="pg-pub-stage-run-btn" type="button" ${prodUpToDate || prodDisabled ? 'disabled' : ''} title="${escapeHtml(prodUpToDate ? rsProd?.reason || 'Production is up to date.' : rsProd?.reason || prodBtnState?.reason || `Dispatch ${deployRows.prodRow.workflowFile}`)}">${ICONS.play}<span>${escapeHtml(prodRunning ? 'Deploying…' : prodUpToDate ? 'Up to Date' : 'Promote')}</span></button>
                       </summary>
                       <div style="display:flex;flex-direction:column;gap:4px;padding:6px 4px 2px;border-top:1px solid var(--pg-border);margin-top:4px;">
                         ${rsProd?.reason || prodBtnState?.reason ? `<div class="pg-subtitle" style="font-size:10px;${prodFailed ? 'color:var(--pg-danger);' : ''}">${escapeHtml(rsProd?.reason || prodBtnState?.reason || '')}</div>` : ''}
@@ -3110,7 +3066,6 @@ function renderPublishPopover() {
                   : (() => {
                       const useRsProd = Boolean(rsProd);
                       const isProdAllowed = useRsProd ? Boolean(rsProd!.enabled) : Boolean(deployRows.prodRow.allowed);
-                      const isProdBtnDisabled = isRunning || stageRunning || prodRunning || prodUpToDate || !isProdAllowed;
                       const prodBadge = prodRunning
                         ? `<span class="pg-badge warning">Running</span>`
                         : prodUpToDate
@@ -3124,14 +3079,7 @@ function renderPublishPopover() {
                           ? rsProd!.reason
                           : !deployRows.prodRow.allowed
                             ? deployRows.prodRow.reason
-                            : 'Ready to promote Staging to Production.';
-                      const prodLabel = prodRunning
-                        ? 'Deploying…'
-                        : prodUpToDate
-                          ? 'Up to Date'
-                          : rsProd?.enabled
-                            ? rsProd.primaryCta
-                            : 'Promote to Prod';
+                            : 'Run Promote to Production from GitHub Actions.';
                       const prodWifUpgrade = detectProdWifUpgradeOpportunity(snapshot?.stack);
                       const prodWifCardHtml = prodWifUpgrade.needsUpgrade
                         ? `<div class="pg-confirm-box" style="margin-top:2px;gap:5px;">
@@ -3143,7 +3091,6 @@ function renderPublishPopover() {
                         <summary class="pg-pub-stage-header-row" style="cursor:pointer;list-style:none;">
                           <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.globe}<span>Promote to Prod</span></span>
                           ${prodBadge}
-                          <button class="pg-pub-stage-run-btn" type="button" data-req-local-confirm="deploy_prod" ${isProdBtnDisabled ? 'disabled' : ''} title="${escapeHtml(prodReason || 'Promote to Production')}">${ICONS.play}<span>${escapeHtml(prodLabel)}</span></button>
                         </summary>
                         <div style="display:flex;flex-direction:column;gap:4px;padding:6px 4px 2px;border-top:1px solid var(--pg-border);margin-top:4px;">
                           ${prodReason ? `<div class="pg-subtitle" style="font-size:10px;">${escapeHtml(prodReason)}</div>` : ''}
@@ -3160,14 +3107,12 @@ function renderPublishPopover() {
                 : rsRollback?.enabled
                   ? `<span class="pg-badge success">${escapeHtml(rsRollback.badge || 'Ready')}</span>`
                   : `<span class="pg-badge warning">${escapeHtml(rsRollback?.badge || 'Unavailable')}</span>`;
-              const rollbackDisabled = isRunning || stageRunning || prodRunning || !rsRollback?.enabled;
               const rollbackReason = rsRollback?.reason || 'No previous Production revision available to roll back to.';
               const rollbackHtml = deployRows.rollbackRow
                 ? `<details class="pg-pub-stage">
                     <summary class="pg-pub-stage-header-row" style="cursor:pointer;list-style:none;">
                       <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.reload}<span>Rollback Production</span></span>
                       ${rollbackBadge}
-                      <button class="pg-pub-stage-run-btn" type="button" data-req-local-confirm="rollback_prod" ${rollbackDisabled ? 'disabled' : ''} title="${escapeHtml(rollbackReason)}"><span>Rollback</span></button>
                     </summary>
                     <div style="display:flex;flex-direction:column;gap:4px;padding:6px 4px 2px;border-top:1px solid var(--pg-border);margin-top:4px;">
                       <div class="pg-subtitle" style="font-size:10px;">${escapeHtml(rollbackReason)}</div>
@@ -3181,16 +3126,6 @@ function renderPublishPopover() {
                     <div class="pg-actions-row">
                       <button id="btn-confirm-prod" class="pg-btn danger" type="button">Confirm</button>
                       <button id="btn-cancel-prod" class="pg-btn" type="button">Cancel</button>
-                    </div>
-                  </div>`
-                : '';
-              const pendingWfProd = wfProdConfirm.getPending();
-              const wfProdConfirmHtml = pendingWfProd
-                ? `<div class="pg-confirm-box" role="alertdialog" aria-label="Confirm Production Workflow Dispatch">
-                    <span>Confirm <strong>Promote to Production</strong> for <strong>${escapeHtml(confirmProjectLabel)}</strong>?<br /><span class="pg-subtitle mono">${escapeHtml(pendingWfProd.workflowFile)} · ${escapeHtml(pendingWfProd.ref)} · ${escapeHtml(pendingWfProd.remoteSha.slice(0, 7))}</span></span>
-                    <div class="pg-actions-row">
-                      <button id="btn-confirm-wf-prod" class="pg-btn danger" type="button">Confirm</button>
-                      <button id="btn-cancel-wf-prod" class="pg-btn" type="button">Cancel</button>
                     </div>
                   </div>`
                 : '';
@@ -3229,7 +3164,7 @@ function renderPublishPopover() {
                     : '';
               const promoteConfirmHtml = pendingProdAction === 'deploy_prod' ? confirmHtml : '';
               const rollbackConfirmHtml = pendingProdAction === 'rollback_prod' ? confirmHtml : '';
-              return `${stageHtml}${prodHtml}${promoteConfirmHtml}${wfProdConfirmHtml}${rollbackHtml}${rollbackConfirmHtml}${prConfirmHtml}`;
+              return `${stageHtml}${prodHtml}${promoteConfirmHtml}${rollbackHtml}${rollbackConfirmHtml}${prConfirmHtml}`;
             };
             if (adaptive.mode === 'none') {
               return `<div style="display:flex;flex-direction:column;gap:8px;">
@@ -3244,12 +3179,12 @@ function renderPublishPopover() {
                 ${renderDeployRowsHtml()}
               </div>`;
             }
-              const stageRunningForPr =
-                deployDispatchBusy === 'stage' ||
-                Boolean(ciForWs?.stageRun?.status && ciForWs.stageRun.status.toLowerCase() !== 'completed');
-              const prodRunningForPr =
-                deployDispatchBusy === 'prod' ||
-                Boolean(ciForWs?.prodRun?.status && ciForWs.prodRun.status.toLowerCase() !== 'completed');
+              const stageRunningForPr = Boolean(
+                ciForWs?.stageRun?.status && ciForWs.stageRun.status.toLowerCase() !== 'completed',
+              );
+              const prodRunningForPr = Boolean(
+                ciForWs?.prodRun?.status && ciForWs.prodRun.status.toLowerCase() !== 'completed',
+              );
               const ciPendingForPr = Number(ciForWs?.ci?.pending || 0) > 0;
               const anyBusy = isRunning || stageRunningForPr || prodRunningForPr || ciPendingForPr || Boolean(prActionBusy);
               const nothingToPr = g.dirtyCount === 0 && g.aheadCount === 0;
@@ -3272,27 +3207,29 @@ function renderPublishPopover() {
                       ? 'Branch is synced — no local edits or unpushed commits to send.'
                       : 'Push changes and open/update Draft PR';
               const prIsCurrent = nextAction.id === 'send_pr' || nextAction.id === 'merge_pr' || nextAction.id === 'wait_ci';
+              const isReviewerOrOwner = ciForWs?.releaseState?.canReview === true;
               const openPrList = Array.isArray(ciForWs?.openPrs) ? ciForWs!.openPrs! : [];
               const staleBranchesList = Array.isArray(ciForWs?.staleMergedBranches) ? ciForWs!.staleMergedBranches! : [];
               const openPrCardsHtml = openPrList.length > 0
                 ? `<div style="display:flex;flex-direction:column;gap:4px;margin-top:2px;">
                     ${openPrList.map((pr) => {
                       const pillCls = pr.state === 'ready' ? 'success' : pr.state === 'failed' ? 'danger' : 'warning';
+                      const canShowReviewMerge = pr.canMerge && isReviewerOrOwner;
                       return `<div style="display:flex;flex-direction:column;gap:3px;padding:5px 7px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:10.5px;">
                         <div style="display:flex;align-items:center;gap:6px;">
                           <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(`PR #${pr.number} — ${pr.title} (${pr.headRefName} → ${pr.baseRefName})`)}"><strong>PR #${pr.number}</strong> — ${escapeHtml(pr.title)}</span>
                           <span class="pg-badge ${pillCls}" style="font-size:9.5px;flex-shrink:0;">${escapeHtml(pr.badge)}</span>
                         </div>
                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                          <span class="pg-subtitle" style="font-size:10px;flex:1;min-width:0;">${escapeHtml(pr.reason)}</span>
+                          <span class="pg-subtitle" style="font-size:10px;flex:1;min-width:0;">${escapeHtml(pr.canMerge && !isReviewerOrOwner ? 'Ready for reviewer approval on GitHub.' : pr.reason)}</span>
                           ${pr.state === 'failed' && allowMsg ? `<button class="pg-btn primary" type="button" data-fix-open-pr-number="${escapeHtml(String(pr.number))}" data-fix-open-pr-title="${escapeHtml(pr.title)}" data-fix-open-pr-url="${escapeHtml(pr.url)}" data-fix-open-pr-failed="${escapeHtml(String(pr.failed))}" style="height:22px;padding:0 8px;font-size:10px;">${ICONS.sparkles} Fix in Chat</button>` : ''}
-                          <button class="pg-btn ${pr.canMerge ? 'primary' : ''}" type="button" data-open-url="${escapeHtml(pr.url)}" style="height:22px;padding:0 8px;font-size:10px;">${pr.canMerge ? 'Review &amp; Merge on GitHub ↗' : 'Open on GitHub ↗'}</button>
+                          <button class="pg-btn ${canShowReviewMerge ? 'primary' : ''}" type="button" data-open-url="${escapeHtml(pr.url)}" style="height:22px;padding:0 8px;font-size:10px;">${canShowReviewMerge ? 'Review &amp; Merge on GitHub ↗' : 'Open on GitHub ↗'}</button>
                         </div>
                       </div>`;
                     }).join('')}
                   </div>`
                 : '';
-              const staleCleanupHtml = staleBranchesList.length > 0
+              const staleCleanupHtml = staleBranchesList.length > 0 && isReviewerOrOwner
                 ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 6px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:10.5px;">
                     <span class="pg-subtitle" style="font-size:10px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(staleBranchesList.join(', '))}">${staleBranchesList.length} merged branch(es) can be cleaned</span>
                     <button id="btn-clean-stale-branches" class="pg-btn" type="button" ${anyBusy ? 'disabled' : ''} style="height:22px;padding:0 8px;font-size:10px;flex-shrink:0;">Clean Up Merged Branches (${staleBranchesList.length})</button>
@@ -3328,7 +3265,7 @@ function renderPublishPopover() {
                     <button id="btn-ci-refresh" class="pg-pub-link-btn" type="button" ${ciStatusLoading || anyBusy ? 'disabled' : ''} title="${ciStatusLoading ? 'Refreshing CI status…' : 'Refresh CI check status'}">${ciStatusLoading ? 'Refreshing…' : 'Refresh CI'}</button>
                     ${ciForWs?.prUrl && openPrList.length === 0 ? `<button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(ciForWs.prUrl)}">Open PR ↗</button>` : ''}
                     ${showSeparateCiSummary && ciForWs ? `<span>✓ ${ciForWs.ci.passed} passed · ⏳ ${ciForWs.ci.pending} pending · ✗ ${ciForWs.ci.failed} failed</span>` : ''}
-                    ${ciForWs?.prUrl && openPrList.length === 0 ? `<button id="btn-ci-merge-cleanup" class="pg-btn ${ciPassed && !anyBusy ? 'primary' : ''}" type="button" ${!ciPassed || anyBusy ? 'disabled' : ''} style="height:22px;padding:0 8px;font-size:10.5px;" title="${anyBusy ? 'Wait for the current step or deploy to finish.' : ciPassed ? 'Merge PR and delete merged branch' : 'Waiting for CI checks to pass before merging.'}">Merge &amp; Clean Branch</button>` : ''}
+                    ${ciForWs?.prUrl && openPrList.length === 0 ? (isReviewerOrOwner ? `<button id="btn-ci-merge-cleanup" class="pg-btn ${ciPassed && !anyBusy ? 'primary' : ''}" type="button" ${!ciPassed || anyBusy ? 'disabled' : ''} style="height:22px;padding:0 8px;font-size:10.5px;" title="${anyBusy ? 'Wait for the current step or deploy to finish.' : ciPassed ? 'Merge PR and delete merged branch' : 'Waiting for CI checks to pass before merging.'}">Merge &amp; Clean Branch</button>` : `<span>Waiting for reviewer approval on GitHub</span>`) : ''}
                   </div>
                   ${openPrCardsHtml}
                   ${staleCleanupHtml}
@@ -3561,7 +3498,6 @@ function renderPublishPopover() {
       const service = btn.dataset.envFixService || '';
       const projectId = btn.dataset.envFixProject || '';
       const region = btn.dataset.envFixRegion || '';
-      const target = btn.dataset.envFixTarget === 'prod' ? 'prod' : 'stage';
       const val = envFixValueDraft.trim();
       if (!varName || !val) {
         showToast(`Enter a value for ${varName || 'the env var'} first.`);
@@ -3587,9 +3523,7 @@ function renderPublishPopover() {
           return;
         }
         envFixValueDraft = '';
-        showToast(`Set ${varName} on ${service} — re-running deploy…`);
-        if (target === 'stage') (pop.querySelector('#btn-ci-deploy-stage') as HTMLButtonElement | null)?.click();
-        else (pop.querySelector('#btn-ci-promote-prod') as HTMLButtonElement | null)?.click();
+        showToast(`Set ${varName} on ${service}. Re-run the workflow from GitHub Actions when ready.`);
       } finally {
         envFixBusy = false;
         renderPublishPopover();
@@ -3619,56 +3553,6 @@ function renderPublishPopover() {
     });
   });
 
-  pop.querySelectorAll('[data-cancel-workflow-run]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const el = btn as HTMLButtonElement;
-      const runId = el.dataset.cancelWorkflowRun || '';
-      if (!runId || !/^\d+$/.test(runId)) return;
-      el.disabled = true;
-      el.textContent = 'Cancelling…';
-      const res = await callAppTool('app_cancel_workflow_run', { runId });
-      const data = res.structuredContent as { ok?: boolean; error?: string } | undefined;
-      if (res.isError || !data?.ok) {
-        showToast(data?.error || `Could not cancel run #${runId}.`);
-      } else {
-        showToast(`Cancelled run #${runId}.`);
-      }
-      if (snapshot) {
-        const ciRes = await callAppTool('app_get_ci_status', {});
-        const ciData = ciRes.structuredContent as Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'> | undefined;
-        if (ciData && snapshot) {
-          setCiStatusCache(snapshot.workspace, ciData);
-        }
-      }
-      renderPublishPopover();
-    });
-  });
-
-  pop.querySelectorAll('[data-rerun-workflow-target]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const el = btn as HTMLElement;
-      const runId = el.dataset.rerunWorkflowId || '';
-      const target = el.dataset.rerunWorkflowTarget;
-      if (runId && /^\d+$/.test(runId)) {
-        showToast(`Re-running failed jobs only for run #${runId}…`);
-        const res = await callAppTool('app_rerun_failed_workflow_jobs', { runId });
-        const data = res.structuredContent as { ok?: boolean; error?: string } | undefined;
-        showToast(res.isError || !data?.ok ? data?.error || 'Could not re-run failed jobs.' : `Re-running failed jobs for #${runId}.`);
-        if (snapshot) {
-          const ciRes = await callAppTool('app_get_ci_status', {});
-          const ciData = ciRes.structuredContent as Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'> | undefined;
-          if (ciData && snapshot) {
-            setCiStatusCache(snapshot.workspace, ciData);
-            renderPublishPopover();
-          }
-        }
-        return;
-      }
-      if (target === 'stage') (pop.querySelector('#btn-ci-deploy-stage') as HTMLButtonElement | null)?.click();
-      if (target === 'prod') (pop.querySelector('#btn-ci-promote-prod') as HTMLButtonElement | null)?.click();
-    });
-  });
-
   pop.querySelectorAll('[data-fix-workflow-run]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const el = btn as HTMLElement;
@@ -3695,7 +3579,6 @@ function renderPublishPopover() {
     if (!snapshot) return;
     pendingPrAction = 'merge';
     pendingPrWorkspace = snapshot.workspace;
-    wfProdConfirm.cancel();
     renderPublishPopover();
   });
 
@@ -3842,25 +3725,6 @@ function renderPublishPopover() {
     }
   });
 
-  pop.querySelectorAll('[data-run-local-step]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const step = (btn as HTMLElement).dataset.runLocalStep || '';
-      if (step) void triggerStep(step, false);
-    });
-  });
-
-  pop.querySelectorAll('[data-req-local-confirm]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (!snapshot) return;
-      const act = (btn as HTMLElement).dataset.reqLocalConfirm as 'deploy_prod' | 'rollback_prod' | undefined;
-      if (act === 'deploy_prod' || act === 'rollback_prod') {
-        pendingProdAction = act;
-        pendingProdWorkspace = snapshot.workspace;
-        renderPublishPopover();
-      }
-    });
-  });
-
   pop.querySelector('#btn-ci-send-pr')?.addEventListener('click', async () => {
     if (!snapshot) return;
     prePushHookError = '';
@@ -3888,7 +3752,6 @@ function renderPublishPopover() {
       }
     }
     // 2. Auto-generate a strict lowercase Conventional Commit title from commit/branch and open Draft PR directly
-    wfProdConfirm.cancel();
     pendingPrAction = null;
     pendingPrWorkspace = '';
     const autoTitle = suggestConventionalPrTitle({
@@ -3986,131 +3849,6 @@ function renderPublishPopover() {
       renderPublishPopover();
     } else {
       setPrFeedbackFromResult(prRes, snapshot?.stack.baseBranch || 'main');
-      renderPublishPopover();
-    }
-  });
-
-  pop.querySelectorAll('#btn-ci-deploy-stage, #btn-ci-redeploy-stage').forEach((btn) => btn.addEventListener('click', async () => {
-    if (deployDispatchBusy) return;
-    deployDispatchBusy = 'stage';
-    deployDispatchError = '';
-    renderPublishPopover();
-    try {
-      const preRes = await callAppTool('app_check_workflow_preflight', { target: 'stage' });
-      const pre = evaluatePreflightOutcome(preRes as { isError?: boolean; structuredContent?: { ok?: boolean; error?: string; missingVars?: string[]; missingSecrets?: string[]; settingsUrl?: string } });
-      if (!pre.ok) {
-        workflowPreflightCache = {
-          target: 'stage',
-          ok: false,
-          missingVars: pre.missingVars,
-          missingSecrets: pre.missingSecrets,
-          settingsUrl: pre.settingsUrl,
-        };
-        deployDispatchError = pre.error || 'Missing required GitHub Actions config.';
-        showToast(deployDispatchError);
-        return;
-      }
-      workflowPreflightCache = null;
-      const optMissing = (
-        (preRes.structuredContent as { missingOptionalSecrets?: string[] } | undefined)?.missingOptionalSecrets || []
-      );
-      if (optMissing.length > 0) {
-        showToast(`Note: optional secrets skipped (${optMissing.join(', ')}) — dispatching Staging…`);
-      }
-      const res = await callAppTool('app_dispatch_workflow', { target: 'stage' });
-      const dispatchMsg =
-        (res.structuredContent as { reason?: string; error?: string } | undefined)?.reason ||
-        (res.structuredContent as { error?: string } | undefined)?.error ||
-        (res.content?.[0]?.type === 'text' ? res.content[0].text : '') ||
-        'Stage workflow dispatch failed.';
-      if (res.isError) deployDispatchError = dispatchMsg;
-      showToast(res.isError ? dispatchMsg : 'Dispatched Staging workflow.');
-      if (snapshot) {
-        const ciRes = await callAppTool('app_get_ci_status', {});
-        const ciData = ciRes.structuredContent as Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'> | undefined;
-        if (ciData && snapshot) {
-          setCiStatusCache(snapshot.workspace, ciData);
-          void fetchFailedRunSummaryIfNeeded(ciData.stageRun, snapshot.stack.workflows?.stage?.file || 'stage');
-        }
-      }
-    } finally {
-      deployDispatchBusy = null;
-      renderPublishPopover();
-    }
-  }));
-
-  pop.querySelector('#btn-ci-promote-prod')?.addEventListener('click', () => {
-    if (!snapshot) return;
-    const wfFile = snapshot.stack.workflows?.prod?.file || '';
-    const ref = ciStatusCache?.prodRef || snapshot.stack.workflows?.prod?.ref || snapshot.stack.baseBranch || '';
-    const remoteSha = ciStatusCache?.prodRemoteSha || ciStatusCache?.remoteSha || '';
-    if (!remoteSha) {
-      showToast('Refresh CI status first to confirm the exact remote commit SHA.');
-      return;
-    }
-    pendingPrAction = null;
-    pendingPrWorkspace = '';
-    wfProdConfirm.request({ workflowFile: wfFile, ref, remoteSha, workspace: snapshot.workspace });
-    renderPublishPopover();
-  });
-
-  pop.querySelector('#btn-cancel-wf-prod')?.addEventListener('click', () => {
-    wfProdConfirm.cancel();
-    renderPublishPopover();
-  });
-
-  pop.querySelector('#btn-confirm-wf-prod')?.addEventListener('click', async () => {
-    if (!snapshot) return;
-    const currentSha = ciStatusCache?.prodRemoteSha || ciStatusCache?.remoteSha || '';
-    const gate = wfProdConfirm.confirm(currentSha, snapshot.workspace);
-    if (!gate.allowed) {
-      renderPublishPopover();
-      showToast(gate.reason || 'Production confirmation cleared.');
-      return;
-    }
-    if (deployDispatchBusy) return;
-    deployDispatchBusy = 'prod';
-    deployDispatchError = '';
-    renderPublishPopover();
-    try {
-      const preRes = await callAppTool('app_check_workflow_preflight', { target: 'prod' });
-      const pre = evaluatePreflightOutcome(preRes as { isError?: boolean; structuredContent?: { ok?: boolean; error?: string; missingVars?: string[]; missingSecrets?: string[]; settingsUrl?: string } });
-      if (!pre.ok) {
-        workflowPreflightCache = {
-          target: 'prod',
-          ok: false,
-          missingVars: pre.missingVars,
-          missingSecrets: pre.missingSecrets,
-          settingsUrl: pre.settingsUrl,
-        };
-        deployDispatchError = pre.error || 'Missing required GitHub Actions config.';
-        showToast(deployDispatchError);
-        return;
-      }
-      workflowPreflightCache = null;
-      const res = await callAppTool('app_dispatch_workflow', {
-        target: 'prod',
-        confirmProd: true,
-        expectedSha: gate.expectedSha,
-      });
-      const dispatchMsg =
-        (res.structuredContent as { reason?: string; error?: string } | undefined)?.reason ||
-        (res.structuredContent as { error?: string } | undefined)?.error ||
-        (res.content?.[0]?.type === 'text' ? res.content[0].text : '') ||
-        'Production workflow dispatch failed.';
-      if (res.isError) deployDispatchError = dispatchMsg;
-      showToast(res.isError ? dispatchMsg : 'Dispatched Production workflow.');
-      if (snapshot) {
-        const ciRes = await callAppTool('app_get_ci_status', {});
-        const ciData = ciRes.structuredContent as Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'> | undefined;
-        if (ciData && snapshot) {
-          setCiStatusCache(snapshot.workspace, ciData);
-          void fetchFailedRunSummaryIfNeeded(ciData.stageRun, snapshot.stack.workflows?.stage?.file || 'stage');
-        }
-      }
-    } finally {
-      deployDispatchBusy = null;
-      wfProdConfirm.finish();
       renderPublishPopover();
     }
   });
@@ -6302,9 +6040,11 @@ function renderSettingsDrawer() {
                 }
                 ${infoHtml}
                 <button id="btn-apply-ci-checks" class="pg-btn primary" type="button" ${isRunning || selectedCiChecks.size === 0 ? 'disabled' : ''} style="height:28px;font-size:11px;margin-top:2px;justify-content:center;" title="Write .github/workflows/pipegravity-ci.yml with only your selected checks">Apply Selected Checks (${selectedCiChecks.size})</button>
+                <button id="btn-setup-repo-governance" class="pg-btn" type="button" ${isRunning || !g.ghAuthenticated ? 'disabled' : ''} style="height:28px;font-size:11px;margin-top:2px;justify-content:center;" title="${g.ghAuthenticated ? 'Requires Admin/Maintain permission: applies squash-only + auto-delete, protect-main ruleset, CODEOWNERS, and ordered workflows 1-4' : 'Connect your GitHub account first to set up repo ruleset and workflows'}">Setup Default Ruleset &amp; Workflows</button>
               </div>`;
             })()}
-            <div style="display:flex;flex-direction:column;gap:8px;padding-top:4px;border-top:1px solid var(--pg-border);">
+            <div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--pg-border);">
+              <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">Pull Request Rules</span>
               <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--pg-text-secondary);cursor:pointer;">
                 <input id="set-use-pr-template" type="checkbox" ${s.github?.prTemplate ? 'checked' : ''} />
                 <span>Fill PR description from template automatically</span>
@@ -6313,6 +6053,9 @@ function renderSettingsDrawer() {
                 <input id="set-conv-title" type="checkbox" ${s.github?.requireConventionalTitle ? 'checked' : ''} />
                 <span>Require Conventional Commit PR titles (<code>feat: ...</code>)</span>
               </label>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--pg-border);">
+              <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">Push Options</span>
               ${
                 Object.keys(s.github?.pushEnv || {}).length > 0
                   ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 8px;border-radius:6px;background:var(--pg-bg-elevated);font-size:11px;">
@@ -6601,6 +6344,31 @@ function renderSettingsDrawer() {
       });
       const out = res.structuredContent as { ok?: boolean; message?: string } | undefined;
       showToast(out?.message || (res.isError ? 'Could not write CI workflow.' : 'CI workflow updated.'));
+    });
+
+    document.getElementById('btn-setup-repo-governance')?.addEventListener('click', async () => {
+      const btn = document.getElementById('btn-setup-repo-governance') as HTMLButtonElement | null;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Setting up…';
+      }
+      try {
+        const res = await callAppTool('app_setup_repo_governance', {
+          writeWorkflows: true,
+          writeCodeowners: true,
+        });
+        const out = res.structuredContent as { ok?: boolean; error?: string; applied?: string[] } | undefined;
+        showToast(
+          res.isError || !out?.ok
+            ? out?.error || 'Could not configure repo protection and workflows.'
+            : `Configured ${out.applied?.length || 0} governance item(s).`,
+        );
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'Setup Default Ruleset & Workflows';
+        }
+      }
     });
 
     document.getElementById('btn-gh-clean-merged')?.addEventListener('click', async () => {
@@ -8862,8 +8630,6 @@ function renderSettingsDrawer() {
 
 function resetPreviewStateForWorkspaceSwitch(nextWs: string) {
   stopCiAutoPolling();
-  deployDispatchBusy = null;
-  deployDispatchError = '';
   envFixValueDraft = '';
   envFixBusy = false;
   failedRunSummaryCache.clear();
@@ -8900,7 +8666,6 @@ function resetPreviewStateForWorkspaceSwitch(nextWs: string) {
   cloudResourcesError = '';
   cloudReauthRequired = false;
   // Clear all pending publish/deploy confirmations and cached CI state on workspace switch
-  wfProdConfirm.cancel();
   pendingProdAction = null;
   pendingProdWorkspace = '';
   pendingPrAction = null;

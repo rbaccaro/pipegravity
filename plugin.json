@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "pipegravity",
   "displayName": "PipeGravity",
-  "version": "0.6.0",
-  "description": "Live HMR preview, point-and-click UI selector, AGENTS.md project context, Lint & Playwright checks, safe GitHub sync, and Cloud publishing.",
+  "version": "0.7.0",
+  "description": "Live HMR preview, point-and-click UI selector, AGENTS.md project context, Lint & Playwright checks, PR-first GitHub governance, and read-only Hosting release status.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Renato Baccaro",
@@ -25,6 +25,6 @@
   "suggestedPrompts": [
     "Open PipeGravity to launch Live Preview and start building visually",
     "Open PipeGravity to check Lint, Playwright tests, and project instructions",
-    "Open PipeGravity to save a checkpoint, sync GitHub, or publish live"
+    "Open PipeGravity to save a checkpoint, open a PR, or check release status"
   ]
 }
