@@ -5925,14 +5925,14 @@ function renderSettingsDrawer() {
                      return '';
                    })()}`
               : `
-            <div class="pg-subtitle">Not connected to a remote repository yet. Create a private GitHub backup or link an existing repo URL.</div>
+            <div class="pg-subtitle">${!g.ghAuthenticated ? 'Sign in with GitHub to create or connect a repository, open PRs, and unlock automated CI/CD.' : 'Not connected to a remote repository yet. Create a private GitHub repository or link an existing one.'}</div>
             <div class="pg-actions-row">
-              <button id="btn-toggle-publish" class="pg-btn primary" type="button">${ICONS.github} Create GitHub Repo</button>
-              <button id="btn-toggle-remote-url" class="pg-btn" type="button">${ICONS.branch} Connect Git URL</button>
               ${
-                !g.ghAuthenticated && allowMsg
-                  ? `<button id="btn-ask-gh-auth" class="pg-btn" type="button">${ICONS.sparkles} Sign In</button>`
-                  : ''
+                !g.ghAuthenticated
+                  ? `${allowMsg ? `<button id="btn-ask-gh-auth" class="pg-btn primary" type="button">${ICONS.github} Sign In with GitHub</button>` : `<button id="btn-toggle-publish" class="pg-btn primary" type="button">${ICONS.github} Sign In with GitHub</button>`}
+                     <button id="btn-toggle-remote-url" class="pg-pub-link-btn" type="button" style="font-size:10.5px;">Use Git URL instead</button>`
+                  : `<button id="btn-toggle-publish" class="pg-btn primary" type="button">${ICONS.github} Create GitHub Repo</button>
+                     <button id="btn-toggle-remote-url" class="pg-btn" type="button">${ICONS.branch} Connect Git URL</button>`
               }
             </div>
             ${

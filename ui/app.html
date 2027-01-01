@@ -3252,11 +3252,11 @@ ${s.stack}
                          <span style="flex:1;min-width:0;line-height:1.35;">${g(ae)}</span>
                          ${t.ghAuthenticated&&!Qe?'<button id="btn-refresh-repo-perms" class="pg-pub-link-btn" type="button" style="flex-shrink:0;font-size:10px;">Refresh</button>':""}
                        </div>`}return""})()}`:`
-            <div class="pg-subtitle">Not connected to a remote repository yet. Create a private GitHub backup or link an existing repo URL.</div>
+            <div class="pg-subtitle">${t.ghAuthenticated?"Not connected to a remote repository yet. Create a private GitHub repository or link an existing one.":"Sign in with GitHub to create or connect a repository, open PRs, and unlock automated CI/CD."}</div>
             <div class="pg-actions-row">
-              <button id="btn-toggle-publish" class="pg-btn primary" type="button">${T.github} Create GitHub Repo</button>
-              <button id="btn-toggle-remote-url" class="pg-btn" type="button">${T.branch} Connect Git URL</button>
-              ${!t.ghAuthenticated&&i?`<button id="btn-ask-gh-auth" class="pg-btn" type="button">${T.sparkles} Sign In</button>`:""}
+              ${t.ghAuthenticated?`<button id="btn-toggle-publish" class="pg-btn primary" type="button">${T.github} Create GitHub Repo</button>
+                     <button id="btn-toggle-remote-url" class="pg-btn" type="button">${T.branch} Connect Git URL</button>`:`${i?`<button id="btn-ask-gh-auth" class="pg-btn primary" type="button">${T.github} Sign In with GitHub</button>`:`<button id="btn-toggle-publish" class="pg-btn primary" type="button">${T.github} Sign In with GitHub</button>`}
+                     <button id="btn-toggle-remote-url" class="pg-pub-link-btn" type="button" style="font-size:10.5px;">Use Git URL instead</button>`}
             </div>
             ${Kn?`<div class="pg-field-grid" style="padding-top:4px;">
                      <label class="pg-field-label">Git Remote URL (origin)
