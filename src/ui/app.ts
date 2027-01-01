@@ -441,6 +441,7 @@ let selectedCiChecks = new Set<string>(['lint', 'typecheck', 'test', 'build']);
 let selectedCiChecksWorkspace = '';
 let activeCiCheckInfoId = '';
 let autoStartedPreviewWorkspace = '';
+let ciPrefetchedWorkspace = '';
 let failedRunSummaryCache = new Map<string, string>();
 let envFixValueDraft = '';
 let envFixBusy = false;
@@ -2716,22 +2717,23 @@ function renderPublishPopover() {
       !releaseBlocked
         ? (() => {
             const ciForWs = ciStatusCache && ciStatusCache.workspace === snapshot.workspace ? ciStatusCache : null;
-            const ciPassed = Boolean(ciForWs?.ci.ciPassed);
+            const hasBranchPr = Boolean(ciForWs?.prUrl);
+            const ciPassed = hasBranchPr && Boolean(ciForWs?.ci.ciPassed);
             const stageValid = Boolean(ciForWs?.stageValidForHead);
             const stageWf = snapshot.stack.workflows?.stage?.file || '';
             const prodWf = snapshot.stack.workflows?.prod?.file || '';
             const ciBadge = ciStatusLoading
               ? '<span class="pg-badge warning">Checking…</span>'
-              : ciPassed
+              : hasBranchPr && ciPassed
                 ? '<span class="pg-badge success">Passing</span>'
-                : ciForWs && ciForWs.ci.failed > 0
+                : hasBranchPr && ciForWs && ciForWs.ci.failed > 0
                   ? '<span class="pg-badge danger">Failed</span>'
-                  : ciForWs && ciForWs.ci.pending > 0
+                  : hasBranchPr && ciForWs && ciForWs.ci.pending > 0
                     ? '<span class="pg-badge warning">Pending</span>'
                     : g.dirtyCount === 0 && g.aheadCount === 0
                       ? '<span class="pg-badge success">✓ Synced</span>'
                       : '<span class="pg-badge warning">Changes to PR</span>';
-            const failingChecks = ciForWs?.ci.failingChecks || [];
+            const failingChecks = hasBranchPr ? ciForWs?.ci.failingChecks || [] : [];
             const failingHtml = failingChecks.length > 0
               ? `<div style="display:flex;flex-direction:column;gap:4px;padding:4px 4px 6px;">
                   ${failingChecks
@@ -3272,7 +3274,7 @@ function renderPublishPopover() {
               const effectiveCiBadge = singleOpenPr
                 ? `<span class="pg-badge ${singleOpenPr.state === 'ready' ? 'success' : singleOpenPr.state === 'failed' ? 'danger' : 'warning'}">${escapeHtml(singleOpenPr.badge)}</span>`
                 : ciBadge;
-              const showSeparateCiSummary = Boolean(ciForWs && ciForWs.ci.total > 0 && openPrList.length === 0);
+              const showSeparateCiSummary = Boolean(hasBranchPr && ciForWs && ciForWs.ci.total > 0 && openPrList.length === 0);
               const showSeparateFailingHtml = Boolean(
                 failingHtml && (openPrList.length === 0 || openPrList.some((p) => p.state === 'failed')),
               );
@@ -3297,7 +3299,7 @@ function renderPublishPopover() {
                   <div class="pg-subtitle" style="font-size:10.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                     <button id="btn-ci-refresh" class="pg-pub-link-btn" type="button" ${ciStatusLoading || anyBusy ? 'disabled' : ''} title="${ciStatusLoading ? 'Refreshing CI status…' : 'Refresh CI check status'}">${ciStatusLoading ? 'Refreshing…' : 'Refresh CI'}</button>
                     ${ciForWs?.prUrl && openPrList.length === 0 ? `<button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(ciForWs.prUrl)}">Open PR ↗</button>` : ''}
-                    ${showSeparateCiSummary && ciForWs ? `<span>✓ ${ciForWs.ci.passed} passed · ⏳ ${ciForWs.ci.pending} pending · ✗ ${ciForWs.ci.failed} failed</span>` : ''}
+                    ${showSeparateCiSummary && ciForWs ? `<span>✓ ${ciForWs.ci.passed} passed · ⏳ ${ciForWs.ci.pending} pending · ✗ ${ciForWs.ci.failed} failed</span>` : !hasBranchPr && openPrList.length === 0 ? `<span>No open PR</span>` : ''}
                     ${ciForWs?.prUrl && openPrList.length === 0 ? (isReviewerOrOwner ? `<button id="btn-ci-merge-cleanup" class="pg-btn ${ciPassed && !anyBusy ? 'primary' : ''}" type="button" ${!ciPassed || anyBusy ? 'disabled' : ''} style="height:22px;padding:0 8px;font-size:10.5px;" title="${anyBusy ? 'Wait for the current step or deploy to finish.' : ciPassed ? 'Merge PR and delete merged branch' : 'Waiting for CI checks to pass before merging.'}">Merge &amp; Clean Branch</button>` : `<span>Waiting for reviewer approval on GitHub</span>`) : ''}
                   </div>
                   ${openPrCardsHtml}
@@ -5806,15 +5808,17 @@ function renderSettingsDrawer() {
                      if (!showRepoAdmin) {
                        const permText =
                          typeof rsRole?.canAdminRepo !== 'boolean'
-                           ? g.ghAuthenticated
-                             ? 'Could not verify GitHub Admin/Maintain permission yet. Click Refresh or reload PipeGravity if you just updated.'
-                             : 'Connect your GitHub account to verify repo permissions and unlock admin options.'
+                           ? ciStatusLoading
+                             ? 'Checking GitHub permissions…'
+                             : g.ghAuthenticated
+                               ? 'Could not verify GitHub Admin/Maintain permission yet. Click Refresh or reload PipeGravity if you just updated.'
+                               : 'Connect your GitHub account to verify repo permissions and unlock admin options.'
                            : rsRole?.codeownersMismatch
                              ? rsRole.codeownersWarning || 'Listed in CODEOWNERS, but GitHub permission is too low.'
                              : `Your GitHub role (${rsRole?.roleLabel || 'Builder'}) does not include Admin/Maintain + CODEOWNERS ownership for rulesets or CI. To unlock: ask a repo Admin to grant Maintain or Admin under GitHub Settings → Collaborators & teams (and add you to .github/CODEOWNERS if present).`;
                        return `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;padding:6px 8px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:10px;color:var(--pg-text-secondary);">
                          <span style="flex:1;min-width:0;line-height:1.35;">${escapeHtml(permText)}</span>
-                         ${g.ghAuthenticated ? `<button id="btn-refresh-repo-perms" class="pg-pub-link-btn" type="button" style="flex-shrink:0;font-size:10px;">Refresh</button>` : ''}
+                         ${g.ghAuthenticated && !ciStatusLoading ? `<button id="btn-refresh-repo-perms" class="pg-pub-link-btn" type="button" style="flex-shrink:0;font-size:10px;">Refresh</button>` : ''}
                        </div>`;
                      }
                      return `<div style="display:flex;flex-direction:column;gap:5px;padding-top:8px;margin-top:4px;border-top:1px solid var(--pg-border);">
@@ -8921,6 +8925,38 @@ function applySnapshot(
 
   if (next.autoSyncedMessage) {
     showToast(next.autoSyncedMessage);
+  }
+
+  // Pre-fetch GitHub permissions & CI status once per bound workspace so Settings/Publish don't flash restricted on first open
+  if (
+    next.workspaceState === 'bound' &&
+    next.workspace &&
+    next.git?.remoteUrl &&
+    ciPrefetchedWorkspace !== next.workspace &&
+    (ciStatusCache?.workspace !== next.workspace ||
+      typeof ciStatusCache?.releaseState?.canAdminRepo !== 'boolean') &&
+    !ciStatusLoading
+  ) {
+    ciPrefetchedWorkspace = next.workspace;
+    const targetWs = next.workspace;
+    ciStatusLoading = true;
+    void callAppTool('app_get_ci_status', {})
+      .then((ciRes) => {
+        const ciData = ciRes.structuredContent as
+          | Omit<NonNullable<typeof ciStatusCache>, 'workspace' | 'checkedAt'>
+          | undefined;
+        if (ciData && snapshot?.workspace === targetWs) {
+          setCiStatusCache(targetWs, ciData);
+        }
+      })
+      .catch(() => {
+        // non-fatal background prefetch
+      })
+      .finally(() => {
+        ciStatusLoading = false;
+        if (activeDrawer === 'settings') renderSettingsDrawer();
+        if (publishPopoverOpen) renderPublishPopover();
+      });
   }
 
   // Auto-start preview only when neither running nor already starting (avoids racing server-side maybeAutoStartPreview)
