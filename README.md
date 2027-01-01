@@ -83,7 +83,6 @@ No configuration or API keys are required to start. Open PipeGravity from the ch
 ```text
 .github/workflows/
   ci.yml              # 1 · Pull Request Checks (Gate / Deterministic Verify)
-  automerge.yml       # Maintainer-only squash auto-merge (non-draft PRs)
   release.yml         # Checksummed GitHub Release packaging
 mcp/server.mjs        # Bundled MCP stdio entry point
 src/
