@@ -609,7 +609,7 @@ describe('Single-SOT release state machine matrix', () => {
       runs: [],
     });
     expect(errored.status).toBe('unknown');
-    expect(errored.reason).toBe('Unable to check CI status');
+    expect(errored.reason).toBe('Unable to verify upstream status');
 
     // 6. State machine enforces lock for starting, unknown, and failure (with Fix in Chat)
     const smStarting = computeReleasePipelineState({
@@ -625,10 +625,11 @@ describe('Single-SOT release state machine matrix', () => {
       baseBranch: 'main',
       targetBranchSha: SHA_2,
       stageConfigured: true,
-      targetCi: { status: 'unknown', reason: 'Unable to check CI status' },
+      targetCi: { status: 'unknown', reason: 'Unable to verify upstream status' },
     });
     expect(smUnknown.steps.deploy_stage.enabled).toBe(false);
     expect(smUnknown.steps.deploy_stage.badge).toBe('Unknown');
+    expect(smUnknown.steps.deploy_stage.reason).toBe('Unable to verify upstream status');
 
     const smFailed = computeReleasePipelineState({
       baseBranch: 'main',
@@ -696,7 +697,59 @@ describe('Single-SOT release state machine matrix', () => {
     expect(repoOwner.canAccessHosting).toBe(false);
     expect(repoOwner.codeownersMismatch).toBe(false);
 
-    // Admin restricted by CODEOWNERS: GH ADMIN, but NOT listed -> actionable instructions to remove restriction
+    // 7. Full upstream chain: failed Staging deploy & Staging gh error lock Promote (fail-closed)
+    //    while emergency Rollback Production NEVER locks on CI or Staging.
+    const smStageFailed = computeReleasePipelineState({
+      baseBranch: 'main',
+      targetBranchSha: SHA_2,
+      targetCi: { status: 'success', passed: 4, total: 4 },
+      stageConfigured: true,
+      stageDeployedSha: SHA_1,
+      stageHealthy: true,
+      stageRun: { databaseId: '99', status: 'completed', conclusion: 'failure', headSha: SHA_2, url: 'https://github.com/o/r/actions/runs/99' },
+      prodConfigured: true,
+      prodDeployedSha: SHA_1,
+      rollbackConfigured: true,
+      hasPreviousProdRevision: true,
+    });
+    expect(smStageFailed.steps.deploy_prod.enabled).toBe(false);
+    expect(smStageFailed.steps.deploy_prod.badge).toBe('Waiting for Staging');
+    expect(smStageFailed.steps.deploy_prod.secondaryCta).toBe('Fix in Chat');
+    expect(smStageFailed.steps.rollback_prod.enabled).toBe(true);
+    expect(smStageFailed.steps.rollback_prod.requiresConfirm).toBe(true);
+
+    const smStageQueryErr = computeReleasePipelineState({
+      baseBranch: 'main',
+      targetBranchSha: SHA_2,
+      targetCi: { status: 'success', passed: 4, total: 4 },
+      stageConfigured: true,
+      stageQueryError: 'gh api timeout',
+      stageDeployedSha: SHA_1,
+      stageHealthy: true,
+      prodConfigured: true,
+      rollbackConfigured: true,
+      hasPreviousProdRevision: true,
+    });
+    expect(smStageQueryErr.steps.deploy_prod.enabled).toBe(false);
+    expect(smStageQueryErr.steps.deploy_prod.badge).toBe('Unknown');
+    expect(smStageQueryErr.steps.deploy_prod.reason).toBe('Unable to verify upstream status');
+    expect(smStageQueryErr.steps.rollback_prod.enabled).toBe(true);
+
+    const smCiInProgress = computeReleasePipelineState({
+      baseBranch: 'main',
+      targetBranchSha: SHA_2,
+      targetCi: { status: 'in_progress', runId: '77', url: 'https://github.com/o/r/actions/runs/77', reason: 'Waiting for CI…' },
+      stageConfigured: true,
+      prodConfigured: true,
+      rollbackConfigured: true,
+      hasPreviousProdRevision: true,
+    });
+    expect(smCiInProgress.steps.deploy_stage.enabled).toBe(false);
+    expect(smCiInProgress.steps.deploy_stage.badge).toBe('Waiting for CI');
+    expect(smCiInProgress.steps.rollback_prod.enabled).toBe(true);
+    expect(smCiInProgress.steps.rollback_prod.requiresConfirm).toBe(true);
+
+    // 8. Admin restricted by CODEOWNERS: GH ADMIN, but NOT listed -> actionable instructions to remove restriction
     const restrictedAdmin = resolveWorkspaceRole({ ghPermission: 'ADMIN', codeownersContent: co, ghLogin: 'carol', hasCloudAuth: false });
     expect(restrictedAdmin.canAdminRepo).toBe(false);
     expect(restrictedAdmin.codeownersMismatch).toBe(true);

@@ -109,8 +109,11 @@ describe('computeReleasePipelineState', () => {
     expect(state.steps.deploy_stage.reason).toBe('Waiting for Stage deploy #12345 (step: Verify canary)');
     expect(state.steps.stage_e2e.enabled).toBe(false);
     expect(state.steps.deploy_prod.enabled).toBe(false);
+    expect(state.steps.deploy_prod.badge).toBe('Waiting for Staging');
     expect(state.steps.deploy_prod.reason).toBe('Waiting for Stage deploy #12345 (step: Verify canary)');
-    expect(state.steps.rollback_prod.enabled).toBe(false);
+    // Emergency rollback must NEVER lock on CI or Staging runs (only guarded by explicit confirmation)
+    expect(state.steps.rollback_prod.enabled).toBe(true);
+    expect(state.steps.rollback_prod.requiresConfirm).toBe(true);
   });
 
   it('locks Deploy to Staging as Up to Date when Stage matches HEAD, while unlocking Promote if Prod is behind', () => {
