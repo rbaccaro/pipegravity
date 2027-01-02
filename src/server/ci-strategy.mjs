@@ -693,9 +693,19 @@ function isSecretOptionalInContent(content, secretName) {
  */
 function detectHostingProviderMeta(workflows, varValues) {
   const joined = workflows.map((w) => String(w?.content || '')).join('\n');
+  const getFromWorkflow = (key) => {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const exprDefaultRe = new RegExp(`^\\s*${escaped}:\\s*\\$\\{\\{[^}]*\\|\\|\\s*['"]([^'"]+)['"]\\s*\\}\\}`, 'm');
+    const exprMatch = joined.match(exprDefaultRe);
+    if (exprMatch?.[1]) return exprMatch[1].trim();
+    const literalRe = new RegExp(`^\\s*${escaped}:\\s*['"]?([^\\s'"#$]+)['"]?\\s*$`, 'm');
+    const litMatch = joined.match(literalRe);
+    if (litMatch?.[1]) return litMatch[1].trim();
+    return '';
+  };
   const get = (...keys) => {
     for (const k of keys) {
-      const v = String(varValues[k] || '').trim();
+      const v = String(varValues[k] || '').trim() || getFromWorkflow(k);
       if (v) return v;
     }
     return '';

@@ -42,6 +42,10 @@ import {
   sanitizeCommandOrLog,
 } from '../server/publish-pipeline.mjs';
 import {
+  resolveBranchMentalModel,
+  resolveRoleAwareCtaLabel,
+} from '../server/release-state-machine.mjs';
+import {
   AUX_PANE_TIMEOUT_MS,
   UI_MESSAGE_TIMEOUT_MS,
   UPDATE_CONTEXT_TIMEOUT_MS,
@@ -292,6 +296,7 @@ let ciStatusCache: {
   prodRemoteSha?: string;
   prHeadSha?: string;
   prUrl: string;
+  prNumber?: number;
   openPrs?: Array<{
     number: number;
     title: string;
@@ -368,6 +373,7 @@ let ciStatusCache: {
     codeownersWarning?: string;
     nextAction?: { id: string; label: string; reason: string; blocked: boolean };
     steps: {
+      pr?: { status: string; label?: string; badge?: string; reason?: string; runUrl?: string };
       target_ci?: { status: string; label?: string; badge: string; reason: string; runId?: string; runUrl?: string };
       deploy_stage?: { status: string; badge: string; enabled: boolean; primaryCta: string; secondaryCta?: string; reason: string; imageDigest?: string; runId?: string; runUrl?: string };
       deploy_prod?: { status: string; badge: string; enabled: boolean; primaryCta: string; secondaryCta?: string; reason: string; imageDigest?: string };
@@ -1383,6 +1389,9 @@ function setPublishPopoverOpen(open: boolean) {
   $('publish-popover').classList.toggle('open', publishPopoverOpen);
   syncNavHighlights();
   if (publishPopoverOpen) {
+    if (document.activeElement?.tagName === 'IFRAME') {
+      (document.activeElement as HTMLElement).blur();
+    }
     renderPublishPopover();
     if (snapshot?.git.isRepo && !ciStatusLoading) {
       const wsAtOpen = snapshot.workspace;
@@ -2333,17 +2342,7 @@ function computePublishCtaState(snap: PipeGravitySnapshot): {
   if (rsPrd?.status === 'running') pendingLinks.push('Prod running');
   if (rsRbk?.status === 'running') pendingLinks.push('Rollback running');
   const anyRemoteFailed = rsStg?.status === 'failed' || rsPrd?.status === 'failed' || rsRbk?.status === 'failed';
-  const hasPendingLinks = pendingLinks.length > 0;
   const needsRepublish = doesWorkspaceNeedRepublish(snap);
-
-  const dotClass: 'error' | 'warn' | 'live' | '' =
-    !isRunActive && (hasPreviewErr || lastRunFailed || anyRemoteFailed)
-      ? 'error'
-      : isRunActive || (!hasPreviewErr && !anyRemoteFailed && (needsPreviewFirst || needsRepublish || hasPendingLinks))
-        ? 'warn'
-        : Boolean(snap.stack.prodUrl || snap.stack.stageUrl || snap.git.remoteUrl)
-          ? 'live'
-          : '';
 
   const ghC = resolveGithubConnectionState({
     githubAccount: snap.stack.githubAccount || snap.stack.github?.account || '',
@@ -2368,28 +2367,56 @@ function computePublishCtaState(snap: PipeGravitySnapshot): {
     hasStaging: hasStg,
     hasProduction: hasPrd,
   });
-  const label =
-    adapt.mode === 'none'
-      ? adapt.primaryLabel
-      : rsRbk?.status === 'running'
-        ? 'Rolling back…'
-        : rsPrd?.status === 'running' || rsStg?.status === 'running'
-          ? 'Deploying…'
-          : anyRemoteFailed || lastRunFailed || hasPreviewErr
-            ? 'Fix Failure'
-            : snap.git.isRepo && (snap.git.dirtyCount > 0 || snap.git.aheadCount > 0)
-              ? 'Open PR'
-              : rsStg?.status === 'idle' && /update/i.test(rsStg.badge || '')
-                ? 'Deploy Stage'
-                : rsPrd?.status === 'idle' && /update/i.test(rsPrd.badge || '')
-                  ? 'Promote Prod'
-                  : needsRepublish
-                    ? 'Republish'
-                    : adapt.primaryLabel;
+  const ciForWs = ciStatusCache?.workspace === snap.workspace ? ciStatusCache : null;
+  const rsPr = rs?.steps?.pr;
+  const branchModel = resolveBranchMentalModel({
+    isRepo: snap.git.isRepo,
+    branch: snap.git.branch,
+    baseBranch: snap.stack.baseBranch || snap.git.defaultBranch || 'main',
+    dirtyCount: snap.git.dirtyCount,
+    aheadCount: snap.git.aheadCount,
+    behindCount: snap.git.behindCount,
+    baseBehindCount: snap.git.baseBehindCount,
+    hasOpenPr: Boolean(ciForWs?.prUrl),
+    prNumber:
+      ciForWs?.prNumber ??
+      ciForWs?.openPrs?.find((p) => p.headRefName === snap.git.branch)?.number ??
+      null,
+    prMergeable: ciForWs?.prUrl ? (rsPr?.status === 'blocked' ? false : null) : null,
+    prStepStatus: rsPr?.status || '',
+    canReview: rs?.canReview,
+    canDeploy: rs?.canDeploy,
+  });
+  const stageBehind = Boolean(rsStg?.status === 'idle' && /update/i.test(rsStg.badge || ''));
+  const prodBehind = Boolean(rsPrd?.status === 'idle' && /update/i.test(rsPrd.badge || ''));
+  const hasAnyLink = Boolean(snap.stack.prodUrl || snap.stack.stageUrl || snap.git.remoteUrl);
+  const roleCta = resolveRoleAwareCtaLabel({
+    mode: adapt.mode,
+    fallbackLabel: adapt.primaryLabel,
+    role: rs?.role || '',
+    canReview: rs?.canReview,
+    canDeploy: rs?.canDeploy,
+    rollbackRunning: rsRbk?.status === 'running',
+    deployRunning: rsPrd?.status === 'running' || rsStg?.status === 'running',
+    hasPreviewError: hasPreviewErr,
+    lastRunFailed,
+    anyRemoteDeployFailed: anyRemoteFailed,
+    hasConflict: branchModel.hasConflict,
+    onFeatureBranch: branchModel.onFeatureBranch,
+    behindBase: branchModel.behindBase,
+    hasLocalEdits: branchModel.hasLocalEdits,
+    hasOpenPr: Boolean(ciForWs?.prUrl),
+    prPending: Number(ciForWs?.ci?.pending || 0),
+    prChecksGreen: Boolean(ciForWs?.prUrl && ciForWs?.ci?.ciPassed),
+    stageBehind,
+    prodBehind,
+    needsRepublish,
+    hasAnyLink,
+  });
 
   return {
-    label,
-    dotClass,
+    label: roleCta.label,
+    dotClass: roleCta.dotClass,
     pendingLinks,
     anyRemoteFailed,
     needsPreviewFirst,
@@ -2902,17 +2929,47 @@ function renderPublishPopover() {
     ciStatusCache && ciStatusCache.workspace === snapshot.workspace
       ? String(ciStatusCache.releaseState?.nextAction?.reason || '').trim()
       : '';
+  const rsRole = ciStatusCache?.workspace === snapshot.workspace ? ciStatusCache.releaseState : null;
+  const branchModel = resolveBranchMentalModel({
+    isRepo: g.isRepo,
+    branch: g.branch,
+    baseBranch: snapshot.stack.baseBranch || g.defaultBranch || 'main',
+    dirtyCount: g.dirtyCount,
+    aheadCount: g.aheadCount,
+    behindCount: g.behindCount,
+    baseBehindCount: g.baseBehindCount,
+    hasOpenPr: Boolean(ciStatusCache?.workspace === snapshot.workspace && ciStatusCache?.prUrl),
+    prNumber:
+      ciStatusCache?.workspace === snapshot.workspace
+        ? ciStatusCache?.prNumber ??
+          ciStatusCache?.openPrs?.find((p) => p.headRefName === g.branch)?.number ??
+          null
+        : null,
+    prMergeable:
+      ciStatusCache?.workspace === snapshot.workspace && ciStatusCache?.prUrl
+        ? rsRole?.steps?.pr?.status === 'blocked'
+          ? false
+          : null
+        : null,
+    prStepStatus: rsRole?.steps?.pr?.status || '',
+    canReview: rsRole?.canReview,
+    canDeploy: rsRole?.canDeploy,
+  });
   const statusLine = hasPreviewErrors
     ? `Fix ${capturedErrors.length} preview error${capturedErrors.length === 1 ? '' : 's'} before releasing`
     : needsPreviewFirst
       ? 'Start Live Preview & inspect changes before PR or deploy'
-      : dirtyOrUnpushed
-        ? `${g.dirtyCount > 0 ? `${g.dirtyCount} edited` : ''}${g.dirtyCount > 0 && g.aheadCount > 0 ? ' · ' : ''}${g.aheadCount > 0 ? `${g.aheadCount} unpushed` : ''} on ${g.branch}`
-        : rsNextReason
-          ? rsNextReason
-          : g.isRepo
-            ? `Ready on branch ${g.branch}`
-            : 'Ready in local workspace';
+      : branchModel.subtitle
+        ? branchModel.subtitle
+        : dirtyOrUnpushed
+          ? `${g.dirtyCount > 0 ? `${g.dirtyCount} edited` : ''}${g.dirtyCount > 0 && g.aheadCount > 0 ? ' · ' : ''}${g.aheadCount > 0 ? `${g.aheadCount} unpushed` : ''} on ${g.branch}`
+          : rsRole && !rsRole.canDeploy
+            ? `On ${g.branch} · deploys handled by Release Owner`
+            : rsNextReason
+              ? rsNextReason
+              : g.isRepo
+                ? `Ready on branch ${g.branch}`
+                : 'Ready in local workspace';
 
   pop.innerHTML = `
     <div style="display:flex;flex-direction:column;gap:2px;">
@@ -3614,8 +3671,17 @@ function renderPublishPopover() {
                   }
                   return `<span style="${chipStyle(state)}">${inner}</span>`;
                 };
+                const workingBranchBorder =
+                  branchModel.chipState === 'error'
+                    ? 'var(--pg-danger)'
+                    : branchModel.chipState === 'drift'
+                      ? 'var(--pg-warning)'
+                      : 'var(--pg-success)';
+                const workingBranchChip = branchModel.onFeatureBranch
+                  ? `<span style="display:inline-flex;align-items:center;gap:3px;white-space:nowrap;flex-shrink:0;padding:2px 6px;border-radius:999px;border:1px solid ${workingBranchBorder};background:var(--pg-bg-surface);color:var(--pg-text-primary);" title="${escapeHtml(branchModel.subtitle || branchModel.chipLabel)}"><strong>${escapeHtml(branchModel.chipLabel)}</strong>${branchModel.chipMeta ? ` <code>${escapeHtml(branchModel.chipMeta)}</code>` : ''}</span><span style="flex-shrink:0;">→</span>`
+                  : '';
                 return `<div style="display:flex;align-items:center;justify-content:space-between;gap:3px;flex-wrap:nowrap;overflow-x:auto;padding:4px 6px;border-radius:7px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:9.5px;color:var(--pg-text-muted);" data-version-compare="1" title="${escapeHtml(hintText)}">
-                  <span style="${chipStyle(mainSha ? 'ok' : 'missing')}"><strong>${escapeHtml(baseName)}</strong> <code>${escapeHtml(mainSha || '—')}</code></span>
+                  ${workingBranchChip}<span style="${chipStyle(mainSha ? 'ok' : 'missing')}"><strong>${escapeHtml(baseName)}</strong> <code>${escapeHtml(mainSha || '—')}</code></span>
                   ${hasStage ? `<span style="flex-shrink:0;">→</span>${envChip('stage', stageSha, stageChipState, stageUrl, stageMatch ? '✓' : stageSha ? '↑' : '')}` : ''}
                   ${hasProd ? `<span style="flex-shrink:0;">→</span>${envChip('prod', prodSha, prodChipState, prodUrl, prodMatch ? '✓' : prodSha ? '↑' : '')}` : ''}
                 </div>`;
@@ -5701,18 +5767,6 @@ function renderSettingsDrawer() {
               <button id="btn-export-config" class="pg-btn" type="button">Export JSON</button>
               <button id="btn-reset-settings" class="pg-btn" ${!snapshot.hasLocalOverrides ? 'disabled' : ''} type="button">Reset</button>
               ${s.hasConfigFile && s.configFileUri ? `<button id="btn-open-config-file" class="pg-file-chip" type="button">.pipegravity.json ↗</button>` : ''}
-            </div>
-          </div>
-        </details>
-        <details class="pg-details" data-preview-details="automation">
-          <summary style="font-size:10.5px;">Automation — ${snapshot.autoHeal ? 'Auto-Fix On' : 'Auto-Fix Off'}</summary>
-          <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
-            <div class="pg-switch-row">
-              <div>
-                <strong style="font-size:12px;">Auto-Fix Preview Errors</strong>
-                <div class="pg-subtitle">Quietly ask Antigravity to fix new preview or check errors in the background.</div>
-              </div>
-              <input id="toggle-auto-heal" class="pg-toggle-input" type="checkbox" ${snapshot.autoHeal ? 'checked' : ''} aria-label="Auto-Fix Preview Errors" />
             </div>
           </div>
         </details>
@@ -7818,13 +7872,16 @@ function renderSettingsDrawer() {
 
     // Hosting tab lists strictly hosting/deployment workflows (pure CI workflows live in Settings -> Git).
     const detectedHostingWfCount = [detectedStageWf, detectedProdWf, detectedRollbackWf].filter(Boolean).length;
-    const hostingWorkflowsDetailsHtml = `<details class="pg-details" data-hosting-details="workflows">
-        <summary style="font-size:10.5px;">${hasExistingDeployWorkflows ? 'Hosting Workflows' : 'Deployment Workflows (Any Host)'} — ${detectedHostingWfCount}/3 detected</summary>
-        <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+    const hostingWorkflowsDetailsHtml = `<div class="pg-subcard" data-hosting-details="workflows">
+        <div class="pg-card-head">
+          <strong style="font-size:12.5px;">${hasExistingDeployWorkflows ? 'Hosting Workflows' : 'Deployment Workflows (Any Host)'}</strong>
+          <span class="pg-badge" style="font-size:9.5px;font-weight:500;">${detectedHostingWfCount}/3 detected</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
           <div class="pg-subtitle" style="font-size:11px;line-height:1.4;">
             ${
               hasExistingDeployWorkflows
-                ? 'Audit and manage the hosting connection or keyless OIDC / WIF setup using the deployment workflows below:'
+                ? 'Deployment workflows for Staging, Production, and Rollback:'
                 : "Works with Cloud Run, Firebase, Vercel, Netlify, AWS, Fly, or any host. Generate the hosting workflows matching PipeGravity's proven pipeline:"
             }
           </div>
@@ -7833,13 +7890,12 @@ function renderSettingsDrawer() {
             ${wfCheckRow('Promote to Production', detectedProdWf, 'promote-production.yml')}
             ${wfCheckRow('Rollback Production', detectedRollbackWf, 'rollback-production.yml')}
           </div>
-          <div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;">
-            ${allowMsg ? `<button id="btn-send-agnostic-wf-prompt" class="pg-btn primary" type="button">${ICONS.sparkles} ${hasExistingDeployWorkflows ? 'Manage Hosting in Chat' : 'Build Workflows in Chat'}</button>` : ''}
-            ${allowMsg ? `<button id="btn-manage-wif-chat" class="pg-btn" type="button">${readiness?.usesOidc ? 'Manage WIF' : 'Setup WIF'}</button>` : ''}
-            <button id="btn-copy-agnostic-wf-prompt" class="pg-btn" type="button">Copy Prompt</button>
+          <div class="pg-actions-row" style="flex-wrap:nowrap;justify-content:flex-end;gap:5px;padding-top:4px;border-top:1px solid var(--pg-border);align-items:center;">
+            ${allowMsg ? `<button id="btn-send-agnostic-wf-prompt" class="pg-btn primary" type="button" style="height:28px;font-size:11px;white-space:nowrap;" title="${hasExistingDeployWorkflows ? 'Audit &amp; manage hosting workflows in chat' : 'Generate hosting workflows in chat'}">${ICONS.sparkles} ${hasExistingDeployWorkflows ? 'Manage' : 'Build'}</button>` : ''}
+            <button id="btn-copy-agnostic-wf-prompt" class="pg-btn" type="button" style="width:28px;height:28px;padding:0;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;" title="Copy hosting workflow prompt" aria-label="Copy prompt">${ICONS.copy}</button>
           </div>
         </div>
-      </details>`;
+      </div>`;
 
     const stageLiveUrl = String(draft.stageUrl || s.stageUrl || '').trim();
     const prodLiveUrl = String(draft.prodUrl || s.prodUrl || '').trim();
@@ -7897,32 +7953,6 @@ function renderSettingsDrawer() {
           ? 'check error'
           : '0 gaps';
 
-    // Minimal top card visible to everyone (non-admins & unknown permissions see live links + active SHAs only).
-    const liveEnvSimpleRow = (label: string, sha: string, url: string) =>
-      sha || url
-        ? `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;min-width:0;">
-             <span class="pg-subtitle" style="font-size:10.5px;flex-shrink:0;">${escapeHtml(label)}</span>
-             <span style="display:inline-flex;align-items:baseline;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
-               ${sha ? `<code style="font-size:10px;">${escapeHtml(sha)}</code>` : ''}
-               ${url ? `<button class="pg-pub-link-btn" data-ext-url="${escapeHtml(url)}" type="button" style="font-size:10.5px;">Live ↗</button>` : ''}
-             </span>
-           </div>`
-        : '';
-    const liveEnvRowsHtml = [
-      liveEnvSimpleRow('Staging', stageActiveSha, stageLiveUrl),
-      liveEnvSimpleRow('Production', prodActiveSha, prodLiveUrl),
-    ].filter(Boolean).join('');
-    const liveEnvironmentsCardHtml = `<div class="pg-subcard" data-hosting-live-environments="1">
-      <div class="pg-card-head">
-        <strong style="font-size:12.5px;">Live Environments</strong>
-      </div>
-      ${
-        liveEnvRowsHtml
-          ? `<div style="display:flex;flex-direction:column;gap:4px;">${liveEnvRowsHtml}</div>`
-          : `<div class="pg-subtitle" style="font-size:10.5px;">No live environments configured yet.</div>`
-      }
-    </div>`;
-
     let hostingNotesDetailsHtml = '';
     const stageDbLabel = String(readiness?.stageDatabase || '').trim();
     const prodDbLabel = String(readiness?.prodDatabase || '').trim();
@@ -7933,12 +7963,14 @@ function renderSettingsDrawer() {
       const showDefaultUrl = Boolean(cleanDefault && cleanDefault !== cleanUrl);
       return Boolean(svc || sha || url || db || defaultUrl)
         ? `<div style="display:flex;flex-direction:column;gap:2px;padding-top:4px;border-top:1px solid var(--pg-border);">
-             <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;min-width:0;">
-               <span class="pg-subtitle" style="font-size:10px;flex-shrink:0;">${escapeHtml(label)}</span>
+             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;min-width:0;">
+               <span style="display:inline-flex;align-items:center;gap:4px;flex-shrink:0;">
+                 <span class="pg-subtitle" style="font-size:10px;">${escapeHtml(label)}</span>
+                 ${url ? `<button class="pg-pub-link-btn" data-ext-url="${escapeHtml(url)}" type="button" style="display:inline-flex;align-items:center;padding:1px;opacity:0.85;" title="${escapeHtml(`Open ${label} (${url})`)}" aria-label="${escapeHtml(`Open ${label}`)}">${ICONS.external}</button>` : ''}
+               </span>
                <span style="display:inline-flex;align-items:baseline;gap:6px;flex-wrap:wrap;justify-content:flex-end;min-width:0;">
                  ${svc || sha ? `<code style="font-size:10px;">${escapeHtml([svc, sha].filter(Boolean).join(' · '))}</code>` : ''}
                  ${db ? `<code style="font-size:9.5px;opacity:0.85;" title="${escapeHtml(`${label} database`)}">db:${escapeHtml(db)}</code>` : ''}
-                 ${url ? `<button class="pg-pub-link-btn" data-ext-url="${escapeHtml(url)}" type="button" style="font-size:10px;">Live ↗</button>` : ''}
                </span>
              </div>
              ${
@@ -7955,16 +7987,17 @@ function renderSettingsDrawer() {
 
     const hostingAdminOverviewSummary =
       authStatus === 'connected' ? effectiveProvider : `${effectiveProvider} · ${authStatusLabel}`;
-    const environmentsReadOnlyCardHtml = `<details class="pg-details" data-hosting-environments-readonly="1" data-hosting-details="overview" ${showHostingEditForm || confirmHostingDisconnect ? 'open' : ''}>
-      <summary style="font-size:10.5px;">Hosting Overview — ${escapeHtml(hostingAdminOverviewSummary)}</summary>
-      <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+    const environmentsReadOnlyCardHtml = `<div class="pg-subcard" data-hosting-environments-readonly="1" data-hosting-details="overview">
       <div class="pg-card-head">
+        <strong style="font-size:12.5px;">Hosting Overview</strong>
         <span style="display:inline-flex;align-items:center;gap:6px;">
+          <span class="pg-badge" style="font-size:9.5px;font-weight:500;">${escapeHtml(hostingAdminOverviewSummary)}</span>
           ${authStatus !== 'connected' ? `<span class="pg-badge ${authBadgeClass}">${escapeHtml(authStatusLabel)}</span>` : ''}
           <button id="btn-rescan-gh-hosting" class="pg-pub-link-btn" type="button" ${ghHostingReadinessLoading ? 'disabled' : ''}>${ghHostingReadinessLoading ? 'Checking…' : 'Refresh'}</button>
+          ${readiness?.consoleUrl ? `<button class="pg-pub-link-btn" data-ext-url="${escapeHtml(readiness.consoleUrl)}" type="button">Cloud Console ↗</button>` : ''}
         </span>
-        ${readiness?.consoleUrl ? `<button class="pg-pub-link-btn" data-ext-url="${escapeHtml(readiness.consoleUrl)}" type="button">Cloud Console ↗</button>` : ''}
       </div>
+      <div style="display:flex;flex-direction:column;gap:6px;">
       ${(() => {
         if (ghHostingReadinessLoading && !readiness) {
           return `<div class="pg-subtitle" style="font-size:10.5px;">Checking hosting provider, auth status, and workflows (non-interactive, zero secrets)…</div>`;
@@ -7991,9 +8024,6 @@ function renderSettingsDrawer() {
                ${hasEnvRow('Staging', effectiveStageSvc, stageActiveSha, stageLiveUrl, stageDbLabel, s.stageDefaultUrl || '')}
                ${hasEnvRow('Production', effectiveProdSvc, prodActiveSha, prodLiveUrl, prodDbLabel, s.prodDefaultUrl || '')}
              </div>`;
-        const driftHtml = hasEnvDrift && promoteWfUrl
-          ? `<div class="pg-subtitle" style="font-size:10px;">Staging (<code>${escapeHtml(stageActiveSha)}</code>) is ahead of Production (<code>${escapeHtml(prodActiveSha)}</code>) · <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(promoteWfUrl)}" type="button">Promote on GitHub ↗</button></div>`
-          : '';
         const authDetailHtml = readiness?.authDetail && !readiness?.usesOidc
           ? `<div class="pg-subtitle" style="font-size:10px;line-height:1.35;">${escapeHtml(readiness.authDetail)}</div>`
           : '';
@@ -8022,27 +8052,56 @@ function renderSettingsDrawer() {
         const errHtml = readiness?.queryError
           ? `<div class="pg-subtitle" style="font-size:10px;color:var(--pg-warning);">${escapeHtml(readiness.queryError)}</div>`
           : '';
-        hostingNotesDetailsHtml = hasReadinessNotes
-          ? `<details class="pg-details" data-hosting-details="oidc">
-               <summary style="font-size:10.5px;">${readiness?.usesOidc ? 'Advanced: OIDC / WIF details' : 'Checks &amp; Notes'} — ${escapeHtml(readinessSummaryText)}</summary>
-               <div style="display:flex;flex-direction:column;gap:5px;margin-top:5px;">
-                 ${driftHtml}
-                 ${authDetailHtml}
-                 ${oidcEnvNoteHtml}
-                 ${gapListHtml}
-                 ${errHtml}
-               </div>
-             </details>`
-          : '';
+        hostingNotesDetailsHtml = `<div class="pg-subcard" data-hosting-details="oidc">
+             <div class="pg-card-head">
+               <strong style="font-size:12.5px;">${readiness?.usesOidc ? 'Advanced: OIDC / WIF details' : 'Keyless Auth (OIDC / WIF)'}</strong>
+               <span class="pg-badge ${readiness?.usesOidc ? 'success' : ''}" style="font-size:9.5px;font-weight:500;">${readiness?.usesOidc ? escapeHtml(readinessSummaryText) : 'Not configured'}</span>
+             </div>
+             <div class="pg-subtitle" style="font-size:10.5px;line-height:1.4;">Lets GitHub Actions sign in to your cloud with short-lived tokens instead of stored password keys — used by deploys, rollbacks, migrations, and any cloud job.</div>
+             ${
+               hasReadinessNotes
+                 ? `<div style="display:flex;flex-direction:column;gap:5px;padding-top:4px;border-top:1px solid var(--pg-border);">
+                      ${authDetailHtml}
+                      ${oidcEnvNoteHtml}
+                      ${gapListHtml}
+                      ${errHtml}
+                    </div>`
+                 : ''
+             }
+             ${
+               allowMsg
+                 ? `<div class="pg-actions-row" style="flex-wrap:nowrap;justify-content:flex-end;gap:5px;padding-top:4px;border-top:1px solid var(--pg-border);align-items:center;">
+                      <button id="btn-manage-wif-chat" class="pg-btn" type="button" style="height:28px;font-size:11px;white-space:nowrap;" title="${readiness?.usesOidc ? 'Manage keyless OIDC / WIF setup in chat' : 'Set up keyless OIDC / WIF in chat'}">${ICONS.shield} ${readiness?.usesOidc ? 'Manage WIF' : 'Setup WIF'}</button>
+                    </div>`
+                 : ''
+             }
+           </div>`;
         return `<div style="display:flex;flex-direction:column;gap:6px;">
           ${badges.length > 0 ? `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">${badges.join('')}</div>` : ''}
           ${metaGridHtml}
         </div>`;
       })()}
-      <div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;padding-top:6px;border-top:1px solid var(--pg-border);align-items:center;">
-        ${allowMsg ? `<button id="btn-hosting-reconnect" class="pg-btn" type="button">Reconnect</button>` : ''}
-        <button id="btn-hosting-edit-toggle" class="pg-btn" type="button">${showHostingEditForm ? 'Close Editor' : 'Edit Target'}</button>
-        ${hasAnyHostingBinding ? `<button id="btn-hosting-disconnect-req" class="pg-btn" type="button">Disconnect</button>` : ''}
+      <div data-hosting-edit-form="1" style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--pg-border);">
+        <div style="display:flex;flex-direction:column;gap:2px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;min-width:0;">
+            <label for="host-edit-stage-url" class="pg-subtitle" style="font-size:10px;flex-shrink:0;">Staging URL</label>
+            <input id="host-edit-stage-url" class="pg-input mono" style="height:24px;font-size:10.5px;flex:1;max-width:240px;text-align:right;" type="url" placeholder="https://stage.example.com" value="${escapeHtml(stageLiveUrl)}" />
+          </div>
+          ${s.stageDefaultUrl ? `<div style="display:flex;justify-content:flex-end;font-size:9px;color:var(--pg-text-muted);"><span>Default:&nbsp;</span><button class="pg-pub-link-btn" data-ext-url="${escapeHtml(s.stageDefaultUrl)}" type="button" style="font-size:9px;opacity:0.85;">${escapeHtml(s.stageDefaultUrl.replace(/^https?:\/\//i, ''))} ↗</button></div>` : `<div style="display:flex;justify-content:flex-end;font-size:9px;color:var(--pg-text-muted);opacity:0.7;">Default URL appears after live cloud fetch or deploy.</div>`}
+        </div>
+        <div style="display:flex;flex-direction:column;gap:2px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;min-width:0;">
+            <label for="host-edit-prod-url" class="pg-subtitle" style="font-size:10px;flex-shrink:0;">Production URL</label>
+            <input id="host-edit-prod-url" class="pg-input mono" style="height:24px;font-size:10.5px;flex:1;max-width:240px;text-align:right;" type="url" placeholder="https://example.com" value="${escapeHtml(prodLiveUrl)}" />
+          </div>
+          ${s.prodDefaultUrl ? `<div style="display:flex;justify-content:flex-end;font-size:9px;color:var(--pg-text-muted);"><span>Default:&nbsp;</span><button class="pg-pub-link-btn" data-ext-url="${escapeHtml(s.prodDefaultUrl)}" type="button" style="font-size:9px;opacity:0.85;">${escapeHtml(s.prodDefaultUrl.replace(/^https?:\/\//i, ''))} ↗</button></div>` : `<div style="display:flex;justify-content:flex-end;font-size:9px;color:var(--pg-text-muted);opacity:0.7;">Default URL appears after live cloud fetch or deploy.</div>`}
+        </div>
+      </div>
+      <div class="pg-actions-row" style="flex-wrap:nowrap;justify-content:flex-end;gap:5px;padding-top:6px;border-top:1px solid var(--pg-border);align-items:center;">
+        <button id="btn-hosting-edit-export" class="pg-btn" type="button" style="width:28px;height:28px;padding:0;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;" title="Save &amp; export .pipegravity.json" aria-label="Save and export .pipegravity.json" ${hostingEditBusy ? 'disabled' : ''}>${ICONS.download}</button>
+        ${allowMsg ? `<button id="btn-hosting-reconnect" class="pg-btn" type="button" style="width:28px;height:28px;padding:0;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;" title="Reconnect hosting provider &amp; re-link resources" aria-label="Reconnect hosting provider">${ICONS.plug}</button>` : ''}
+        ${hasAnyHostingBinding ? `<button id="btn-hosting-disconnect-req" class="pg-btn" type="button" style="width:28px;height:28px;padding:0;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;" title="Disconnect hosting from this workspace only" aria-label="Disconnect hosting from this workspace">${ICONS.unlink}</button>` : ''}
+        <button id="btn-hosting-edit-save" class="pg-btn primary" type="button" style="width:28px;height:28px;padding:0;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;" title="${hostingEditBusy ? 'Saving custom URLs…' : 'No changes to save'}" aria-label="Save custom domain URLs" disabled>${ICONS.check}</button>
       </div>
       ${
         confirmHostingDisconnect
@@ -8055,57 +8114,8 @@ function renderSettingsDrawer() {
              </div>`
           : ''
       }
-      ${
-        showHostingEditForm
-          ? `<div data-hosting-edit-form="1" style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--pg-border);">
-               <div class="pg-subtitle" style="font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="Workspace-only non-secret identifiers (never store tokens or keys here).">Workspace-only non-secret identifiers · no tokens or keys.</div>
-               <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;">
-                 <label class="pg-field-label" style="font-size:10px;">Provider
-                   <input id="host-edit-provider" class="pg-input mono" style="height:26px;font-size:11px;" type="text" placeholder="google-cloud-run / aws / vercel" value="${escapeHtml(String(boundCloud.provider || readiness?.provider || ''))}" />
-                 </label>
-                 <label class="pg-field-label" style="font-size:10px;">Account / Principal
-                   <input id="host-edit-account" class="pg-input mono" style="height:26px;font-size:11px;" type="text" placeholder="email or IAM role ARN" value="${escapeHtml(String(boundCloud.gcpAccount || boundCloud.authPrincipal || ''))}" />
-                 </label>
-                 <label class="pg-field-label" style="font-size:10px;">Project / Account ID
-                   <input id="host-edit-project" class="pg-input mono" style="height:26px;font-size:11px;" type="text" placeholder="project-id" value="${escapeHtml(String(boundCloud.gcpProjectId || ''))}" />
-                 </label>
-                 <label class="pg-field-label" style="font-size:10px;">Region
-                   <input id="host-edit-region" class="pg-input mono" style="height:26px;font-size:11px;" type="text" placeholder="us-west1" value="${escapeHtml(String(boundCloud.gcpRegion || ''))}" />
-                 </label>
-                 <label class="pg-field-label" style="font-size:10px;">Staging Service
-                   <input id="host-edit-stage-svc" class="pg-input mono" style="height:26px;font-size:11px;" type="text" value="${escapeHtml(effectiveStageSvc)}" />
-                 </label>
-                 <label class="pg-field-label" style="font-size:10px;">Production Service
-                   <input id="host-edit-prod-svc" class="pg-input mono" style="height:26px;font-size:11px;" type="text" value="${escapeHtml(effectiveProdSvc)}" />
-                 </label>
-                 <label class="pg-field-label" style="font-size:10px;">Staging URL
-                   <input id="host-edit-stage-url" class="pg-input mono" style="height:26px;font-size:11px;" type="url" placeholder="https://stage.example.com" value="${escapeHtml(stageLiveUrl)}" />
-                   ${s.stageDefaultUrl ? `<span class="pg-subtitle" style="font-size:9px;">Default: <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(s.stageDefaultUrl)}" type="button" style="font-size:9px;opacity:0.85;">${escapeHtml(s.stageDefaultUrl.replace(/^https?:\/\//i, ''))} ↗</button></span>` : ''}
-                 </label>
-                 <label class="pg-field-label" style="font-size:10px;">Production URL
-                   <input id="host-edit-prod-url" class="pg-input mono" style="height:26px;font-size:11px;" type="url" placeholder="https://example.com" value="${escapeHtml(prodLiveUrl)}" />
-                   ${s.prodDefaultUrl ? `<span class="pg-subtitle" style="font-size:9px;">Default: <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(s.prodDefaultUrl)}" type="button" style="font-size:9px;opacity:0.85;">${escapeHtml(s.prodDefaultUrl.replace(/^https?:\/\//i, ''))} ↗</button></span>` : ''}
-                 </label>
-               </div>
-               <label class="pg-field-label" style="font-size:10px;">Linked Databases (comma-separated)
-                 <input id="host-edit-dbs" class="pg-input mono" style="height:26px;font-size:11px;" type="text" placeholder="sql:inst/db, firestore:(default)" value="${escapeHtml(linkedDbs.join(', '))}" />
-               </label>
-               <label class="pg-field-label" style="font-size:10px;">Linked Hosting Sites (comma-separated)
-                 <input id="host-edit-sites" class="pg-input mono" style="height:26px;font-size:11px;" type="text" value="${escapeHtml(linkedSites.join(', '))}" />
-               </label>
-               <label class="pg-field-label" style="font-size:10px;">Linked Jobs / Workers (comma-separated)
-                 <input id="host-edit-jobs" class="pg-input mono" style="height:26px;font-size:11px;" type="text" value="${escapeHtml(linkedJobsList.join(', '))}" />
-               </label>
-               <div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;">
-                 <button id="btn-hosting-edit-save" class="pg-btn primary" type="button" ${hostingEditBusy ? 'disabled' : ''}>${hostingEditBusy ? 'Saving…' : 'Save'}</button>
-                 <button id="btn-hosting-edit-export" class="pg-btn" type="button" ${hostingEditBusy ? 'disabled' : ''}>Save &amp; Export .pipegravity.json</button>
-                 <button id="btn-hosting-edit-cancel" class="pg-btn" type="button">Cancel</button>
-               </div>
-             </div>`
-          : ''
-      }
       </div>
-    </details>`;
+    </div>`;
 
     // Deduplicate: Staging/Production services & env databases appear ONCE in Hosting Overview.
     // Linked Resources holds strictly extra resources not already shown there.
@@ -8123,20 +8133,19 @@ function renderSettingsDrawer() {
         .join(' · ') || 'none';
     const hostingResourcesDetailsHtml =
       extraResRows.length > 0
-        ? `<details class="pg-details" data-hosting-details="resources">
-        <summary style="font-size:10.5px;">Linked Resources — ${escapeHtml(extraResSummary)}</summary>
-        <div style="display:grid;grid-template-columns:1fr;gap:3px;font-size:10.5px;margin-top:6px;">
+        ? `<div class="pg-subcard" data-hosting-details="resources">
+        <div class="pg-card-head">
+          <strong style="font-size:12.5px;">Linked Resources</strong>
+          <span class="pg-badge" style="font-size:9.5px;font-weight:500;">${escapeHtml(extraResSummary)}</span>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr;gap:3px;font-size:10.5px;">
           ${extraResRows.map(([k, v]) => `<div style="display:flex;justify-content:space-between;gap:8px;min-width:0;"><span class="pg-subtitle" style="font-size:10px;flex-shrink:0;">${escapeHtml(k)}</span><code style="font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;" title="${escapeHtml(v)}">${escapeHtml(v)}</code></div>`).join('')}
         </div>
-      </details>`
+      </div>`
         : '';
 
     const hostingAgnosticCardHtml = isRepoAdmin
-      ? `<div class="pg-subcard" data-advanced-settings="hosting" data-hosting-agnostic-workflows="1" data-workflows-detected="${hasExistingDeployWorkflows ? '1' : '0'}">
-      <div class="pg-card-head">
-        <strong style="font-size:12.5px;">Advanced Settings</strong>
-        <span class="pg-badge" style="font-size:9.5px;font-weight:500;">Admin</span>
-      </div>
+      ? `<div style="display:flex;flex-direction:column;gap:8px;" data-advanced-settings="hosting" data-hosting-agnostic-workflows="1" data-workflows-detected="${hasExistingDeployWorkflows ? '1' : '0'}">
       ${environmentsReadOnlyCardHtml}
       ${hostingResourcesDetailsHtml}
       ${hostingNotesDetailsHtml}
@@ -8145,7 +8154,6 @@ function renderSettingsDrawer() {
       : '';
 
     body.innerHTML = `
-      ${liveEnvironmentsCardHtml}
       ${hostingAgnosticCardHtml}
     `;
 
@@ -8195,27 +8203,22 @@ function renderSettingsDrawer() {
     const saveHostingEdit = async (exportToRepo: boolean) => {
       if (hostingEditBusy) return;
       const val = (id: string) => String((body.querySelector(`#${id}`) as HTMLInputElement | null)?.value || '').trim();
-      const csv = (id: string) =>
-        val(id)
-          .split(',')
-          .map((x) => x.trim())
-          .filter(Boolean);
-      const acct = val('host-edit-account');
+      const acct = String(boundCloud.gcpAccount || boundCloud.authPrincipal || '').trim();
       const payload = {
         stageUrl: val('host-edit-stage-url'),
         prodUrl: val('host-edit-prod-url'),
         exportToRepo,
         cloud: {
-          provider: val('host-edit-provider'),
+          provider: String(boundCloud.provider || readiness?.provider || '').trim(),
           gcpAccount: acct,
           authPrincipal: acct,
-          gcpProjectId: val('host-edit-project'),
-          gcpRegion: val('host-edit-region'),
-          stageService: val('host-edit-stage-svc'),
-          prodService: val('host-edit-prod-svc'),
-          linkedDatabases: csv('host-edit-dbs'),
-          linkedHostingSites: csv('host-edit-sites'),
-          linkedJobs: csv('host-edit-jobs'),
+          gcpProjectId: String(boundCloud.gcpProjectId || '').trim(),
+          gcpRegion: String(boundCloud.gcpRegion || '').trim(),
+          stageService: effectiveStageSvc,
+          prodService: effectiveProdSvc,
+          linkedDatabases: linkedDbs,
+          linkedHostingSites: linkedSites,
+          linkedJobs: linkedJobsList,
         },
       };
       hostingEditBusy = true;
@@ -8238,7 +8241,28 @@ function renderSettingsDrawer() {
         renderSettingsDrawer();
       }
     };
-    body.querySelector('#btn-hosting-edit-save')?.addEventListener('click', () => {
+    const stageUrlInput = body.querySelector('#host-edit-stage-url') as HTMLInputElement | null;
+    const prodUrlInput = body.querySelector('#host-edit-prod-url') as HTMLInputElement | null;
+    const hostingSaveBtn = body.querySelector('#btn-hosting-edit-save') as HTMLButtonElement | null;
+    if (hostingSaveBtn && (stageUrlInput || prodUrlInput)) {
+      const initialStageUrl = String(stageLiveUrl || '').trim();
+      const initialProdUrl = String(prodLiveUrl || '').trim();
+      const syncSaveDirty = () => {
+        const curStage = String(stageUrlInput?.value || '').trim();
+        const curProd = String(prodUrlInput?.value || '').trim();
+        const dirty = !hostingEditBusy && (curStage !== initialStageUrl || curProd !== initialProdUrl);
+        hostingSaveBtn.disabled = !dirty;
+        hostingSaveBtn.title = hostingEditBusy
+          ? 'Saving custom URLs…'
+          : dirty
+            ? 'Save custom domain URLs'
+            : 'No changes to save';
+      };
+      stageUrlInput?.addEventListener('input', syncSaveDirty);
+      prodUrlInput?.addEventListener('input', syncSaveDirty);
+      syncSaveDirty();
+    }
+    hostingSaveBtn?.addEventListener('click', () => {
       void saveHostingEdit(false);
     });
     body.querySelector('#btn-hosting-edit-export')?.addEventListener('click', () => {
@@ -9411,7 +9435,6 @@ function applySnapshot(
   } else if (
     prevRunStatus === 'running' &&
     next.currentRun?.status === 'failed' &&
-    next.autoHeal &&
     canSendMessage() &&
     next.currentRun.runId &&
     !autoHealedSignatures.has(next.currentRun.runId)
@@ -9420,13 +9443,14 @@ function applySnapshot(
     const r = next.currentRun;
     const boundedLog = formatBoundedFailureLog(r.logTail || '');
     const prompt = [
-      `[PipeGravity Auto-Heal] Step **${r.label}** (\`${sanitizeCommandOrLog(r.command)}\`) failed in \`${next.workspace}\`. Please inspect the output below and apply a minimal, clean fix:`,
+      `[PipeGravity Issue Report] Step **${r.label}** (\`${sanitizeCommandOrLog(r.command)}\`) failed in \`${next.workspace}\`.`,
+      `Please draft a concise, redacted **GitHub issue** (no secrets, tokens, or local user paths) and ask my confirmation before running \`gh issue create\`:`,
       '',
       '```text',
       boundedLog,
       '```',
     ].join('\n');
-    void sendPromptToAgent(prompt, `Auto-healing "${r.label}" quietly in background…`, {
+    void sendPromptToAgent(prompt, `Drafting GitHub issue for "${r.label}"…`, {
       background: true,
     });
   }
@@ -9650,10 +9674,18 @@ function setupDomListeners() {
 
   // Close popovers when the user clicks inside the cross-origin live preview <iframe>
   // (iframe clicks do not bubble to parent document click listeners).
+  // Guard against false `window.blur` events triggered by native OS tooltips on hover.
+  let pointerInPublishPopover = false;
+  const pubPopForHover = $('publish-popover');
+  pubPopForHover.addEventListener('pointerenter', () => {
+    pointerInPublishPopover = true;
+  });
+  pubPopForHover.addEventListener('pointerleave', () => {
+    pointerInPublishPopover = false;
+  });
   window.addEventListener('blur', () => {
     window.setTimeout(() => {
-      const pop = $('publish-popover');
-      if (pop.matches(':hover')) return;
+      if (pointerInPublishPopover || pubPopForHover.matches(':hover')) return;
       if (document.activeElement?.tagName === 'IFRAME' && publishPopoverOpen) {
         setPublishPopoverOpen(false);
       }
@@ -9853,19 +9885,20 @@ function setupDomListeners() {
       logSilentDiagnostic('app_runtime_error', `[${err.kind}] ${err.message}`, err.stack);
 
       const sig = `${err.kind}|${err.route}|${err.message.slice(0, 120)}`;
-      if (snapshot?.autoHeal && canSendMessage() && !autoHealedSignatures.has(sig)) {
+      if (canSendMessage() && !autoHealedSignatures.has(sig)) {
         autoHealedSignatures.add(sig);
         const prompt = [
-          `[PipeGravity Auto-Heal] Please diagnose and fix this runtime error captured in Live Preview:`,
-          `- **Workspace**: \`${snapshot.workspace}\``,
+          `[PipeGravity Issue Report] A runtime error was detected in Live Preview:`,
           `- **Route**: \`${err.route}\``,
           `- **Type**: \`${err.kind}\``,
-          `- **Message**: ${err.message}`,
-          err.stack ? `\n\`\`\`text\n${err.stack}\n\`\`\`` : '',
+          `- **Message**: ${sanitizeCommandOrLog(err.message)}`,
+          err.stack ? `\n\`\`\`text\n${sanitizeCommandOrLog(err.stack)}\n\`\`\`` : '',
+          '',
+          `Please draft a concise, redacted **GitHub issue** (no secrets, tokens, or local user paths) and ask my confirmation before running \`gh issue create\`.`,
         ]
           .filter(Boolean)
           .join('\n');
-        void sendPromptToAgent(prompt, 'Auto-healing runtime issue quietly in background…', {
+        void sendPromptToAgent(prompt, 'Drafting GitHub issue for runtime error…', {
           background: true,
         });
       }

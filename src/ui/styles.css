@@ -1712,13 +1712,17 @@ html[data-theme='light'] .pg-pub-link-btn {
 }
 
 .pg-drawer-tabs.pg-scope-tabs {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  display: flex;
   gap: 3px;
   padding: 6px 10px;
   background: var(--pg-bg-elevated);
   border-bottom: 1px solid var(--pg-border);
   flex-shrink: 0;
+}
+
+.pg-drawer-tabs.pg-scope-tabs > .pg-drawer-tab {
+  flex: 1 1 0;
+  min-width: 0;
 }
 
 .pg-drawer-tab {

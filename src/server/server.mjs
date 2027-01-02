@@ -33,6 +33,7 @@ import {
   isUnboundWorkspaceDir,
   isValidDirectory,
   loadPersistedState,
+  readProjectConfigFile,
   savePersistedState,
   writeProjectConfigFile,
 } from './detector.mjs';
@@ -527,7 +528,10 @@ function setWorkspaceOverrides(ws, nextOverrides) {
 }
 
 function getWorkspaceAutoHeal(ws) {
-  return Boolean(getProjectState(ws).autoHeal);
+  const local = getProjectState(ws);
+  if (local.autoHeal) return true;
+  const repoCfg = readProjectConfigFile(ws);
+  return Boolean(repoCfg?.issueReporting);
 }
 
 const STALE_TRACKED_KEYS = new Set([
@@ -4514,6 +4518,25 @@ async function handleToolCall(name, args = {}) {
         { cwd: ws, env: cloudEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000 },
       );
       const trace = parseCloudRunServiceTrace(raw);
+      if (trace.ok && trace.url) {
+        let isRunApp = false;
+        try {
+          isRunApp = /\.run\.app$/i.test(new URL(trace.url).hostname);
+        } catch {
+          isRunApp = false;
+        }
+        if (isRunApp) {
+          const patch = {};
+          if (stack.cloud?.stageService && trace.service === stack.cloud.stageService) {
+            patch.stageDefaultUrl = trace.url;
+          } else if (stack.cloud?.prodService && trace.service === stack.cloud.prodService) {
+            patch.prodDefaultUrl = trace.url;
+          }
+          if (Object.keys(patch).length > 0) {
+            setWorkspaceOverrides(ws, patch);
+          }
+        }
+      }
       return {
         isError: !trace.ok,
         content: [
