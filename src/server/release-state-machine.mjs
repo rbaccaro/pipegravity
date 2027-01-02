@@ -1506,6 +1506,24 @@ export function computeReleasePipelineState(input = {}) {
           imageDigest: effectiveStageDigest,
         };
       }
+      if (
+        !effectiveStageDigest &&
+        !effectiveProdDigest &&
+        ghStageShort &&
+        ghProdShort &&
+        revisionsMatch({ sha: effectiveProdSha }, { sha: effectiveStageSha })
+      ) {
+        return {
+          id: 'deploy_prod',
+          label: 'Promote to Production',
+          status: 'up_to_date',
+          badge: 'Up to Date',
+          enabled: false,
+          primaryCta: 'Up to Date',
+          requiresConfirm: true,
+          reason: `Matches Stage (${ghStageShort}) via GitHub runs`,
+        };
+      }
       const unverifiedReason =
         ghStageShort && ghProdShort
           ? `GitHub runs match (${ghStageShort}), but live Cloud Run image digests could not be verified (retry or re-authenticate gcloud).`

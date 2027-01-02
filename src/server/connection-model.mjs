@@ -1984,7 +1984,7 @@ export function parseCloudRunServiceTrace(rawJson) {
 
     const fullImage = String(container.image || '').trim();
     const imageTag = fullImage.includes(':') ? fullImage.split(':').pop() || '' : fullImage.slice(-12);
-    return {
+      return {
       ok: true,
       service: String(meta.name || '').trim(),
       url: String(obj.status?.url || '').trim(),
@@ -2438,4 +2438,35 @@ export function extractPrePushEnvHint(rawError) {
     return { key: fallback[1], value: fallback[2], pair: `${fallback[1]}=${fallback[2]}` };
   }
   return null;
+}
+
+/**
+ * Builds a pre-filled public GitHub Issue URL so any user — even outside the
+ * repository team with no collaborator access or write token — can submit a
+ * redacted report via their browser.
+ *
+ * @param {{
+ *   repo?: string,
+ *   title?: string,
+ *   body?: string,
+ *   labels?: string[],
+ * }} [input]
+ * @returns {string}
+ */
+export function buildPublicIssueUrl(input = {}) {
+  const repo = String(input?.repo || 'rbaccaro/pipegravity')
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '');
+  const title = String(input?.title || '').trim().slice(0, 140);
+  const body = String(input?.body || '').trim().slice(0, 3500);
+  const labels = Array.isArray(input?.labels)
+    ? input.labels.map((l) => String(l || '').trim()).filter(Boolean).join(',')
+    : 'bug,needs-triage';
+  const params = new URLSearchParams();
+  if (title) params.set('title', title);
+  if (body) params.set('body', body);
+  if (labels) params.set('labels', labels);
+  return `https://github.com/${repo}/issues/new?${params.toString()}`;
 }
