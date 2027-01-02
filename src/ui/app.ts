@@ -62,7 +62,7 @@ import type {
   SelectedElementPayload,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.9.0' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.9.1' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
