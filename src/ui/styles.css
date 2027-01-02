@@ -1861,6 +1861,45 @@ html[data-theme='light'] .pg-pub-link-btn {
   margin-bottom: 10px;
 }
 
+/* Keep nested collapsibles flat (no bordered boxes inside cards or other details) */
+.pg-details .pg-details,
+.pg-subcard .pg-details {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 3px 0;
+}
+
+.pg-details .pg-details[open] summary,
+.pg-subcard .pg-details[open] summary {
+  margin-bottom: 6px;
+}
+
+summary.pg-summary-flex {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  list-style: none;
+}
+
+summary.pg-summary-flex::-webkit-details-marker {
+  display: none;
+}
+
+summary.pg-summary-flex .pg-chevron {
+  display: inline-block;
+  font-size: 10px;
+  line-height: 1;
+  opacity: 0.7;
+  transition: transform 0.12s ease;
+  margin-left: 2px;
+}
+
+details[open] > summary.pg-summary-flex .pg-chevron {
+  transform: rotate(90deg);
+}
+
 .pg-file-chip {
   appearance: none;
   border: 1px solid var(--pg-border);

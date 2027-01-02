@@ -4,7 +4,7 @@
 
 ![PipeGravity split-screen chat, live visual preview, and Settings drawer](docs/images/pipegravity-preview.png)
 
-**Version:** `0.9.0` · **License:** [Apache-2.0](./LICENSE) · **Node.js:** `>= 20` · **Runtime Deps:** `0` · **UI Bundle:** `~695 KiB` (`< 2 MiB` budget) · **Tests:** `36` files / `250` tests
+**Version:** `0.9.0` · **License:** [Apache-2.0](./LICENSE) · **Node.js:** `>= 20` · **Runtime Deps:** `0` · **UI Bundle:** `~728 KiB` (`< 2 MiB` budget) · **Tests:** `38` files / `267` tests
 
 ---
 
@@ -46,8 +46,8 @@ No configuration or API keys are required to start. Open PipeGravity from the ch
 | **Quality & E2E Checks** | Auto-detects ESLint, Biome, Oxlint, TypeScript (`tsc`), Ruff, Vitest, Jest, Pytest, and Playwright. Runs checks locally with collapsible per-step logs and plain-English failure diagnoses. |
 | **Git & GitHub (`gh`)** | Checkpoints (`↺ History`), branch management, pre-stage secret scanner (`src/server/secret-scanner.mjs`), per-workspace `githubAccount` (`GH_TOKEN`), fork/upstream sync, Draft/Ready PR creation, open PR scanning, and reviewer-only merge & merged-branch cleanup. *(GitLab & Bitbucket: remote URL detection and browser `MR ↗` / `PR ↗` link only — no CLI/API or CI integration.)* |
 | **PR-First Release Status** | Role-aware (`Builder` / `Reviewer` / `Release Owner`) driven by one pure state machine (`src/server/release-state-machine.mjs`). **`Send to GitHub (PR)`** handles PRs and CI status; **Deploy to Staging**, **Promote to Prod**, and **Rollback Production** are **read-only status cards** with strict `--commit <HEAD_SHA>` CI-readiness locking, job-level shared `deploy.yml` routing, live Cloud Run `@sha256` digest checks, `View run ↗` / `Live CI ↗`, and **`Fix in Chat`**. Deploys, cancels, and re-runs stay exclusive to GitHub Actions. |
-| **Repo Governance & Workflows** | 1-click **`Setup Default Ruleset & Workflows`** (`app_setup_repo_governance`) gated on GitHub login **and** `ADMIN`/`MAINTAIN` permission: squash-only merges, auto-merge off, `delete_branch_on_merge: true`, read-only Actions token, secret scanning & push protection (best-effort), `protect-main` ruleset (`strict_required_status_checks_policy: true`, `require_code_owner_review: true`, `dismiss_stale_reviews_on_push: true`), `.github/CODEOWNERS` if missing, and ordered workflows (`1 · Pull Request & Main Checks`, `2 · Deploy to Staging`, `3 · Promote to Production`, `4 · Rollback Production`). |
-| **Hosting Integration** | Optional per-workspace Google Cloud / Firebase linking (scoped via child-process `CLOUDSDK_*` env vars — never mutates global `gcloud` config). Generated deploy workflows use pinned 40-char action SHAs, `actions/checkout` before WIF auth, `--no-traffic` health checks, and automatic rollback on failure. |
+| **Repo Governance & Workflows** | Read-only live hygiene inspection (`app_inspect_gh_security_hygiene`) and Admin-only partial updates (`app_setup_repo_governance` with `applyOnlyProvided: true`) gated on GitHub login **and** `ADMIN`/`MAINTAIN` permission. Reflects live GitHub state strictly (never pre-checks missing items), shows `Recommended`/`Warning` badges with 1-line reasons, displays real active ruleset name(s), preserves existing required checks via `mergeRulesetRequiredChecks()` (or replaces intentionally via `replaceRequiredChecks`), tracks `production` environment protection (`Protected`/`Missing`) and `required_approving_review_count`, and notes unavailable GHAS secret scanning as `N/A`. Classifies workflows by role/contents: pure CI (`pr-validation.yml`) under **`Git`**, and hosting/deploy/promote/rollback workflows under **`Hosting`**. |
+| **Hosting Integration** | Provider-agnostic read-only detection (Google Cloud / Firebase, AWS, Azure, Vercel, Netlify, Cloudflare, or Custom) with keyless OIDC/WIF-first auth status, non-interactive CLI status checks, and workspace-isolated config/Disconnect (scoped via child-process `CLOUDSDK_*` / `GH_TOKEN` env vars — never mutates global CLI config). Zero-false-positive scanner (`app_inspect_gh_hosting_readiness`) treats `secrets.GITHUB_TOKEN` and guarded optional secrets as non-blocking, `${{ vars.X || 'default' }}` as satisfied, and displays no cloud secrets required when OIDC/WIF is active. |
 
 ---
 
@@ -59,10 +59,14 @@ No configuration or API keys are required to start. Open PipeGravity from the ch
   - **`Send to GitHub (PR)`** — open/update PRs, refresh CI, open PR links, **`Fix in Chat`** on failures, and reviewer-only **`Merge & Clean Branch`** / **`Clean Up Merged Branches`**.
   - **Read-only release cards** — **Deploy to Staging**, **Promote to Prod**, and **Rollback Production** with strict exact-SHA CI-readiness locking and per-environment run footers.
 - **`⚙ Settings` Drawer:**
-  - **`Preview`** — app identity, server command/port, optional `fastCheck`, and key-only `.env` doctor (names only, never values).
-  - **`Git`** — `Account`, `Repository` (including **GitHub Protection** + **Permission Status** banner with exact restriction-removal steps), `Branch`, and separate **`Pull Request`** and **`CI`** cards (shown only to repo admins).
-  - **`Hosting`** — hosting account, project, region, and linked services (Google Cloud / Firebase), visible to Hosting Owners and Repo Owners (`canAccessHosting || canAdminRepo`).
-  - **`Help`** — version info, SHA-256-verified GitHub Release updater, and sanitized issue reporting.
+  - **`Preview`** — app identity, preview mode indicator, server command/port, optional `fastCheck`, key-only `.env` doctor (names only, never values), and collapsed **`Advanced Settings`** (`Server Config`, `Automation — Auto-Fix On/Off`).
+  - **`Git`** — `Account`, `Repository`, `Branch`, and fail-closed Admin-only **`Advanced Settings`** containing:
+    - **`GitHub Protection`** — 4 flat, flush-left, non-collapsible subsections (`Branch Ruleset` with real GitHub ruleset name(s), `Required Status Checks (N/M)`, `Repository Defaults`, and `Deployment Environments & Access`), strict live-state checkboxes with `Recommended`/`Warning` badges and 1-line reasons, `Protected`/`Missing` production environment status, `required_approving_review_count` note, muted `N/A` GHAS footnote, and `CODEOWNERS` / Collaborators links.
+    - **`Pull Request`** — PR template auto-fill, Conventional Commit PR title enforcement, and conditional plain-English pre-push hook override (shown only when saved).
+    - **`CI`** — consolidated `.github/workflows/pr-validation.yml` workflow generator.
+    - **`Actions & Environments`** — GitHub links (`Deployments`, `Environments`, `Variables`, `Secrets`), non-secret `vars.*` entries, names-only `secrets.*`, and OIDC/WIF readiness status.
+  - **`Hosting`** — minimal **`Live Environments`** card visible to everyone (live URLs and active revision/digest), plus fail-closed Admin-only **`Advanced Settings`**: **`Hosting Overview`** (provider, auth mode/status, account/principal, project/account ID, region, single `Staging`/`Production` rows with distinct environment-labeled databases, `Cloud Console ↗` link, and isolated Refresh/Reconnect/Edit Target/Disconnect actions), **`Linked Resources`** (hidden when empty), collapsed **`Advanced: OIDC / WIF details`** (`attribute.repository` / `assertion.repository` IAM-binding note), and **`Hosting Workflows`** (hosting/deploy workflows only).
+  - **`Help`** — read-only version comparison with update instructions first, SHA-256-verified GitHub Release updater, and sanitized issue reporting.
 
 ---
 
@@ -89,7 +93,7 @@ src/
   server/             # Zero-dep Node modules (detector, git-ops, release-state-machine, ci-strategy, gcloud-deploy, etc.)
   proxy/              # 127.0.0.1 HMR bridge proxy
   ui/                 # TypeScript MCP App UI bundled to ui/app.html
-tests/                # 35 Vitest suites + Playwright config
+tests/                # 38 Vitest suites + Playwright config
 ui/app.html           # Pre-built single-file MCP App UI
 ```
 

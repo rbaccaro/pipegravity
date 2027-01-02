@@ -109,6 +109,8 @@ export function buildWorkspaceDisconnectPatch(provider) {
     stageUrl: '',
     prodUrl: '',
     cloud: {
+      provider: '',
+      authPrincipal: '',
       gcpAccount: '',
       gcpProjectId: '',
       gcpRegion: '',

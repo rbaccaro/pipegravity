@@ -110,7 +110,10 @@ import {
 } from './connection-model.mjs';
 import {
   buildDefaultCodeownersContent,
+  evaluateGithubSecurityHygiene,
   inspectGithubHostingReadiness,
+  mergeRulesetRequiredChecks,
+  resolveHostingAuthStatus,
   buildDefaultProtectMainRuleset,
   buildDefaultRepoMergeSettingsPayload,
   buildPipegravityCiWorkflow,
@@ -803,6 +806,14 @@ const CLOUD_CONFIG_SCHEMA = {
   description:
     'Per-workspace Google Cloud / Firebase identity and target (injected via child-process CLOUDSDK_* env vars only; never mutates global gcloud config).',
   properties: {
+    provider: {
+      type: 'string',
+      description: 'Hosting provider identifier (e.g. "google-cloud-run", "firebase", "aws", "azure", "vercel", "netlify", "cloudflare", "custom").',
+    },
+    authPrincipal: {
+      type: 'string',
+      description: 'Optional non-secret OIDC deploy service account email or IAM role ARN.',
+    },
     gcpAccount: {
       type: 'string',
       description: 'Workspace Google Cloud account email (e.g. "you@example.edu").',
@@ -1288,7 +1299,7 @@ const TOOLS = [
   {
     name: 'app_apply_ci_strategy',
     title: 'Apply CI Strategy Workflow',
-    description: 'Detects the workspace stack and writes ONLY .github/workflows/pipegravity-ci.yml with pinned action SHAs and a final gate job. Never overwrites user workflows or hand-edited files.',
+    description: 'Detects the workspace stack and writes the single managed .github/workflows/pr-validation.yml with pinned action SHAs and a final gate job. Never overwrites unrelated user workflows or hand-edited files.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1319,8 +1330,22 @@ const TOOLS = [
       properties: {
         workspacePath: { type: 'string' },
         requiredCheckContexts: { type: 'array', items: { type: 'string' } },
+        replaceRequiredChecks: { type: 'boolean' },
         writeWorkflows: { type: 'boolean' },
         writeCodeowners: { type: 'boolean' },
+        squashOnly: { type: 'boolean' },
+        disableAutoMerge: { type: 'boolean' },
+        autoDeleteBranches: { type: 'boolean' },
+        readOnlyActionsToken: { type: 'boolean' },
+        blockPrApprovals: { type: 'boolean' },
+        strictChecks: { type: 'boolean' },
+        linearHistory: { type: 'boolean' },
+        dismissStale: { type: 'boolean' },
+        threadResolution: { type: 'boolean' },
+        requireCodeOwnerReview: { type: 'boolean' },
+        secretScanning: { type: 'boolean' },
+        protectMainRuleset: { type: 'boolean' },
+        applyOnlyProvided: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -1331,6 +1356,20 @@ const TOOLS = [
     title: 'Inspect GitHub Hosting Readiness',
     description:
       'Read-only, zero-secret check comparing local .github/workflows/*.yml references (vars.*, secrets.*, environment: blocks, OIDC/WIF vs legacy static keys) against live GitHub variable, secret, and environment NAMES only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_inspect_gh_security_hygiene',
+    title: 'Inspect GitHub Security & Rulesets Hygiene',
+    description:
+      'Strictly read-only check of default-branch rulesets/protection, required status checks, merge & Actions token defaults, CODEOWNERS presence, and production environment protections. Gracefully degrades on HTTP 403 / non-admin permissions.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2455,6 +2494,12 @@ async function handleSaveOrConfigureSettings(args = {}, { fromChat = false } = {
       ? {
           cloud: {
             ...(prev.cloud || {}),
+            ...(args.cloud.provider !== undefined
+              ? { provider: String(args.cloud.provider).trim() }
+              : {}),
+            ...(args.cloud.authPrincipal !== undefined
+              ? { authPrincipal: String(args.cloud.authPrincipal).trim() }
+              : {}),
             ...(args.cloud.gcpAccount !== undefined
               ? { gcpAccount: String(args.cloud.gcpAccount).trim() }
               : {}),
@@ -4876,108 +4921,295 @@ async function handleToolCall(name, args = {}) {
     const skipped = [];
     const errors = [];
 
-    // 3. Apply squash-only + delete_branch_on_merge settings
-    try {
-      execFileSync(
-        ghBin,
-        ['api', '-X', 'PATCH', `repos/${repoSlug}`, '--input', '-'],
-        {
-          cwd: ws,
-          env: ghEnv,
-          input: JSON.stringify(buildDefaultRepoMergeSettingsPayload()),
-          encoding: 'utf8',
-          stdio: ['pipe', 'pipe', 'pipe'],
-          timeout: 8000,
-        },
-      );
-      applied.push('merge_settings (squash-only + auto-merge off + auto-delete merged branches)');
-    } catch (err) {
-      errors.push(`merge_settings: ${String(err?.stderr || err?.message || 'failed').trim()}`);
+    const partial = args.applyOnlyProvided === true;
+    const wantSquashOnly = partial ? args.squashOnly : args.squashOnly !== false;
+    const wantDisableAutoMerge = partial ? args.disableAutoMerge : args.disableAutoMerge !== false;
+    const wantAutoDeleteBranches = partial ? args.autoDeleteBranches : args.autoDeleteBranches !== false;
+    const wantReadOnlyActionsToken = partial ? args.readOnlyActionsToken : args.readOnlyActionsToken !== false;
+    const wantBlockPrApprovals = partial ? args.blockPrApprovals : undefined;
+    const wantSecretScanning = partial ? args.secretScanning : args.secretScanning !== false;
+    const hasGranularRulesetToggle =
+      typeof args.strictChecks === 'boolean' ||
+      typeof args.linearHistory === 'boolean' ||
+      typeof args.dismissStale === 'boolean' ||
+      typeof args.threadResolution === 'boolean' ||
+      typeof args.requireCodeOwnerReview === 'boolean' ||
+      args.replaceRequiredChecks === true;
+    const wantProtectMainRuleset = partial
+      ? args.protectMainRuleset === true || hasGranularRulesetToggle
+      : args.protectMainRuleset !== false;
+
+    // 3. Apply selected merge / branch settings only
+    const mergePayload = {};
+    if (typeof wantSquashOnly === 'boolean') {
+      if (wantSquashOnly) {
+        mergePayload.allow_squash_merge = true;
+        mergePayload.allow_merge_commit = false;
+        mergePayload.allow_rebase_merge = false;
+      } else {
+        mergePayload.allow_squash_merge = true;
+        mergePayload.allow_merge_commit = true;
+        mergePayload.allow_rebase_merge = true;
+      }
+    }
+    if (typeof wantDisableAutoMerge === 'boolean') {
+      mergePayload.allow_auto_merge = !wantDisableAutoMerge;
+    }
+    if (typeof wantAutoDeleteBranches === 'boolean') {
+      mergePayload.delete_branch_on_merge = wantAutoDeleteBranches;
+    }
+    if (Object.keys(mergePayload).length > 0) {
+      try {
+        execFileSync(
+          ghBin,
+          ['api', '-X', 'PATCH', `repos/${repoSlug}`, '--input', '-'],
+          {
+            cwd: ws,
+            env: ghEnv,
+            input: JSON.stringify(mergePayload),
+            encoding: 'utf8',
+            stdio: ['pipe', 'pipe', 'pipe'],
+            timeout: 8000,
+          },
+        );
+        applied.push(
+          `merge_settings (${[
+            typeof wantSquashOnly === 'boolean' ? (wantSquashOnly ? 'squash-only' : 'all merge methods') : '',
+            typeof wantDisableAutoMerge === 'boolean' ? (wantDisableAutoMerge ? 'auto-merge off' : 'auto-merge on') : '',
+            typeof wantAutoDeleteBranches === 'boolean'
+              ? wantAutoDeleteBranches
+                ? 'auto-delete merged branches'
+                : 'keep merged branches'
+              : '',
+          ]
+            .filter(Boolean)
+            .join(' + ')})`,
+        );
+      } catch (err) {
+        errors.push(`merge_settings: ${String(err?.stderr || err?.message || 'failed').trim()}`);
+      }
+    } else {
+      skipped.push('merge_settings (not selected)');
     }
 
-    // 3b. Best-effort default read-only Actions token & secret scanning / push protection
-    try {
-      execFileSync(
-        ghBin,
-        ['api', '-X', 'PUT', `repos/${repoSlug}/actions/permissions/workflow`, '--input', '-'],
-        {
-          cwd: ws,
-          env: ghEnv,
-          input: JSON.stringify({
-            default_workflow_permissions: 'read',
-            can_approve_pull_request_reviews: false,
-          }),
-          encoding: 'utf8',
-          stdio: ['pipe', 'pipe', 'pipe'],
-          timeout: 8000,
-        },
-      );
-      applied.push('actions_workflow_permissions (read-only default)');
-    } catch {
-      skipped.push('actions_workflow_permissions (not permitted or unsupported)');
-    }
-    try {
-      execFileSync(
-        ghBin,
-        ['api', '-X', 'PATCH', `repos/${repoSlug}`, '--input', '-'],
-        {
-          cwd: ws,
-          env: ghEnv,
-          input: JSON.stringify({
-            security_and_analysis: {
-              secret_scanning: { status: 'enabled' },
-              secret_scanning_push_protection: { status: 'enabled' },
-            },
-          }),
-          encoding: 'utf8',
-          stdio: ['pipe', 'pipe', 'pipe'],
-          timeout: 8000,
-        },
-      );
-      applied.push('secret_scanning (enabled + push protection)');
-    } catch {
-      skipped.push('secret_scanning (requires public repo or GitHub Advanced Security)');
+    // 3b. Optional default read-only Actions token & PR approval block
+    if (typeof wantReadOnlyActionsToken === 'boolean' || typeof wantBlockPrApprovals === 'boolean') {
+      try {
+        let curPerm = { default_workflow_permissions: 'read', can_approve_pull_request_reviews: false };
+        try {
+          const curRaw = execFileSync(ghBin, ['api', `repos/${repoSlug}/actions/permissions/workflow`], {
+            cwd: ws,
+            env: ghEnv,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: 8000,
+          });
+          const parsed = JSON.parse(curRaw || '{}');
+          if (parsed && typeof parsed === 'object') {
+            curPerm = {
+              default_workflow_permissions:
+                String(parsed.default_workflow_permissions || '').toLowerCase() === 'write' ? 'write' : 'read',
+              can_approve_pull_request_reviews: parsed.can_approve_pull_request_reviews === true,
+            };
+          }
+        } catch {
+          // Use safe defaults if read fails.
+        }
+        const nextPerm = {
+          default_workflow_permissions:
+            typeof wantReadOnlyActionsToken === 'boolean'
+              ? wantReadOnlyActionsToken
+                ? 'read'
+                : 'write'
+              : curPerm.default_workflow_permissions,
+          can_approve_pull_request_reviews:
+            typeof wantBlockPrApprovals === 'boolean'
+              ? !wantBlockPrApprovals
+              : partial
+                ? curPerm.can_approve_pull_request_reviews
+                : false,
+        };
+        execFileSync(
+          ghBin,
+          ['api', '-X', 'PUT', `repos/${repoSlug}/actions/permissions/workflow`, '--input', '-'],
+          {
+            cwd: ws,
+            env: ghEnv,
+            input: JSON.stringify(nextPerm),
+            encoding: 'utf8',
+            stdio: ['pipe', 'pipe', 'pipe'],
+            timeout: 8000,
+          },
+        );
+        applied.push(
+          `actions_workflow_permissions (${nextPerm.default_workflow_permissions}, PR approvals: ${nextPerm.can_approve_pull_request_reviews ? 'allowed' : 'blocked'})`,
+        );
+      } catch {
+        skipped.push('actions_workflow_permissions (not permitted or unsupported)');
+      }
+    } else {
+      skipped.push('actions_workflow_permissions (not selected)');
     }
 
-    // 4. Create or update default protect-main ruleset
-    const rulesetPayload = buildDefaultProtectMainRuleset({
-      requiredCheckContexts: Array.isArray(args.requiredCheckContexts) ? args.requiredCheckContexts : [],
-    });
-    try {
-      const listRaw = execFileSync(ghBin, ['api', `repos/${repoSlug}/rulesets`], {
-        cwd: ws,
-        env: ghEnv,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 8000,
+    // 3c. Optional secret scanning + push protection
+    if (typeof wantSecretScanning === 'boolean' && (wantSecretScanning || partial)) {
+      try {
+        const nextStatus = wantSecretScanning ? 'enabled' : 'disabled';
+        execFileSync(
+          ghBin,
+          ['api', '-X', 'PATCH', `repos/${repoSlug}`, '--input', '-'],
+          {
+            cwd: ws,
+            env: ghEnv,
+            input: JSON.stringify({
+              security_and_analysis: {
+                secret_scanning: { status: nextStatus },
+                secret_scanning_push_protection: { status: nextStatus },
+              },
+            }),
+            encoding: 'utf8',
+            stdio: ['pipe', 'pipe', 'pipe'],
+            timeout: 8000,
+          },
+        );
+        applied.push(`secret_scanning (${nextStatus})`);
+      } catch {
+        skipped.push('secret_scanning (requires public repo or GitHub Advanced Security)');
+      }
+    } else {
+      skipped.push('secret_scanning (not selected)');
+    }
+
+    // 4. Create or update default protect-main ruleset (only if selected)
+    if (wantProtectMainRuleset) {
+      const rulesetPayload = buildDefaultProtectMainRuleset({
+        requiredCheckContexts: Array.isArray(args.requiredCheckContexts) ? args.requiredCheckContexts : [],
       });
-      const existing = JSON.parse(listRaw || '[]');
-      const match = Array.isArray(existing)
-        ? existing.find((r) => r?.name === rulesetPayload.name && r?.target === 'branch')
-        : null;
-      const method = match?.id ? 'PUT' : 'POST';
-      const endpoint = match?.id
-        ? `repos/${repoSlug}/rulesets/${match.id}`
-        : `repos/${repoSlug}/rulesets`;
-      execFileSync(
-        ghBin,
-        ['api', '-X', method, endpoint, '--input', '-'],
-        {
+      try {
+        const listRaw = execFileSync(ghBin, ['api', `repos/${repoSlug}/rulesets`], {
           cwd: ws,
           env: ghEnv,
-          input: JSON.stringify(rulesetPayload),
           encoding: 'utf8',
-          stdio: ['pipe', 'pipe', 'pipe'],
+          stdio: ['ignore', 'pipe', 'pipe'],
           timeout: 8000,
-        },
-      );
-      applied.push(`ruleset:${rulesetPayload.name} (${method === 'PUT' ? 'updated' : 'created'})`);
-    } catch (err) {
-      errors.push(`ruleset: ${String(err?.stderr || err?.message || 'failed').trim()}`);
+        });
+        const existing = JSON.parse(listRaw || '[]');
+        const match = Array.isArray(existing)
+          ? existing.find((r) => r?.name === rulesetPayload.name && r?.target === 'branch') ||
+            (hasGranularRulesetToggle
+              ? existing.find((r) => String(r?.enforcement || '').toLowerCase() === 'active' && r?.target === 'branch')
+              : null)
+          : null;
+        let payloadToApply = rulesetPayload;
+        if (match?.id) {
+          let existingDetail = match;
+          try {
+            const existingDetailRaw = execFileSync(ghBin, ['api', `repos/${repoSlug}/rulesets/${match.id}`], {
+              cwd: ws,
+              env: ghEnv,
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+              timeout: 8000,
+            });
+            existingDetail = JSON.parse(existingDetailRaw || 'null') || match;
+          } catch {
+            // Fall back to summary ruleset object.
+          }
+          if (hasGranularRulesetToggle && Array.isArray(existingDetail?.rules)) {
+            const nextRules = existingDetail.rules.map((r) => ({
+              ...r,
+              parameters: r?.parameters ? { ...r.parameters } : undefined,
+            }));
+            const findRule = (type) => nextRules.find((r) => String(r?.type || '').toLowerCase() === type);
+            if (typeof args.strictChecks === 'boolean') {
+              const r = findRule('required_status_checks');
+              if (r) {
+                r.parameters = { ...(r.parameters || {}), strict_required_status_checks_policy: args.strictChecks };
+              }
+            }
+            if (typeof args.linearHistory === 'boolean') {
+              const idx = nextRules.findIndex((r) => String(r?.type || '').toLowerCase() === 'required_linear_history');
+              if (args.linearHistory && idx === -1) nextRules.push({ type: 'required_linear_history' });
+              if (!args.linearHistory && idx !== -1) nextRules.splice(idx, 1);
+            }
+            const prRule = findRule('pull_request');
+            if (prRule) {
+              if (typeof args.dismissStale === 'boolean') {
+                prRule.parameters = { ...(prRule.parameters || {}), dismiss_stale_reviews_on_push: args.dismissStale };
+              }
+              if (typeof args.threadResolution === 'boolean') {
+                prRule.parameters = {
+                  ...(prRule.parameters || {}),
+                  required_review_thread_resolution: args.threadResolution,
+                };
+              }
+              if (typeof args.requireCodeOwnerReview === 'boolean') {
+                prRule.parameters = {
+                  ...(prRule.parameters || {}),
+                  require_code_owner_review: args.requireCodeOwnerReview,
+                };
+              }
+            }
+            if (args.replaceRequiredChecks === true && Array.isArray(args.requiredCheckContexts)) {
+              const reqContexts = Array.from(
+                new Set(args.requiredCheckContexts.map((c) => String(c || '').trim()).filter(Boolean)),
+              );
+              const reqRule = findRule('required_status_checks');
+              if (reqRule) {
+                reqRule.parameters = {
+                  ...(reqRule.parameters || {}),
+                  required_status_checks: reqContexts.map((context) => ({ context })),
+                };
+              } else if (reqContexts.length > 0) {
+                nextRules.push({
+                  type: 'required_status_checks',
+                  parameters: {
+                    strict_required_status_checks_policy: true,
+                    do_not_enforce_on_create: false,
+                    required_status_checks: reqContexts.map((context) => ({ context })),
+                  },
+                });
+              }
+              payloadToApply = {
+                ...existingDetail,
+                rules: nextRules,
+              };
+            } else {
+              payloadToApply = mergeRulesetRequiredChecks(existingDetail, {
+                ...existingDetail,
+                rules: nextRules,
+              });
+            }
+          } else {
+            payloadToApply = mergeRulesetRequiredChecks(existingDetail, rulesetPayload);
+          }
+        }
+        const method = match?.id ? 'PUT' : 'POST';
+        const endpoint = match?.id
+          ? `repos/${repoSlug}/rulesets/${match.id}`
+          : `repos/${repoSlug}/rulesets`;
+        execFileSync(
+          ghBin,
+          ['api', '-X', method, endpoint, '--input', '-'],
+          {
+            cwd: ws,
+            env: ghEnv,
+            input: JSON.stringify(payloadToApply),
+            encoding: 'utf8',
+            stdio: ['pipe', 'pipe', 'pipe'],
+            timeout: 8000,
+          },
+        );
+        applied.push(`ruleset:${payloadToApply.name || rulesetPayload.name} (${method === 'PUT' ? 'updated' : 'created'})`);
+      } catch (err) {
+        errors.push(`ruleset: ${String(err?.stderr || err?.message || 'failed').trim()}`);
+      }
+    } else {
+      skipped.push('ruleset (not selected)');
     }
 
     // 5. Scaffold .github/CODEOWNERS only if missing
-    if (args.writeCodeowners !== false && ownerHandle) {
+    if ((partial ? args.writeCodeowners === true : args.writeCodeowners !== false) && ownerHandle) {
       const codeownersPath = path.join(ws, '.github', 'CODEOWNERS');
       if (fs.existsSync(codeownersPath)) {
         skipped.push('.github/CODEOWNERS (already exists)');
@@ -4989,7 +5221,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     // 6. Write ordered 4 workflows (only missing or PipeGravity-managed files)
-    if (args.writeWorkflows !== false) {
+    if (partial ? args.writeWorkflows === true : args.writeWorkflows !== false) {
       const baseBranch = String(stack.baseBranch || 'main').trim() || 'main';
       const ciBuilt = buildPipegravityCiWorkflow({
         stackInfo: detectWorkspaceCiStack(ws),
@@ -5051,6 +5283,12 @@ async function handleToolCall(name, args = {}) {
     const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
     if (!ghBin || !ghAuth.ok) {
       const readiness = inspectGithubHostingReadiness({ workflows: localWorkflows });
+      const authInfo = resolveHostingAuthStatus({
+        usesOidc: readiness.usesOidc,
+        configuredAccount: stack.cloud?.gcpAccount || '',
+        detectedPrincipal: stack.cloud?.authPrincipal || readiness.authPrincipal || '',
+        cliCheck: null,
+      });
       return {
         isError: false,
         content: [{ type: 'text', text: ghBin ? 'GitHub not connected — showing local workflow scan only.' : 'GitHub CLI (gh) not found — showing local workflow scan only.' }],
@@ -5058,6 +5296,7 @@ async function handleToolCall(name, args = {}) {
           ok: false,
           queryError: ghBin ? ghAuth.error || 'GitHub account not connected.' : 'GitHub CLI (gh) not installed.',
           ...readiness,
+          ...authInfo,
         },
       };
     }
@@ -5078,10 +5317,16 @@ async function handleToolCall(name, args = {}) {
     }
     if (!repoSlug) {
       const readiness = inspectGithubHostingReadiness({ workflows: localWorkflows });
+      const authInfo = resolveHostingAuthStatus({
+        usesOidc: readiness.usesOidc,
+        configuredAccount: stack.cloud?.gcpAccount || '',
+        detectedPrincipal: stack.cloud?.authPrincipal || readiness.authPrincipal || '',
+        cliCheck: null,
+      });
       return {
         isError: false,
         content: [{ type: 'text', text: 'Could not resolve GitHub repository slug.' }],
-        structuredContent: { ok: false, queryError: 'Could not resolve GitHub repository.', ...readiness },
+        structuredContent: { ok: false, queryError: 'Could not resolve GitHub repository.', ...readiness, ...authInfo },
       };
     }
 
@@ -5142,6 +5387,74 @@ async function handleToolCall(name, args = {}) {
       ghSecrets: secretsRes.names,
       ghEnvironments: envsRes.names,
     });
+
+    // Non-interactive, timeout-bounded local CLI status check (never hangs, never prints tokens).
+    const probeLocalHostingCli = () => {
+      const configuredProvider = String(stack.cloud?.provider || readiness.provider || '').toLowerCase();
+      const configuredAccount = String(stack.cloud?.gcpAccount || '').trim();
+      const cliEnv = buildChildEnv({
+        CLOUDSDK_CORE_DISABLE_PROMPTS: '1',
+        AWS_PAGER: '',
+        ...(configuredAccount ? { CLOUDSDK_CORE_ACCOUNT: configuredAccount } : {}),
+      });
+      const isAws = configuredProvider === 'aws';
+      const isGcp =
+        configuredProvider === 'google-cloud-run' ||
+        configuredProvider === 'firebase' ||
+        (!configuredProvider && Boolean(configuredAccount || stack.cloud?.gcpProjectId));
+      if (isAws) {
+        try {
+          const out = execFileSync('aws', ['sts', 'get-caller-identity', '--query', 'Arn', '--output', 'text'], {
+            cwd: ws,
+            env: cliEnv,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: 3000,
+          }).trim();
+          if (out) return { status: 'connected', account: out, detail: 'AWS STS identity verified.' };
+        } catch (err) {
+          const msg = String(err?.stderr || err?.message || '').toLowerCase();
+          if (/expired|token|reauth|invalidclienttokenid|unrecognizedclient/i.test(msg)) {
+            return { status: 'expired', account: configuredAccount, detail: 'AWS session expired — run aws sso login or Reconnect.' };
+          }
+          return { status: 'not_connected', account: '', detail: 'AWS CLI not signed in locally.' };
+        }
+      }
+      if (isGcp) {
+        try {
+          const argsG = ['auth', 'list', '--filter=status:ACTIVE', '--format=value(account)', '--quiet'];
+          const acct = execFileSync('gcloud', argsG, {
+            cwd: ws,
+            env: cliEnv,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: 3000,
+          })
+            .trim()
+            .split('\n')[0]
+            ?.trim();
+          if (acct) {
+            return { status: 'connected', account: acct, detail: 'gcloud active session verified.' };
+          }
+          return { status: 'not_connected', account: '', detail: 'No active gcloud account found.' };
+        } catch (err) {
+          const msg = String(err?.stderr || err?.message || '').toLowerCase();
+          if (/reauth|expired|invalid_grant|revoked/i.test(msg)) {
+            return { status: 'expired', account: configuredAccount, detail: 'gcloud session expired — run Reconnect to re-authenticate.' };
+          }
+          return { status: 'not_connected', account: '', detail: 'gcloud CLI not available or not signed in.' };
+        }
+      }
+      return null;
+    };
+
+    const authInfo = resolveHostingAuthStatus({
+      usesOidc: readiness.usesOidc,
+      configuredAccount: stack.cloud?.gcpAccount || '',
+      detectedPrincipal: stack.cloud?.authPrincipal || readiness.authPrincipal || '',
+      cliCheck: probeLocalHostingCli(),
+    });
+
     const summary = readiness.ready
       ? `GitHub hosting readiness verified for ${repoSlug}: all variables, secrets, and environments are configured.`
       : `Found ${readiness.gaps.length} hosting readiness gap(s) for ${repoSlug}: ${readiness.gaps.map((g) => g.label).join(', ')}.`;
@@ -5156,6 +5469,127 @@ async function handleToolCall(name, args = {}) {
         ghSecrets: secretsRes.names,
         ghEnvironments: envsRes.names,
         ...readiness,
+        ...authInfo,
+      },
+    };
+  }
+
+  if (name === 'app_inspect_gh_security_hygiene') {
+    const ws = resolveRequestWorkspace(args);
+    const stack = detectWorkspaceStack(ws, getWorkspaceOverrides(ws));
+    const ghBin = resolveGhBin();
+    const ghAuth = resolveGhAccountEnvStrict(stack.githubAccount || '');
+    if (!ghBin || !ghAuth.ok) {
+      const report = evaluateGithubSecurityHygiene({ accessDenied: true });
+      return {
+        isError: false,
+        content: [{ type: 'text', text: report.summary }],
+        structuredContent: report,
+      };
+    }
+    const ghEnv = buildChildEnv(ghAuth.env);
+    const readApiJson = (endpoint) => {
+      try {
+        const raw = execFileSync(ghBin, ['api', endpoint], {
+          cwd: ws,
+          env: ghEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 6000,
+        });
+        return { ok: true, status: 200, data: JSON.parse(raw || 'null') };
+      } catch (err) {
+        const stderr = String(err?.stderr || err?.message || '');
+        const is403 = /\b403\b|forbidden|must have admin|not accessible/i.test(stderr);
+        const is404 = /\b404\b|not found/i.test(stderr);
+        return { ok: false, status: is403 ? 403 : is404 ? 404 : 500, data: null, error: stderr };
+      }
+    };
+
+    let repoSlug = '';
+    try {
+      const viewRaw = execFileSync(ghBin, ['repo', 'view', '--json', 'nameWithOwner'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 6000,
+      });
+      repoSlug = String(JSON.parse(viewRaw || '{}').nameWithOwner || '').trim();
+    } catch {
+      repoSlug = '';
+    }
+    if (!repoSlug) {
+      const report = evaluateGithubSecurityHygiene({ accessDenied: true });
+      return {
+        isError: false,
+        content: [{ type: 'text', text: report.summary }],
+        structuredContent: report,
+      };
+    }
+
+    const repoRes = readApiJson(`repos/${repoSlug}`);
+    if (!repoRes.ok || !repoRes.data) {
+      const report = evaluateGithubSecurityHygiene({ accessDenied: true });
+      return {
+        isError: false,
+        content: [{ type: 'text', text: report.summary }],
+        structuredContent: { repoSlug, ...report },
+      };
+    }
+
+    const defaultBranch = String(repoRes.data.default_branch || stack.baseBranch || 'main').trim();
+    const rulesetsListRes = readApiJson(`repos/${repoSlug}/rulesets`);
+    if (rulesetsListRes.status === 403) {
+      const report = evaluateGithubSecurityHygiene({ accessDenied: true });
+      return {
+        isError: false,
+        content: [{ type: 'text', text: report.summary }],
+        structuredContent: { repoSlug, defaultBranch, ...report },
+      };
+    }
+
+    const rulesets = [];
+    if (rulesetsListRes.ok && Array.isArray(rulesetsListRes.data)) {
+      for (const rs of rulesetsListRes.data.slice(0, 10)) {
+        if (String(rs?.enforcement || '').toLowerCase() !== 'active') continue;
+        if (rs?.target && String(rs.target).toLowerCase() !== 'branch') continue;
+        if (Array.isArray(rs?.rules)) {
+          rulesets.push(rs);
+        } else if (rs?.id) {
+          const detail = readApiJson(`repos/${repoSlug}/rulesets/${rs.id}`);
+          if (detail.ok && detail.data) rulesets.push(detail.data);
+        }
+      }
+    }
+
+    const bpRes = readApiJson(`repos/${repoSlug}/branches/${encodeURIComponent(defaultBranch)}/protection`);
+    const wpRes = readApiJson(`repos/${repoSlug}/actions/permissions/workflow`);
+    const envsRes = readApiJson(`repos/${repoSlug}/environments`);
+    const hasCodeowners =
+      fs.existsSync(path.join(ws, '.github', 'CODEOWNERS')) ||
+      fs.existsSync(path.join(ws, 'CODEOWNERS')) ||
+      fs.existsSync(path.join(ws, 'docs', 'CODEOWNERS'));
+
+    const report = evaluateGithubSecurityHygiene({
+      defaultBranch,
+      repo: repoRes.data,
+      rulesets,
+      branchProtection: bpRes.ok ? bpRes.data : null,
+      workflowPermissions: wpRes.ok ? wpRes.data : null,
+      environments: envsRes.ok && Array.isArray(envsRes.data?.environments) ? envsRes.data.environments : [],
+      hasCodeowners,
+      accessDenied: false,
+    });
+
+    return {
+      isError: false,
+      content: [{ type: 'text', text: `GitHub security hygiene for ${repoSlug}: ${report.summary}` }],
+      structuredContent: {
+        repoSlug,
+        defaultBranch,
+        settingsUrl: `https://github.com/${repoSlug}/settings/rules`,
+        ...report,
       },
     };
   }

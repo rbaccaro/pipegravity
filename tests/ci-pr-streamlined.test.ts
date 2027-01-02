@@ -59,7 +59,7 @@ describe('Streamlined CI & PR helpers and minute-saving workflow defaults', () =
     expect(grouped.aggregatorFailures.map((f) => f.name)).toEqual(['Gate / Deterministic Verify']);
   });
 
-  it('includes concurrency auto-cancel in generated pipegravity-ci.yml', () => {
+  it('includes concurrency auto-cancel in generated pr-validation.yml', () => {
     const res = buildPipegravityCiWorkflow({
       strategy: 'standard',
       stackInfo: {

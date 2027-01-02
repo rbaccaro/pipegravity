@@ -58,6 +58,8 @@ describe('Simple 2-State Connection Model & Adaptive Publish UX', () => {
     expect(afterGh.readOnly).toBe(false);
 
     const cloudPatch = buildWorkspaceDisconnectPatch('cloud');
+    expect(cloudPatch.cloud?.provider).toBe('');
+    expect(cloudPatch.cloud?.authPrincipal).toBe('');
     expect(cloudPatch.cloud?.gcpAccount).toBe('');
     expect(cloudPatch.cloud?.gcpProjectId).toBe('');
     expect(cloudPatch.cloud?.gcpRegion).toBe('');
