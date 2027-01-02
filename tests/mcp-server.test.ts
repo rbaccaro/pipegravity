@@ -743,7 +743,7 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     expect(uiHtml).toContain('set-workspace');
     expect(uiHtml).toContain('pg-preview-cluster');
     expect(uiHtml).toContain('publish-popover');
-    expect(uiHtml).toContain('pg-history-item');
+    expect(uiHtml).not.toContain('pg-history-item');
     expect(uiHtml).toContain('scope-tab-general');
     expect(uiHtml).toContain('scope-tab-github');
     expect(uiHtml).toContain('scope-tab-hosting');

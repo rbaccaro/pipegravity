@@ -1652,65 +1652,6 @@ html[data-theme='light'] .pg-pub-link-btn {
   text-overflow: ellipsis;
 }
 
-/* Collapsible History Items */
-.pg-history-item {
-  border: 1px solid var(--pg-border);
-  border-radius: 10px;
-  background: var(--pg-bg);
-  overflow: hidden;
-}
-
-.pg-history-item summary {
-  list-style: none;
-  cursor: pointer;
-  padding: 9px 11px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  user-select: none;
-}
-
-.pg-history-item summary::-webkit-details-marker {
-  display: none;
-}
-
-.pg-history-item summary:hover {
-  background: var(--pg-bg-muted);
-}
-
-.pg-history-summary-main {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  flex: 1;
-}
-
-.pg-history-subject {
-  font-weight: 500;
-  font-size: 12.5px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pg-history-time {
-  font-size: 11px;
-  color: var(--pg-text-tertiary);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.pg-history-body {
-  padding: 0 11px 10px;
-  border-top: 1px solid var(--pg-border);
-  padding-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
 .pg-drawer-tabs.pg-scope-tabs {
   display: flex;
   gap: 3px;

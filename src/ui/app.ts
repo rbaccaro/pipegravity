@@ -477,6 +477,7 @@ type GhHostingReadinessReport = {
   usesLegacyKeys?: boolean;
   ciWorkflows?: Array<{ file: string; displayName: string }>;
   hostingWorkflows?: Array<{ file: string; displayName: string; subrole: string }>;
+  consistencyNotes?: Array<{ id: string; severity: 'warn' | 'info'; file: string; label: string; detail: string }>;
   defaultedVars?: Array<{ name: string; defaultValue: string }>;
   optionalSecrets?: string[];
   missingVars?: string[];
@@ -939,7 +940,29 @@ interface SettingsFormDraft {
   gitSync: string;
 }
 let settingsDraft: SettingsFormDraft | null = null;
-const autoHealedSignatures = new Set<string>();
+const REPORTED_SIGS_KEY = 'pg_reported_issue_sigs_v1';
+const autoHealedSignatures = new Set<string>(
+  (() => {
+    try {
+      const raw = window.sessionStorage.getItem(REPORTED_SIGS_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  })(),
+);
+function markSignatureReported(sig: string) {
+  autoHealedSignatures.add(sig);
+  try {
+    window.sessionStorage.setItem(
+      REPORTED_SIGS_KEY,
+      JSON.stringify(Array.from(autoHealedSignatures).slice(-100)),
+    );
+  } catch {
+    // ignore storage errors in restricted webviews
+  }
+}
 let pollTimer: number | null = null;
 let elapsedTimer: number | null = null;
 let statusPollInFlight = false;
@@ -5874,15 +5897,6 @@ function renderSettingsDrawer() {
       }
     });
 
-    const autoHealToggle = document.getElementById('toggle-auto-heal') as HTMLInputElement | null;
-    autoHealToggle?.addEventListener('change', async () => {
-      const enabled = Boolean(autoHealToggle.checked);
-      const res = await callAppTool('app_save_settings', { autoHeal: enabled });
-      if (res.structuredContent) {
-        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
-      }
-      showToast(enabled ? 'Auto-Fix enabled.' : 'Auto-Fix turned off.');
-    });
     return;
   }
 
@@ -7872,6 +7886,16 @@ function renderSettingsDrawer() {
 
     // Hosting tab lists strictly hosting/deployment workflows (pure CI workflows live in Settings -> Git).
     const detectedHostingWfCount = [detectedStageWf, detectedProdWf, detectedRollbackWf].filter(Boolean).length;
+    const consistencyNotes = Array.isArray(readiness?.consistencyNotes) ? readiness.consistencyNotes : [];
+    const consistencyHtml = consistencyNotes.length > 0
+      ? `<div data-workflow-consistency="1" style="display:flex;flex-direction:column;gap:4px;padding-top:6px;border-top:1px solid var(--pg-border);font-size:10px;color:var(--pg-text-secondary);">
+           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+             <strong style="font-size:10.5px;color:var(--pg-warning);">${consistencyNotes.length} consistency note${consistencyNotes.length === 1 ? '' : 's'}</strong>
+             ${allowMsg ? `<button id="btn-fix-consistency-chat" class="pg-pub-link-btn" type="button" style="font-size:10px;">Fix in chat</button>` : ''}
+           </div>
+           ${consistencyNotes.map((n) => `<div style="line-height:1.35;">• <strong>${escapeHtml(n.label)}</strong> — ${escapeHtml(n.detail)}</div>`).join('')}
+         </div>`
+      : '';
     const hostingWorkflowsDetailsHtml = `<div class="pg-subcard" data-hosting-details="workflows">
         <div class="pg-card-head">
           <strong style="font-size:12.5px;">${hasExistingDeployWorkflows ? 'Hosting Workflows' : 'Deployment Workflows (Any Host)'}</strong>
@@ -7890,6 +7914,7 @@ function renderSettingsDrawer() {
             ${wfCheckRow('Promote to Production', detectedProdWf, 'promote-production.yml')}
             ${wfCheckRow('Rollback Production', detectedRollbackWf, 'rollback-production.yml')}
           </div>
+          ${consistencyHtml}
           <div class="pg-actions-row" style="flex-wrap:nowrap;justify-content:flex-end;gap:5px;padding-top:4px;border-top:1px solid var(--pg-border);align-items:center;">
             ${allowMsg ? `<button id="btn-send-agnostic-wf-prompt" class="pg-btn primary" type="button" style="height:28px;font-size:11px;white-space:nowrap;" title="${hasExistingDeployWorkflows ? 'Audit &amp; manage hosting workflows in chat' : 'Generate hosting workflows in chat'}">${ICONS.sparkles} ${hasExistingDeployWorkflows ? 'Manage' : 'Build'}</button>` : ''}
             <button id="btn-copy-agnostic-wf-prompt" class="pg-btn" type="button" style="width:28px;height:28px;padding:0;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;" title="Copy hosting workflow prompt" aria-label="Copy prompt">${ICONS.copy}</button>
@@ -8174,6 +8199,21 @@ function renderSettingsDrawer() {
       showGcloudIgnoreHint,
     ];
 
+    body.querySelector('#btn-fix-consistency-chat')?.addEventListener('click', () => {
+      const notes = Array.isArray(readiness?.consistencyNotes) ? readiness.consistencyNotes : [];
+      if (notes.length === 0) return;
+      const base = s.baseBranch || g.defaultBranch || 'main';
+      void sendPromptToAgent(
+        [
+          `Please review and align the following GitHub Actions workflow consistency findings on a new branch off \`${base}\` and open a Draft PR (never push directly to \`${base}\`, never hardcode secrets):`,
+          '',
+          ...notes.map((n) => `- **${n.label}** (\`${n.file}\`): ${n.detail}`),
+          '',
+          `Also print any exact \`gh variable set <NAME> --body "<value>"\` commands an Admin should run if moving hardcoded non-secret env values to GitHub Actions Variables.`,
+        ].join('\n'),
+        'Preparing workflow consistency fixes in chat…',
+      );
+    });
     body.querySelector('#btn-rescan-gh-hosting')?.addEventListener('click', () => {
       void loadGhHostingReadiness(true);
     });
@@ -9439,7 +9479,7 @@ function applySnapshot(
     next.currentRun.runId &&
     !autoHealedSignatures.has(next.currentRun.runId)
   ) {
-    autoHealedSignatures.add(next.currentRun.runId);
+    markSignatureReported(next.currentRun.runId);
     const r = next.currentRun;
     const boundedLog = formatBoundedFailureLog(r.logTail || '');
     const prompt = [
@@ -9886,7 +9926,7 @@ function setupDomListeners() {
 
       const sig = `${err.kind}|${err.route}|${err.message.slice(0, 120)}`;
       if (canSendMessage() && !autoHealedSignatures.has(sig)) {
-        autoHealedSignatures.add(sig);
+        markSignatureReported(sig);
         const prompt = [
           `[PipeGravity Issue Report] A runtime error was detected in Live Preview:`,
           `- **Route**: \`${err.route}\``,

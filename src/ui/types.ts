@@ -459,18 +459,6 @@ export interface PipeGravitySnapshot {
       };
     };
   };
-  checkpointResult?: {
-    ok: boolean;
-    shortHash?: string;
-    message?: string;
-    error?: string;
-  };
-  restoreResult?: {
-    ok: boolean;
-    mode?: string;
-    message?: string;
-    error?: string;
-  };
 }
 
 export interface CheckpointCommit {
