@@ -2,6 +2,31 @@
 
 All notable changes to **PipeGravity** are documented here. Dates are in UTC.
 
+## [Unreleased]
+
+### Added
+- **Role-aware branch mental model** (#109): added `resolveBranchMentalModel()` and `resolveRoleAwareCtaLabel()` (`src/server/release-state-machine.mjs`) so the top-right button and popover header always match (`Open PR`, `Sync Branch`, `Fix Conflicts`, `Waiting CI…`, `Ready to merge`, `Deploy Stage`, `Promote Prod`, `Rolling back…`, `Fix Failure`, `Up to Date`), Builders never see deploy/merge prompts, and a `You: <branch>` chip appears when off `baseBranch`.
+- **Workflow Consistency Audit** (#110): added pure, project-agnostic `auditWorkflowConsistency()` (`src/server/ci-strategy.mjs`) flagging missing `concurrency:` guards, unsafe `cancel-in-progress: true`, missing `timeout-minutes:`, and Staging ↔ Production `vars.*` vs literal `env:` asymmetry inside **Hosting Workflows** with a **`Fix in chat`** PR prompt.
+- **Public pre-filled issue URL fallback** (#112): added `buildPublicIssueUrl()` (`src/server/connection-model.mjs`) so external users without collaborator write access can submit redacted reports via browser `issues/new`.
+- **Provider default URL persistence & broader DB env detection** (#108, #109, #110): exported `isProviderDefaultUrl()` (`src/server/detector.mjs`), persisted live Cloud Run `status.url` into `stageDefaultUrl` / `prodDefaultUrl`, and broadened `detectHostingProviderMeta()` to read workflow YAML defaults/literals and `*_PGDATABASE` / `*_DATABASE` / `*_DB_NAME` / `*_MYSQL_DATABASE` / `*_DB` keys.
+- **Always-on redacted GitHub issue drafting** (#109, #110): replaced the opt-out Auto-Fix toggle with automatic deduplicated (`sessionStorage`) redacted issue drafting asking confirmation before `gh issue create`. Optional `issueReporting` flag supported in `.pipegravity.json`.
+
+### Changed
+- **Zero-terminal Production status truth** (#112): when neither live Cloud Run digest is available (no active local `gcloud` session) and GitHub Actions shows both Staging and Production succeeded on the same SHA, `Promote to Prod` shows **`Up to Date`** (`Matches Stage (<sha>) via GitHub runs`). Partial live digest failures and missing SHAs remain fail-closed **`Unverified`**.
+- **Streamlined flat Hosting & Publish UI** (#108, #109): removed divider pipe before Settings gear, justified `Preview`/`Git` tabs 50/50 when `Hosting` is hidden, flattened `Hosting` into separate non-collapsible cards (`Hosting Overview`, `Linked Resources`, dedicated `Keyless Auth (OIDC / WIF)`, `Hosting Workflows`), consolidated read-only metadata in `Hosting Overview` with always-visible custom URL rows, disabled-until-dirty **Save**, single icon action row (distinct plug icon for Reconnect), external-link icons beside `Staging`/`Production` labels, single-row `main → stage↗ → prod↗` strip with `Workflow ↗` links, and amber `Checking…` feedback on refresh.
+
+### Removed
+- Removed the local History drawer (`#btn-open-history`, `#drawer-history`), `app_list_checkpoints` / `app_save_checkpoint` / `app_restore_checkpoint` tools, dead `.pg-history-*` CSS, unused `checkpointResult` / `restoreResult` types, duplicate `Live Environments` card, duplicate drift status line, and stale History / Auto-Heal E2E selectors (#108, #109, #110).
+
+### Fixed
+- Fixed Publish popover closing unexpectedly when hovering over native OS tooltips while the preview `<iframe>` remained focused (#109).
+- Fixed **Edit Target Save** capturing form values after re-rendering (#108).
+
+## [0.9.1] — 2027-01-01
+
+### Changed
+- Version bump and release packaging after PR #106 (`live-state GitHub Protection, Hosting separation & flat UI`).
+
 ## [0.9.0] — 2027-01-01
 
 ### Added

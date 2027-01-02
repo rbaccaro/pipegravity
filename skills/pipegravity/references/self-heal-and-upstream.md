@@ -16,12 +16,12 @@ Whenever fixing a PipeGravity bug or adding a feature—whether locally or as an
    - `src/server/`, `src/proxy/`, and `mcp/` must import **only** Node.js built-in `node:*` modules (`0` npm runtime dependencies).
    - Every new or edited source/script file must keep `SPDX-License-Identifier: Apache-2.0` at the top.
 
-## 2. Workflow A: Fixing an App Issue Quietly in Background
+## 2. Workflow A: Drafting a Redacted GitHub Issue Report
 
-When triggered via PipeGravity's background Auto-Heal (`ui/message` with `target: "new"`):
-1. Inspect the attached route, selector, stack trace, or failed check output in the active workspace.
-2. Apply the minimal, clean root-cause fix to the user's application code.
-3. Run the relevant check (`lint` / `typecheck` / `test`) to verify the fix passes cleanly so HMR updates the live preview.
+When triggered via PipeGravity's redacted issue-report prompt (`ui/message` with `target: "new"`):
+1. Inspect the attached route, selector, stack trace, or failed check output — never include secret values, tokens, or local user home paths.
+2. Draft a concise GitHub issue and ask the user for confirmation before running `gh issue create` (or share the pre-filled public `issues/new` URL if the user has no collaborator access).
+3. If the user asks to fix the app directly instead, apply the minimal root-cause fix and run the relevant check (`lint` / `typecheck` / `test`).
 
 ## 3. Workflow B: Fixing or Enhancing PipeGravity Source & Opening an Upstream PR
 
