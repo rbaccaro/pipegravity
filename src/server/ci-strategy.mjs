@@ -645,7 +645,107 @@ export function buildDefaultCodeownersContent(ownerHandle) {
 }
 
 const LEGACY_KEY_SECRET_RE = /(?:_SA_KEY|_SERVICE_ACCOUNT_KEY|_JSON|_CREDENTIALS|GOOGLE_APPLICATION_CREDENTIALS)$/i;
-const OIDC_MARKER_RE = /(?:id-token:\s*write|workload_identity_provider|role-to-assume|aws-actions\/configure-aws-credentials|google-github-actions\/auth)/i;
+const OIDC_ACTION_RE = /(?:google-github-actions\/auth|aws-actions\/configure-aws-credentials|azure\/login|workload_identity_provider|role-to-assume)/i;
+const OIDC_PERMISSION_RE = /id-token:\s*write/i;
+
+function escapeRe(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isSecretOptionalInContent(content, secretName) {
+  const esc = escapeRe(secretName);
+  // 1. Direct GitHub Actions non-empty guard: secrets.FOO != '' or != ""
+  if (new RegExp(`\\bsecrets\\.${esc}\\s*!=\\s*['"]{2}`, 'i').test(content)) return true;
+
+  // 2. Collect env var names bound to ${{ secrets.FOO }} (e.g. EMAIL: ${{ secrets.SMOKE_TEST_EMAIL }})
+  const boundEnvNames = new Set([secretName]);
+  const bindRe = new RegExp(`^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*:\\s*\\$\\{\\{\\s*secrets\\.${esc}\\b`, 'gm');
+  for (const m of content.matchAll(bindRe)) {
+    boundEnvNames.add(m[1]);
+  }
+
+  // 3. Check shell non-empty/empty guards ([ -n "$VAR" ], [ -z "$VAR" ], [[ -n "${VAR}" ]])
+  for (const envName of boundEnvNames) {
+    const e = escapeRe(envName);
+    if (new RegExp(`\\[\\[?\\s*-[nz]\\s+["']?\\$\\{?${e}\\}?["']?\\s*\\]\\]?`, 'm').test(content)) {
+      return true;
+    }
+  }
+
+  // 4. Check YAML step blocks containing secrets.FOO for continue-on-error: true or warning/skip without exit 1
+  const stepChunks = content.split(/^[ \t]*-\s+(?=(?:name|id|uses|run):)/m);
+  for (const chunk of stepChunks) {
+    if (!new RegExp(`\\bsecrets\\.${esc}\\b`).test(chunk)) continue;
+    if (/^\s*continue-on-error:\s*true\b/im.test(chunk)) return true;
+    if (/(?:::warning::|\bSkipping\b)/i.test(chunk) && !/\bexit\s+1\b/.test(chunk)) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Detects the primary hosting provider label & console URL strictly from
+ * workflow YAML contents and non-secret GitHub variable values.
+ * @param {Array<{ file: string, content: string }>} workflows
+ * @param {Record<string, string>} varValues
+ */
+function detectHostingProviderMeta(workflows, varValues) {
+  const joined = workflows.map((w) => String(w?.content || '')).join('\n');
+  const get = (...keys) => {
+    for (const k of keys) {
+      const v = String(varValues[k] || '').trim();
+      if (v) return v;
+    }
+    return '';
+  };
+
+  let provider = 'unknown';
+  let providerLabel = 'Custom / Unknown';
+  let projectId = get('GCP_PROJECT_ID', 'FIREBASE_PROJECT_ID', 'CLOUDFLARE_ACCOUNT_ID', 'AWS_ACCOUNT_ID');
+  let region = get('GCP_REGION', 'AWS_REGION', 'FLY_REGION');
+  let database = get('PROD_PGDATABASE', 'STAGE_PGDATABASE', 'CLOUD_SQL_INSTANCE');
+  let consoleUrl = '';
+
+  if (/google-github-actions\/(?:deploy-cloudrun|auth)/i.test(joined) || /gcloud\s+run\s+deploy/i.test(joined)) {
+    provider = 'google-cloud-run';
+    providerLabel = 'Google Cloud Run';
+    if (projectId) {
+      consoleUrl = `https://console.cloud.google.com/run?project=${encodeURIComponent(projectId)}`;
+    }
+  } else if (/FirebaseExtended\/action-hosting-deploy/i.test(joined) || /firebase\s+deploy/i.test(joined)) {
+    provider = 'firebase';
+    providerLabel = 'Firebase';
+    if (projectId) {
+      consoleUrl = `https://console.firebase.google.com/project/${encodeURIComponent(projectId)}`;
+    }
+  } else if (/amondnet\/vercel-action|vercel\s+deploy/i.test(joined)) {
+    provider = 'vercel';
+    providerLabel = 'Vercel';
+    consoleUrl = 'https://vercel.com/dashboard';
+  } else if (/nwtgck\/actions-netlify|netlify\/actions/i.test(joined)) {
+    provider = 'netlify';
+    providerLabel = 'Netlify';
+    consoleUrl = 'https://app.netlify.com';
+  } else if (/cloudflare\/wrangler-action|wrangler\s+deploy/i.test(joined)) {
+    provider = 'cloudflare';
+    providerLabel = 'Cloudflare';
+    consoleUrl = projectId
+      ? `https://dash.cloudflare.com/${encodeURIComponent(projectId)}`
+      : 'https://dash.cloudflare.com';
+  } else if (/aws-actions\/configure-aws-credentials/i.test(joined)) {
+    provider = 'aws';
+    providerLabel = 'AWS';
+    consoleUrl = region
+      ? `https://${encodeURIComponent(region)}.console.aws.amazon.com/console/home`
+      : 'https://console.aws.amazon.com';
+  } else if (/superfly\/flyctl-actions|flyctl\s+deploy/i.test(joined)) {
+    provider = 'fly';
+    providerLabel = 'Fly.io';
+    consoleUrl = 'https://fly.io/dashboard';
+  }
+
+  return { provider, providerLabel, projectId, region, database, consoleUrl };
+}
 
 /**
  * Pure, zero-secret GitHub hosting readiness inspector.
@@ -656,21 +756,31 @@ const OIDC_MARKER_RE = /(?:id-token:\s*write|workload_identity_provider|role-to-
  * @param {{
  *   workflows?: Array<{ file: string, content: string }>,
  *   ghVariables?: string[],
+ *   ghVariableValues?: Record<string, string>,
  *   ghSecrets?: string[],
  *   ghEnvironments?: string[],
  * }} [input]
  */
 export function inspectGithubHostingReadiness(input = {}) {
   const workflows = Array.isArray(input?.workflows) ? input.workflows : [];
-  const ghVars = new Set((input?.ghVariables || []).map((v) => String(v || '').trim()).filter(Boolean));
+  const ghVariableValues =
+    input?.ghVariableValues && typeof input.ghVariableValues === 'object' ? input.ghVariableValues : {};
+  const ghVars = new Set(
+    [...(input?.ghVariables || []), ...Object.keys(ghVariableValues)]
+      .map((v) => String(v || '').trim())
+      .filter(Boolean),
+  );
   const ghSecrets = new Set((input?.ghSecrets || []).map((v) => String(v || '').trim()).filter(Boolean));
   const ghEnvs = new Set((input?.ghEnvironments || []).map((v) => String(v || '').trim().toLowerCase()).filter(Boolean));
 
   const referencedVars = new Set();
+  const varDefaults = new Map();
   const referencedSecrets = new Set();
+  const requiredSecrets = new Set();
   const declaredEnvs = new Set();
   const missingEnvBlocks = [];
-  let usesOidc = false;
+  let hasOidcAction = false;
+  let hasIdTokenWrite = false;
   let usesLegacyKeys = false;
 
   for (const wf of workflows) {
@@ -678,13 +788,29 @@ export function inspectGithubHostingReadiness(input = {}) {
     const content = String(wf?.content || '');
     if (!content) continue;
 
+    // Detect vars with literal fallback: vars.FOO || 'default' or vars.FOO || "default"
+    for (const m of content.matchAll(/\bvars\.([A-Za-z_][A-Za-z0-9_]*)\s*\|\|\s*(['"])([^'"]*)\2/g)) {
+      referencedVars.add(m[1]);
+      if (!varDefaults.has(m[1])) varDefaults.set(m[1], m[3]);
+    }
     for (const m of content.matchAll(/\bvars\.([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
       referencedVars.add(m[1]);
     }
+
+    const wfSecrets = new Set();
     for (const m of content.matchAll(/\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
-      if (m[1] !== 'GITHUB_TOKEN') referencedSecrets.add(m[1]);
+      if (m[1] === 'GITHUB_TOKEN') continue;
+      referencedSecrets.add(m[1]);
+      wfSecrets.add(m[1]);
     }
-    if (OIDC_MARKER_RE.test(content)) usesOidc = true;
+    for (const sec of wfSecrets) {
+      if (!isSecretOptionalInContent(content, sec)) {
+        requiredSecrets.add(sec);
+      }
+    }
+
+    if (OIDC_ACTION_RE.test(content)) hasOidcAction = true;
+    if (OIDC_PERMISSION_RE.test(content)) hasIdTokenWrite = true;
 
     let fileHasEnv = false;
     for (const m of content.matchAll(/^[ \t]*environment:[ \t]*(?:\{[ \t]*name:[ \t]*)?["']?([A-Za-z0-9_.-]+)["']?/gm)) {
@@ -708,13 +834,33 @@ export function inspectGithubHostingReadiness(input = {}) {
     }
   }
 
-  for (const sec of referencedSecrets) {
-    if (LEGACY_KEY_SECRET_RE.test(sec)) usesLegacyKeys = true;
+  const usesOidc = hasOidcAction || hasIdTokenWrite;
+  // Never flag cloud JSON key secrets when keyless OIDC/WIF is already active.
+  if (!usesOidc) {
+    for (const sec of referencedSecrets) {
+      if (LEGACY_KEY_SECRET_RE.test(sec)) usesLegacyKeys = true;
+    }
   }
 
-  const missingVars = Array.from(referencedVars).filter((v) => !ghVars.has(v)).sort();
-  const missingSecrets = Array.from(referencedSecrets).filter((v) => !ghSecrets.has(v)).sort();
+  const defaultedVars = Array.from(varDefaults.entries())
+    .filter(([name]) => !ghVars.has(name))
+    .map(([name, defaultValue]) => ({ name, defaultValue }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const missingVars = Array.from(referencedVars)
+    .filter((v) => !ghVars.has(v) && !varDefaults.has(v))
+    .sort();
+  const missingSecrets = Array.from(requiredSecrets)
+    .filter((v) => !ghSecrets.has(v))
+    .sort();
+  const optionalSecrets = Array.from(referencedSecrets)
+    .filter((v) => !requiredSecrets.has(v) && !ghSecrets.has(v))
+    .sort();
   const missingEnvs = Array.from(declaredEnvs).filter((e) => !ghEnvs.has(e)).sort();
+  const oidcMessage = usesOidc ? 'Keyless OIDC / WIF active — no cloud secrets required.' : '';
+  const oidcEnvNote =
+    usesOidc && declaredEnvs.size > 0
+      ? 'Environment block active with OIDC/WIF — verify the IAM binding condition uses attribute.repository (not ref-pinned attribute.sub).'
+      : '';
 
   const gaps = [];
   if (workflows.length === 0) {
@@ -760,13 +906,22 @@ export function inspectGithubHostingReadiness(input = {}) {
     });
   }
 
+  const meta = detectHostingProviderMeta(workflows, ghVariableValues);
+
   return {
     ready: gaps.length === 0 && workflows.length > 0,
+    ...meta,
     usesOidc,
+    oidcMessage,
+    oidcEnvNote,
     usesLegacyKeys,
+    configuredVars: Array.from(ghVars).sort(),
+    configuredSecrets: Array.from(ghSecrets).sort(),
     referencedVars: Array.from(referencedVars).sort(),
     referencedSecrets: Array.from(referencedSecrets).sort(),
     declaredEnvs: Array.from(declaredEnvs).sort(),
+    defaultedVars,
+    optionalSecrets,
     missingVars,
     missingSecrets,
     missingEnvs,

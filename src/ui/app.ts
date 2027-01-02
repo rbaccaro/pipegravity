@@ -62,7 +62,7 @@ import type {
   SelectedElementPayload,
 } from './types';
 
-const app = new App({ name: 'PipeGravity', version: '0.5.0' }, {});
+const app = new App({ name: 'PipeGravity', version: '0.9.0' }, {});
 
 const AuxPaneResponseSchema = z
   .object({
@@ -451,8 +451,20 @@ type GhHostingReadinessReport = {
   queryError?: string;
   repoSlug?: string;
   ready?: boolean;
+  provider?: string;
+  providerLabel?: string;
+  projectId?: string;
+  region?: string;
+  database?: string;
+  consoleUrl?: string;
+  configuredVars?: string[];
+  configuredSecrets?: string[];
   usesOidc?: boolean;
+  oidcMessage?: string;
+  oidcEnvNote?: string;
   usesLegacyKeys?: boolean;
+  defaultedVars?: Array<{ name: string; defaultValue: string }>;
+  optionalSecrets?: string[];
   missingVars?: string[];
   missingSecrets?: string[];
   missingEnvs?: string[];
@@ -5502,7 +5514,7 @@ function renderSettingsDrawer() {
 
       <div class="pg-subcard">
         <div class="pg-card-head">
-          <strong style="font-size:12.5px;">Live Preview</strong>
+          <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;">Live Preview <span class="pg-badge" style="font-size:9.5px;font-weight:500;">${s.stageUrl || s.prodUrl ? 'Local UI → Remote API' : 'Pure local preview'}</span></strong>
           <span class="pg-badge ${snapshot.preview.running ? 'success' : snapshot.preview.starting ? 'warning' : ''}">
             ${snapshot.isPluginRepo && !snapshot.preview.devCommand ? 'Plugin Repo' : snapshot.preview.running ? 'Live' : snapshot.preview.starting ? 'Starting…' : 'Stopped'}
           </span>
@@ -7360,51 +7372,112 @@ function renderSettingsDrawer() {
         ${allowMsg ? `<button id="btn-manage-wif-chat" class="pg-btn" type="button">${readiness?.usesOidc ? 'Manage WIF' : 'Setup WIF'}</button>` : ''}
         <button id="btn-copy-agnostic-wf-prompt" class="pg-btn" type="button">Copy Prompt</button>
       </div>
+      ${(() => {
+        const rm = String(g.remoteUrl || '').match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
+        if (!rm) return '';
+        const baseGh = `https://github.com/${rm[1]}/${rm[2]}`;
+        return `<div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;padding-top:4px;border-top:1px solid var(--pg-border);">
+          <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(`${baseGh}/settings/variables/actions`)}" type="button">GH Variables ↗</button>
+          <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(`${baseGh}/settings/secrets/actions`)}" type="button">GH Secrets ↗</button>
+          <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(`${baseGh}/settings/environments`)}" type="button">Environments ↗</button>
+        </div>`;
+      })()}
     </div>`;
 
-    const envBaseUrl = (() => {
+    const ghRepoBaseUrl = (() => {
       const m = String(g.remoteUrl || '').match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
-      return m ? `https://github.com/${m[1]}/${m[2]}/settings/environments` : '';
+      return m ? `https://github.com/${m[1]}/${m[2]}` : '';
     })();
+    const envBaseUrl = ghRepoBaseUrl ? `${ghRepoBaseUrl}/settings/environments` : '';
+    const deploymentsUrl = ghRepoBaseUrl ? `${ghRepoBaseUrl}/deployments` : '';
+    const promoteWfUrl = ghRepoBaseUrl && detectedProdWf ? `${ghRepoBaseUrl}/actions/workflows/${encodeURIComponent(detectedProdWf)}` : '';
     const stageLiveUrl = String(draft.stageUrl || s.stageUrl || '').trim();
     const prodLiveUrl = String(draft.prodUrl || s.prodUrl || '').trim();
+    const ciLive = ciStatusCache?.workspace === snapshot?.workspace ? ciStatusCache : null;
+    const stageActiveSha = String(ciLive?.stageDeployedSha || ciLive?.stageLastSuccessRun?.headSha || '').trim().slice(0, 7);
+    const prodActiveSha = String(ciLive?.prodDeployedSha || ciLive?.prodLastSuccessRun?.headSha || '').trim().slice(0, 7);
+    const hasEnvDrift = Boolean(stageActiveSha && prodActiveSha && stageActiveSha !== prodActiveSha);
+
     const environmentsReadOnlyCardHtml = `<div class="pg-subcard" data-hosting-environments-readonly="1">
       <div class="pg-card-head">
-        <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;">Environments &amp; Live URLs <span class="pg-badge success">Read-Only</span></strong>
+        <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;">Hosting Overview <span class="pg-badge success">Read-Only</span></strong>
         <button id="btn-rescan-gh-hosting" class="pg-pub-link-btn" type="button" ${ghHostingReadinessLoading ? 'disabled' : ''}>${ghHostingReadinessLoading ? 'Scanning…' : 'Re-Scan'}</button>
-      </div>
-      <div class="pg-subtitle" style="font-size:11px;line-height:1.4;">
-        All hosting credentials, variables (<code>vars.*</code>), secrets (<code>secrets.*</code>), and deployment approvals live exclusively in GitHub.
       </div>
       ${(() => {
         if (ghHostingReadinessLoading && !readiness) {
-          return `<div class="pg-subtitle" style="font-size:10.5px;">Checking GitHub variables, secrets, and environments (names only)…</div>`;
+          return `<div class="pg-subtitle" style="font-size:10.5px;">Scanning workflows and GitHub variables, secrets &amp; environments (names only)…</div>`;
         }
-        if (!readiness) return '';
+        const metaRows: Array<[string, string]> = [];
+        if (readiness?.providerLabel) metaRows.push(['Provider', readiness.providerLabel]);
+        if (readiness?.usesOidc) metaRows.push(['Auth', 'Keyless OIDC / WIF']);
+        if (readiness?.projectId) metaRows.push(['Project', readiness.projectId]);
+        if (readiness?.region) metaRows.push(['Region', readiness.region]);
+        if (readiness?.database) metaRows.push(['Database', readiness.database]);
+        if (stageActiveSha) metaRows.push(['Staging', stageActiveSha]);
+        if (prodActiveSha) metaRows.push(['Production', prodActiveSha]);
+        const metaGridHtml = metaRows.length > 0
+          ? `<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 10px;padding:6px 8px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:10.5px;">
+               ${metaRows.map(([k, v]) => `<div style="display:flex;justify-content:space-between;gap:6px;min-width:0;"><span class="pg-subtitle" style="font-size:10px;">${escapeHtml(k)}</span><code style="font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(v)}">${escapeHtml(v)}</code></div>`).join('')}
+             </div>`
+          : '';
         const badges: string[] = [];
-        if (readiness.ready) badges.push('<span class="pg-badge success">GitHub Hosting Ready ✓</span>');
+        if (readiness?.ready) badges.push('<span class="pg-badge success">GitHub Hosting Ready ✓</span>');
         else if (readinessGaps.length > 0) badges.push(`<span class="pg-badge warning">${readinessGaps.length} gap(s) detected</span>`);
-        if (readiness.usesOidc) badges.push('<span class="pg-badge success">Keyless OIDC/WIF</span>');
-        if (readiness.usesLegacyKeys) badges.push('<span class="pg-badge danger">Static Key Detected</span>');
+        if (readiness?.usesOidc) {
+          badges.push(`<span class="pg-badge success">${escapeHtml(readiness.oidcMessage || 'Keyless OIDC / WIF active — no cloud secrets required.')}</span>`);
+        }
+        if (readiness?.usesLegacyKeys) badges.push('<span class="pg-badge danger">Static Key Detected</span>');
+        const driftHtml = hasEnvDrift && promoteWfUrl
+          ? `<div class="pg-subtitle" style="font-size:10px;">Staging (<code>${escapeHtml(stageActiveSha)}</code>) is ahead of Production (<code>${escapeHtml(prodActiveSha)}</code>) · <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(promoteWfUrl)}" type="button">Promote on GitHub ↗</button></div>`
+          : '';
+        const oidcEnvNoteHtml = readiness?.oidcEnvNote
+          ? `<div class="pg-subtitle" style="font-size:10px;line-height:1.35;color:var(--pg-text-secondary);">${escapeHtml(readiness.oidcEnvNote)}</div>`
+          : '';
         const gapListHtml = readinessGaps.length > 0
           ? `<div style="display:flex;flex-direction:column;gap:3px;padding:6px 8px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:10.5px;color:var(--pg-text-secondary);">
                ${readinessGaps.map((gap) => `<div>• <strong>${escapeHtml(gap.label)}</strong> — ${escapeHtml(gap.detail)}</div>`).join('')}
              </div>`
           : '';
-        const errHtml = readiness.queryError
+        const defaultedVarsList = Array.isArray(readiness?.defaultedVars) ? readiness!.defaultedVars! : [];
+        const optionalSecretsList = Array.isArray(readiness?.optionalSecrets) ? readiness!.optionalSecrets! : [];
+        const configuredVarsList = Array.isArray(readiness?.configuredVars) ? readiness!.configuredVars! : [];
+        const configuredSecretsList = Array.isArray(readiness?.configuredSecrets) ? readiness!.configuredSecrets! : [];
+        const hasVarDetails =
+          configuredVarsList.length > 0 ||
+          defaultedVarsList.length > 0 ||
+          configuredSecretsList.length > 0 ||
+          optionalSecretsList.length > 0;
+        const varsDetailsHtml = hasVarDetails
+          ? `<details style="font-size:10px;color:var(--pg-text-secondary);">
+               <summary style="cursor:pointer;color:var(--pg-text-muted);">Variables &amp; Secrets (Names Only — ${configuredVarsList.length} vars, ${configuredSecretsList.length} secrets)</summary>
+               <div style="display:flex;flex-direction:column;gap:3px;margin-top:4px;padding:5px 7px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);">
+                 ${configuredVarsList.length > 0 ? `<div><strong>Vars:</strong> ${configuredVarsList.map((n) => `<code>${escapeHtml(n)}</code>`).join(' ')}</div>` : ''}
+                 ${defaultedVarsList.length > 0 ? `<div><strong>Defaulted:</strong> ${defaultedVarsList.map((d) => `<code>${escapeHtml(`${d.name}='${d.defaultValue}'`)}</code>`).join(' ')}</div>` : ''}
+                 ${configuredSecretsList.length > 0 ? `<div><strong>Secrets:</strong> ${configuredSecretsList.map((n) => `<code>${escapeHtml(n)}</code>`).join(' ')}</div>` : ''}
+                 ${optionalSecretsList.length > 0 ? `<div><strong>Optional (unset):</strong> ${optionalSecretsList.map((n) => `<code>${escapeHtml(n)}</code>`).join(' ')}</div>` : ''}
+               </div>
+             </details>`
+          : '';
+        const errHtml = readiness?.queryError
           ? `<div class="pg-subtitle" style="font-size:10px;color:var(--pg-warning);">${escapeHtml(readiness.queryError)}</div>`
           : '';
-        return `<div style="display:flex;flex-direction:column;gap:5px;">
+        return `<div style="display:flex;flex-direction:column;gap:6px;">
           ${badges.length > 0 ? `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">${badges.join('')}</div>` : ''}
+          ${metaGridHtml}
+          ${driftHtml}
+          ${oidcEnvNoteHtml}
           ${gapListHtml}
+          ${varsDetailsHtml}
           ${errHtml}
         </div>`;
       })()}
-      <div class="pg-actions-row" style="flex-wrap:wrap;">
+      <div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;">
         ${missingEnvsList.length > 0 ? `<button id="btn-ensure-gh-envs" class="pg-btn primary" type="button" ${ghEnsureEnvsBusy ? 'disabled' : ''}>${ghEnsureEnvsBusy ? 'Creating…' : `Create Missing Environments (${missingEnvsList.length})`}</button>` : ''}
         ${stageLiveUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(stageLiveUrl)}" type="button">Staging ↗</button>` : ''}
         ${prodLiveUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(prodLiveUrl)}" type="button">Production ↗</button>` : ''}
-        ${envBaseUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(envBaseUrl)}" type="button">GitHub Environments ↗</button>` : ''}
+        ${readiness?.consoleUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(readiness.consoleUrl)}" type="button">Cloud Console ↗</button>` : ''}
+        ${deploymentsUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(deploymentsUrl)}" type="button">Deployments ↗</button>` : ''}
+        ${envBaseUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(envBaseUrl)}" type="button">Environments ↗</button>` : ''}
         ${!stageLiveUrl && !prodLiveUrl && !envBaseUrl ? `<span class="pg-subtitle" style="font-size:10.5px;">Connect a GitHub repository in <strong>Git</strong> to view environment links.</span>` : ''}
       </div>
     </div>`;

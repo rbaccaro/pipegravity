@@ -1185,7 +1185,7 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     // (replaced the removed Google Cloud Account / Add Google account forms per user-approved UX plan).
     const uiHtml = fs.readFileSync(path.join(REPO_ROOT, 'ui', 'app.html'), 'utf8');
     expect(uiHtml).toContain('Hosting Connection (GitHub Actions)');
-    expect(uiHtml).toContain('Environments &amp; Live URLs');
+    expect(uiHtml).toContain('Hosting Overview');
   });
 
   it('never attaches blindly to another workspace port, auto-picks a free port in 3100-3999, and cleans up process trees on stop', async () => {
