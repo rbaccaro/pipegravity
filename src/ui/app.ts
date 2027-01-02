@@ -9,6 +9,7 @@ import { ICONS } from './icons';
 import {
   CI_CHECK_CATALOG,
   buildActiveProcessList,
+  buildPublicIssueUrl,
   buildWorkflowFixInChatPrompt,
   buildWorkspaceDisconnectPatch,
   classifyMissingRequiredCheckError,
@@ -9482,9 +9483,14 @@ function applySnapshot(
     markSignatureReported(next.currentRun.runId);
     const r = next.currentRun;
     const boundedLog = formatBoundedFailureLog(r.logTail || '');
+    const publicUrl = buildPublicIssueUrl({
+      title: `Preview check failed: ${r.label}`,
+      body: `Step: ${r.label}\n\n\`\`\`text\n${boundedLog}\n\`\`\``,
+    });
     const prompt = [
       `[PipeGravity Issue Report] Step **${r.label}** (\`${sanitizeCommandOrLog(r.command)}\`) failed in \`${next.workspace}\`.`,
-      `Please draft a concise, redacted **GitHub issue** (no secrets, tokens, or local user paths) and ask my confirmation before running \`gh issue create\`:`,
+      `Please draft a concise, redacted **GitHub issue** (no secrets, tokens, or local user paths) and ask my confirmation before running \`gh issue create\`.`,
+      `If the user has no write access to this repo's issues, share this pre-filled public link instead: ${publicUrl}`,
       '',
       '```text',
       boundedLog,
@@ -9927,14 +9933,21 @@ function setupDomListeners() {
       const sig = `${err.kind}|${err.route}|${err.message.slice(0, 120)}`;
       if (canSendMessage() && !autoHealedSignatures.has(sig)) {
         markSignatureReported(sig);
+        const cleanMsg = sanitizeCommandOrLog(err.message);
+        const cleanStack = err.stack ? sanitizeCommandOrLog(err.stack) : '';
+        const publicUrl = buildPublicIssueUrl({
+          title: `Live Preview ${err.kind}: ${cleanMsg.slice(0, 80)}`,
+          body: `Route: ${err.route}\nType: ${err.kind}\nMessage: ${cleanMsg}${cleanStack ? `\n\n\`\`\`text\n${cleanStack}\n\`\`\`` : ''}`,
+        });
         const prompt = [
           `[PipeGravity Issue Report] A runtime error was detected in Live Preview:`,
           `- **Route**: \`${err.route}\``,
           `- **Type**: \`${err.kind}\``,
-          `- **Message**: ${sanitizeCommandOrLog(err.message)}`,
-          err.stack ? `\n\`\`\`text\n${sanitizeCommandOrLog(err.stack)}\n\`\`\`` : '',
+          `- **Message**: ${cleanMsg}`,
+          cleanStack ? `\n\`\`\`text\n${cleanStack}\n\`\`\`` : '',
           '',
           `Please draft a concise, redacted **GitHub issue** (no secrets, tokens, or local user paths) and ask my confirmation before running \`gh issue create\`.`,
+          `If the user has no write access to this repo's issues, share this pre-filled public link instead: ${publicUrl}`,
         ]
           .filter(Boolean)
           .join('\n');

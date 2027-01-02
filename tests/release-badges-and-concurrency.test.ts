@@ -2,12 +2,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { shouldAutoPollCiRun } from '../src/server/connection-model.mjs';
+import { buildPublicIssueUrl, shouldAutoPollCiRun } from '../src/server/connection-model.mjs';
 import { buildPipegravityFourWorkflowPlan } from '../src/server/gcloud-deploy.mjs';
 import { computeReleasePipelineState } from '../src/server/release-state-machine.mjs';
 
 describe('Release badges, Unverified drift clarity & cross-step concurrency', () => {
-  it('reports Update available from GH SHA drift when live digests are unavailable, and keeps matching SHAs Unverified (never Up to Date)', () => {
+  it('reports Update available from GH SHA drift, Up to Date when GH SHAs match (zero-terminal), and Unverified when SHAs are missing', () => {
     const mismatch = computeReleasePipelineState({
       hasLocalChecks: true,
       baseBranch: 'main',
@@ -49,9 +49,37 @@ describe('Release badges, Unverified drift clarity & cross-step concurrency', ()
       prodHealthy: true,
       targetCi: { status: 'success', passed: 3, failed: 0, pending: 0, total: 3 },
     });
-    expect(matchingShasNoDigests.steps.deploy_prod.badge).toBe('Unverified');
-    expect(matchingShasNoDigests.steps.deploy_prod.status).toBe('blocked');
-    expect(matchingShasNoDigests.steps.deploy_prod.reason).toContain('live Cloud Run image digests could not be verified');
+    expect(matchingShasNoDigests.steps.deploy_prod.badge).toBe('Up to Date');
+    expect(matchingShasNoDigests.steps.deploy_prod.status).toBe('up_to_date');
+    expect(matchingShasNoDigests.steps.deploy_prod.reason).toContain('Matches Stage (be80113) via GitHub runs');
+
+    const missingShasNoDigests = computeReleasePipelineState({
+      hasLocalChecks: true,
+      baseBranch: 'main',
+      targetBranchSha: 'be80113abcdef0',
+      stageConfigured: true,
+      prodConfigured: true,
+      rollbackConfigured: true,
+      hasLiveCloudServices: true,
+      stageDeployedSha: '',
+      prodDeployedSha: '',
+      stageDeployedDigest: '',
+      prodDeployedDigest: '',
+      stageHealthy: true,
+      prodHealthy: true,
+      targetCi: { status: 'success', passed: 3, failed: 0, pending: 0, total: 3 },
+    });
+    expect(missingShasNoDigests.steps.deploy_prod.badge).toBe('Unverified');
+    expect(missingShasNoDigests.steps.deploy_prod.status).toBe('blocked');
+    expect(missingShasNoDigests.steps.deploy_prod.reason).toContain('could not verify live Cloud Run image digests');
+
+    const url = buildPublicIssueUrl({
+      title: 'Preview error',
+      body: 'Redacted body',
+    });
+    expect(url).toContain('https://github.com/rbaccaro/pipegravity/issues/new?');
+    expect(url).toContain('title=Preview+error');
+    expect(url).toContain('labels=bug%2Cneeds-triage');
   });
 
   it('locks Staging and Promote when a Production rollback is running, and never locks emergency Rollback on CI/Staging', () => {
