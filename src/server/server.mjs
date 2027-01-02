@@ -174,7 +174,16 @@ const PLUGIN_ROOT =
     : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://pipegravity/app.html';
-const SERVER_VERSION = '0.5.0';
+const SERVER_VERSION = (() => {
+  try {
+    const pkgPath = path.join(PLUGIN_ROOT, 'plugin.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    if (typeof pkg?.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+  } catch {
+    // fallback below
+  }
+  return '0.9.0';
+})();
 
 function resolveUiHtmlPath() {
   if (process.env.PIPEGRAVITY_APP_HTML && fs.existsSync(process.env.PIPEGRAVITY_APP_HTML)) {
@@ -5092,7 +5101,32 @@ async function handleToolCall(name, args = {}) {
       }
     };
 
-    const varsRes = fetchNames(`repos/${repoSlug}/actions/variables`, '[.variables[]?.name]');
+    // GitHub Actions Variables are non-secret plaintext config; fetch {name, value} safely.
+    // Secrets are strictly names-only — never read, store, log, or return secret values.
+    let ghVariableValues = {};
+    let varsRes = { ok: false, names: [] };
+    try {
+      const rawVars = execFileSync(ghBin, ['api', `repos/${repoSlug}/actions/variables`, '--jq', '[.variables[]? | {name, value}]'], {
+        cwd: ws,
+        env: ghEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 6000,
+      });
+      const parsedVars = JSON.parse(rawVars || '[]');
+      if (Array.isArray(parsedVars)) {
+        const names = [];
+        for (const item of parsedVars) {
+          const k = String(item?.name || '').trim();
+          if (!k) continue;
+          names.push(k);
+          ghVariableValues[k] = String(item?.value ?? '');
+        }
+        varsRes = { ok: true, names };
+      }
+    } catch {
+      varsRes = fetchNames(`repos/${repoSlug}/actions/variables`, '[.variables[]?.name]');
+    }
     const secretsRes = fetchNames(`repos/${repoSlug}/actions/secrets`, '[.secrets[]?.name]');
     const envsRes = fetchNames(`repos/${repoSlug}/environments`, '[.environments[]?.name]');
     const queryErrors = [
@@ -5104,6 +5138,7 @@ async function handleToolCall(name, args = {}) {
     const readiness = inspectGithubHostingReadiness({
       workflows: localWorkflows,
       ghVariables: varsRes.names,
+      ghVariableValues,
       ghSecrets: secretsRes.names,
       ghEnvironments: envsRes.names,
     });
