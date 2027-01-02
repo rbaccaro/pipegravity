@@ -11,13 +11,12 @@
       <!-- Single Unified Pill Header -->
       <header class="pg-topbar">
         <div class="pg-topbar-left">
-          <nav class="pg-preview-cluster" aria-label="Project, History &amp; Settings">
+          <nav class="pg-preview-cluster" aria-label="Project &amp; Settings">
             <button id="tab-btn-preview" class="pg-brand-pill active" aria-pressed="true" type="button" title="Live Preview">
               <span id="preview-live-dot" class="pg-dot"></span>
               <span id="hdr-project" class="pg-project-name">PipeGravity</span>
             </button>
             <span class="pg-cluster-divider" aria-hidden="true"></span>
-            <button id="btn-open-history" class="pg-icon-pill" type="button" title="Version History &amp; Checkpoints" aria-label="Version History"></button>
             <button id="btn-open-settings" class="pg-icon-pill" type="button" title="Settings" aria-label="Settings">
               <span id="settings-icon-slot"></span>
               <span id="env-warn-dot" class="pg-corner-dot" style="display:none"></span>
@@ -98,19 +97,8 @@
         </section>
       </main>
 
-      <!-- Slide-Over Backdrop & Drawers (History + 3-Scope Settings) -->
+      <!-- Slide-Over Backdrop & Settings Drawer -->
       <div id="drawer-backdrop" class="pg-drawer-backdrop"></div>
-
-      <aside id="drawer-history" class="pg-drawer" aria-label="Version History">
-        <div class="pg-drawer-head">
-          <div class="pg-drawer-head-text">
-            <div class="pg-drawer-title">History</div>
-            <div class="pg-drawer-tagline">Save &amp; restore project snapshots</div>
-          </div>
-          <button id="btn-close-history" class="pg-header-icon-btn" type="button" aria-label="Close"></button>
-        </div>
-        <div id="drawer-history-body" class="pg-drawer-body"></div>
-      </aside>
 
       <aside id="drawer-settings" class="pg-drawer" aria-label="Settings">
         <div class="pg-drawer-head">

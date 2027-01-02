@@ -26,7 +26,7 @@ describe('live Cloud Run digest comparison (no stale cache proof)', () => {
     expect(state.steps.deploy_prod.status).not.toBe('up_to_date');
     expect(state.steps.deploy_prod.badge).toBe('Update available');
     expect(state.steps.deploy_prod.primaryCta).toBe('Promote to Prod');
-    expect(state.steps.deploy_prod.reason).toBe('Production is behind Staging · bbbbbbbb → aaaaaaaa');
+    expect(state.steps.deploy_prod.reason).toBe('Prod behind Stage · bbbbbbbb → aaaaaaaa');
     expect(state.steps.deploy_prod.requiresConfirm).toBe(true);
     expect(state.steps.deploy_prod.imageDigest).toBe(DIGEST_STAGE);
   });

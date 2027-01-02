@@ -191,6 +191,8 @@ export interface DetectedStack {
   };
   stageUrl: string;
   prodUrl: string;
+  stageDefaultUrl?: string;
+  prodDefaultUrl?: string;
   cloud?: WorkspaceCloudConfig;
   ecosystem: EcosystemSnapshot;
   gates: GateCommands;

@@ -78,6 +78,8 @@ function emptyProjectState(canonPath) {
     autoHeal: false,
     lastStageImage: '',
     lastVerifiedStamp: '',
+    stageDefaultUrl: '',
+    prodDefaultUrl: '',
     updatedAt: '',
   };
 }
@@ -103,6 +105,8 @@ export function loadProjectState(workspacePath, legacyPersistedState = null, env
           autoHeal: Boolean(raw.autoHeal),
           lastStageImage: typeof raw.lastStageImage === 'string' ? raw.lastStageImage : '',
           lastVerifiedStamp: typeof raw.lastVerifiedStamp === 'string' ? raw.lastVerifiedStamp : '',
+          stageDefaultUrl: typeof raw.stageDefaultUrl === 'string' ? raw.stageDefaultUrl : '',
+          prodDefaultUrl: typeof raw.prodDefaultUrl === 'string' ? raw.prodDefaultUrl : '',
           updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
         };
       }
@@ -150,6 +154,8 @@ export function saveProjectState(workspacePath, projectState, env = process.env)
     autoHeal: Boolean(projectState?.autoHeal),
     lastStageImage: typeof projectState?.lastStageImage === 'string' ? projectState.lastStageImage : '',
     lastVerifiedStamp: typeof projectState?.lastVerifiedStamp === 'string' ? projectState.lastVerifiedStamp : '',
+    stageDefaultUrl: typeof projectState?.stageDefaultUrl === 'string' ? projectState.stageDefaultUrl : '',
+    prodDefaultUrl: typeof projectState?.prodDefaultUrl === 'string' ? projectState.prodDefaultUrl : '',
     updatedAt: new Date().toISOString(),
   };
 

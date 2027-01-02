@@ -53,7 +53,6 @@ import {
 import type {
   BrowseFoldersResult,
   CapturedRuntimeError,
-  CheckpointCommit,
   CloudAccountItem,
   CloudAuthResult,
   CloudProjectItem,
@@ -187,8 +186,7 @@ let welcomeTab: 'create' | 'open' | 'clone' | null = null;
 let folderBrowserTarget: 'open_existing' | 'new_parent' | null = null;
 let folderBrowserData: BrowseFoldersResult | null = null;
 let folderBrowserLoading = false;
-let checkpoints: CheckpointCommit[] = [];
-let activeDrawer: 'history' | 'settings' | null = null;
+let activeDrawer: 'settings' | null = null;
 let publishPopoverOpen = false;
 let forceExpandConsole = false;
 let dismissedRunConsoleId = '';
@@ -206,7 +204,6 @@ let errorDrawerOpen = false;
 
 // Publish, GitHub & Settings state
 let pendingProdAction: 'deploy_prod' | 'rollback_prod' | null = null;
-let pendingRestore: { hash: string; mode: 'restore' | 'revert' } | null = null;
 let newBranchDraft = '';
 let showNewBranchForm = false;
 let showPublishForm = false;
@@ -1365,7 +1362,6 @@ function syncNavHighlights() {
   pubBtn.classList.toggle('active', publishPopoverOpen);
   pubBtn.setAttribute('aria-expanded', String(publishPopoverOpen));
 
-  $('btn-open-history').classList.toggle('active', activeDrawer === 'history');
   $('btn-open-settings').classList.toggle('active', activeDrawer === 'settings');
 }
 
@@ -1406,7 +1402,7 @@ function setPublishPopoverOpen(open: boolean) {
   }
 }
 
-function openDrawer(drawer: 'history' | 'settings' | null, scope?: SettingsScopeInput) {
+function openDrawer(drawer: 'settings' | null, scope?: SettingsScopeInput) {
   activeDrawer = drawer;
   if (drawer !== null) {
     publishPopoverOpen = false;
@@ -1417,14 +1413,10 @@ function openDrawer(drawer: 'history' | 'settings' | null, scope?: SettingsScope
   }
 
   $('drawer-backdrop').classList.toggle('open', drawer !== null);
-  $('drawer-history').classList.toggle('open', drawer === 'history');
   $('drawer-settings').classList.toggle('open', drawer === 'settings');
   syncNavHighlights();
 
-  if (drawer === 'history') {
-    renderHistoryDrawer();
-    void refreshCheckpoints();
-  } else if (drawer === 'settings') {
+  if (drawer === 'settings') {
     renderSettingsDrawer();
     if (
       snapshot?.git?.remoteUrl &&
@@ -1484,8 +1476,6 @@ function applyInitialTabParam(rawTab?: string) {
   } else if (rawTab === 'publish' || rawTab === 'ship' || rawTab === 'pipeline') {
     openDrawer(null);
     setPublishPopoverOpen(true);
-  } else if (rawTab === 'history') {
-    openDrawer('history');
   } else {
     openDrawer('settings', normalizeSettingsScope(rawTab));
   }
@@ -2312,55 +2302,120 @@ function doesWorkspaceNeedRepublish(snap: PipeGravitySnapshot): boolean {
   );
 }
 
+function computePublishCtaState(snap: PipeGravitySnapshot): {
+  label: string;
+  dotClass: 'error' | 'warn' | 'live' | '';
+  pendingLinks: string[];
+  anyRemoteFailed: boolean;
+  needsPreviewFirst: boolean;
+  needsRepublish: boolean;
+  isRunActive: boolean;
+  hasPreviewErr: boolean;
+  lastRunFailed: boolean;
+} {
+  const isRunActive = snap.currentRun?.status === 'running';
+  const hasPreviewErr = capturedErrors.length > 0;
+  const needsPreviewFirst =
+    !snap.isPluginRepo && Boolean(snap.preview.devCommand) && !snap.preview.running;
+  const lastRunFailed = snap.currentRun?.status === 'failed';
+
+  const rs = ciStatusCache?.workspace === snap.workspace ? ciStatusCache.releaseState : null;
+  const rsStg = rs?.steps?.deploy_stage;
+  const rsPrd = rs?.steps?.deploy_prod;
+  const rsRbk = rs?.steps?.rollback_prod;
+  const pendingLinks: string[] = [];
+  if (snap.git.isRepo && (snap.git.dirtyCount > 0 || snap.git.aheadCount > 0)) {
+    pendingLinks.push('PR needed');
+  }
+  if (rsStg?.status === 'idle' && /update/i.test(rsStg.badge || '')) pendingLinks.push('Stage behind');
+  if (rsPrd?.status === 'idle' && /update/i.test(rsPrd.badge || '')) pendingLinks.push('Prod behind');
+  if (rsStg?.status === 'running') pendingLinks.push('Stage running');
+  if (rsPrd?.status === 'running') pendingLinks.push('Prod running');
+  if (rsRbk?.status === 'running') pendingLinks.push('Rollback running');
+  const anyRemoteFailed = rsStg?.status === 'failed' || rsPrd?.status === 'failed' || rsRbk?.status === 'failed';
+  const hasPendingLinks = pendingLinks.length > 0;
+  const needsRepublish = doesWorkspaceNeedRepublish(snap);
+
+  const dotClass: 'error' | 'warn' | 'live' | '' =
+    !isRunActive && (hasPreviewErr || lastRunFailed || anyRemoteFailed)
+      ? 'error'
+      : isRunActive || (!hasPreviewErr && !anyRemoteFailed && (needsPreviewFirst || needsRepublish || hasPendingLinks))
+        ? 'warn'
+        : Boolean(snap.stack.prodUrl || snap.stack.stageUrl || snap.git.remoteUrl)
+          ? 'live'
+          : '';
+
+  const ghC = resolveGithubConnectionState({
+    githubAccount: snap.stack.githubAccount || snap.stack.github?.account || '',
+    remoteUrl: snap.git.remoteUrl || '',
+    baseBranch: snap.stack.baseBranch || 'main',
+    ghAuthenticated: Boolean(snap.git.ghAuthenticated),
+  });
+  const hasStg = Boolean(
+    snap.stack.gates.deployStage ||
+      snap.stack.gates.deployStageFast ||
+      snap.stack.stageUrl ||
+      snap.stack.workflows?.stage?.file,
+  );
+  const hasPrd = Boolean(
+    snap.stack.gates.deployProd ||
+      snap.stack.prodUrl ||
+      snap.stack.gates.rollbackProd ||
+      snap.stack.workflows?.prod?.file,
+  );
+  const adapt = resolveAdaptivePublishState({
+    githubConnected: ghC.state === 'connected',
+    hasStaging: hasStg,
+    hasProduction: hasPrd,
+  });
+  const label =
+    adapt.mode === 'none'
+      ? adapt.primaryLabel
+      : rsRbk?.status === 'running'
+        ? 'Rolling back…'
+        : rsPrd?.status === 'running' || rsStg?.status === 'running'
+          ? 'Deploying…'
+          : anyRemoteFailed || lastRunFailed || hasPreviewErr
+            ? 'Fix Failure'
+            : snap.git.isRepo && (snap.git.dirtyCount > 0 || snap.git.aheadCount > 0)
+              ? 'Open PR'
+              : rsStg?.status === 'idle' && /update/i.test(rsStg.badge || '')
+                ? 'Deploy Stage'
+                : rsPrd?.status === 'idle' && /update/i.test(rsPrd.badge || '')
+                  ? 'Promote Prod'
+                  : needsRepublish
+                    ? 'Republish'
+                    : adapt.primaryLabel;
+
+  return {
+    label,
+    dotClass,
+    pendingLinks,
+    anyRemoteFailed,
+    needsPreviewFirst,
+    needsRepublish,
+    isRunActive,
+    hasPreviewErr,
+    lastRunFailed,
+  };
+}
+
 function updatePublishButtonState() {
   if (!snapshot) return;
   const pubDot = $('publish-status-dot');
   const pubLabel = document.getElementById('publish-cta-label');
-  const isRunActive = snapshot.currentRun?.status === 'running';
-  const hasPreviewErr = capturedErrors.length > 0;
-  const needsPreviewFirst =
-    !snapshot.isPluginRepo && Boolean(snapshot.preview.devCommand) && !snapshot.preview.running;
-  const lastRunFailed = snapshot.currentRun?.status === 'failed';
+  const cta = computePublishCtaState(snapshot);
 
-  pubDot.classList.toggle('error', !isRunActive && (hasPreviewErr || lastRunFailed));
+  pubDot.classList.toggle('error', cta.dotClass === 'error');
+  pubDot.classList.toggle('warn', cta.dotClass === 'warn');
+  pubDot.classList.toggle('live', cta.dotClass === 'live');
 
-  const needsRepublish = doesWorkspaceNeedRepublish(snapshot);
-  pubDot.classList.toggle('warn', isRunActive || (!hasPreviewErr && (needsPreviewFirst || needsRepublish)));
-  pubDot.classList.toggle(
-    'live',
-    !isRunActive &&
-      !hasPreviewErr &&
-      !needsPreviewFirst &&
-      !needsRepublish &&
-      !lastRunFailed &&
-      Boolean(snapshot.stack.prodUrl || snapshot.stack.stageUrl || snapshot.git.remoteUrl),
-  );
-
+  const pubBtnEl = document.getElementById('btn-publish-cta');
+  if (pubBtnEl) {
+    pubBtnEl.title = cta.pendingLinks.length > 0 ? `Pending: ${cta.pendingLinks.join(' · ')}` : 'Publish & Release';
+  }
   if (pubLabel) {
-    const ghC = resolveGithubConnectionState({
-      githubAccount: snapshot.stack.githubAccount || snapshot.stack.github?.account || '',
-      remoteUrl: snapshot.git.remoteUrl || '',
-      baseBranch: snapshot.stack.baseBranch || 'main',
-      ghAuthenticated: Boolean(snapshot.git.ghAuthenticated),
-    });
-    const hasStg = Boolean(
-      snapshot.stack.gates.deployStage ||
-        snapshot.stack.gates.deployStageFast ||
-        snapshot.stack.stageUrl ||
-        snapshot.stack.workflows?.stage?.file,
-    );
-    const hasPrd = Boolean(
-      snapshot.stack.gates.deployProd ||
-        snapshot.stack.prodUrl ||
-        snapshot.stack.gates.rollbackProd ||
-        snapshot.stack.workflows?.prod?.file,
-    );
-    const adapt = resolveAdaptivePublishState({
-      githubConnected: ghC.state === 'connected',
-      hasStaging: hasStg,
-      hasProduction: hasPrd,
-    });
-    pubLabel.textContent = adapt.mode === 'none' ? adapt.primaryLabel : needsRepublish ? 'Republish' : adapt.primaryLabel;
+    pubLabel.textContent = cta.label;
   }
 }
 
@@ -2824,7 +2879,7 @@ function renderPublishPopover() {
   });
   const hasAnyCloud = hasStage || hasProd;
   const dirtyOrUnpushed = g.isRepo && (g.dirtyCount > 0 || g.aheadCount > 0);
-  const isRepublish = doesWorkspaceNeedRepublish(snapshot);
+  const ctaState = computePublishCtaState(snapshot);
 
   const publishSteps = new Set([
     'fast_check',
@@ -2843,22 +2898,28 @@ function renderPublishPopover() {
     publishSteps.has(run?.step || '') &&
     (run?.status === 'running' || run?.runId !== dismissedRunConsoleId);
 
+  const rsNextReason =
+    ciStatusCache && ciStatusCache.workspace === snapshot.workspace
+      ? String(ciStatusCache.releaseState?.nextAction?.reason || '').trim()
+      : '';
   const statusLine = hasPreviewErrors
     ? `Fix ${capturedErrors.length} preview error${capturedErrors.length === 1 ? '' : 's'} before releasing`
     : needsPreviewFirst
       ? 'Start Live Preview & inspect changes before PR or deploy'
       : dirtyOrUnpushed
         ? `${g.dirtyCount > 0 ? `${g.dirtyCount} edited` : ''}${g.dirtyCount > 0 && g.aheadCount > 0 ? ' · ' : ''}${g.aheadCount > 0 ? `${g.aheadCount} unpushed` : ''} on ${g.branch}`
-        : g.isRepo
-          ? `Ready on branch ${g.branch}`
-          : 'Ready in local workspace';
+        : rsNextReason
+          ? rsNextReason
+          : g.isRepo
+            ? `Ready on branch ${g.branch}`
+            : 'Ready in local workspace';
 
   pop.innerHTML = `
     <div style="display:flex;flex-direction:column;gap:2px;">
       <div class="pg-card-head">
         <div style="display:flex;align-items:center;gap:6px;min-width:0;">
-          <span class="pg-dot ${hasPreviewErrors ? 'error' : isRunning || needsPreviewFirst ? 'warn' : prodUrl || stageUrl || g.remoteUrl ? 'live' : ''}"></span>
-          <strong style="font-size:14.5px;">${isRepublish ? 'Republish' : 'Publish'}</strong>
+          <span class="pg-dot ${ctaState.dotClass}"></span>
+          <strong style="font-size:14.5px;">${escapeHtml(ctaState.label)}</strong>
           ${
             ciStatusCache && ciStatusCache.workspace === snapshot.workspace && ciStatusCache.releaseState?.roleLabel
               ? `<span class="pg-badge ${ciStatusCache.releaseState.role === 'release_owner' ? 'success' : ''}" style="font-size:9.5px;" title="${escapeHtml(ciStatusCache.releaseState.roleReason || '')}">${escapeHtml(ciStatusCache.releaseState.roleLabel)}</span>`
@@ -2870,7 +2931,6 @@ function renderPublishPopover() {
           <button id="pub-open-cloud-settings" class="pg-header-icon-btn" type="button" title="Manage publish settings" aria-label="Manage publish settings">${ICONS.settings}</button>
         </div>
       </div>
-      <div class="pg-subtitle" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(statusLine)}</div>
     </div>
 
     ${
@@ -3032,7 +3092,7 @@ function renderPublishPopover() {
                 : '';
             const nextActionHtml =
               inProgressHtml +
-              (nextAction.reason
+              (nextAction.reason && nextAction.reason !== statusLine
                 ? `<div class="pg-subtitle" style="font-size:10.5px;margin-bottom:4px;">${escapeHtml(nextAction.reason)}</div>`
                 : '');
             const renderRunMetaStrip = (
@@ -3524,7 +3584,7 @@ function renderPublishPopover() {
                 const stageMatch = Boolean(mainSha && stageSha && mainSha === stageSha);
                 const prodMatch = Boolean(stageSha && prodSha && stageSha === prodSha);
                 const chipStyle = (state: 'ok' | 'drift' | 'missing') =>
-                  `display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:4px;font-size:10px;border:1px solid ${
+                  `display:inline-flex;align-items:center;gap:3px;padding:2px 5px;border-radius:4px;font-size:9.5px;white-space:nowrap;border:1px solid ${
                     state === 'ok'
                       ? 'var(--pg-success)'
                       : state === 'drift'
@@ -3545,28 +3605,44 @@ function renderPublishPopover() {
                 } else {
                   hintText = `All environments match ${baseName} (${mainSha || stageSha || prodSha}).`;
                 }
-                return `<div style="display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:7px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);" data-version-compare="1" title="${escapeHtml(hintText)}">
-                  <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;font-size:10px;color:var(--pg-text-muted);">
-                    <span style="${chipStyle(mainSha ? 'ok' : 'missing')}"><strong>${escapeHtml(baseName)}</strong> <code>${escapeHtml(mainSha || '—')}</code></span>
-                    ${hasStage ? `<span>→</span><span style="${chipStyle(stageChipState)}"><strong>staging</strong> <code>${escapeHtml(stageSha || 'none')}</code>${stageMatch ? ' ✓' : stageSha ? ' ↑' : ''}</span>` : ''}
-                    ${hasProd ? `<span>→</span><span style="${chipStyle(prodChipState)}"><strong>prod</strong> <code>${escapeHtml(prodSha || 'none')}</code>${prodMatch ? ' ✓' : prodSha ? ' ↑' : ''}</span>` : ''}
-                  </div>
+                const stageUrl = String(snapshot.stack.stageUrl || '').trim();
+                const prodUrl = String(snapshot.stack.prodUrl || '').trim();
+                const envChip = (label: string, sha: string, state: 'ok' | 'drift' | 'missing', url: string, suffix: string) => {
+                  const inner = `<strong>${escapeHtml(label)}</strong> <code>${escapeHtml(sha || 'none')}</code>${suffix}${url ? '↗' : ''}`;
+                  if (url) {
+                    return `<button type="button" data-open-url="${escapeHtml(url)}" title="${escapeHtml(`Open ${label} (${url})`)}" style="${chipStyle(state)}cursor:pointer;font-family:inherit;">${inner}</button>`;
+                  }
+                  return `<span style="${chipStyle(state)}">${inner}</span>`;
+                };
+                return `<div style="display:flex;align-items:center;justify-content:space-between;gap:3px;flex-wrap:nowrap;overflow-x:auto;padding:4px 6px;border-radius:7px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:9.5px;color:var(--pg-text-muted);" data-version-compare="1" title="${escapeHtml(hintText)}">
+                  <span style="${chipStyle(mainSha ? 'ok' : 'missing')}"><strong>${escapeHtml(baseName)}</strong> <code>${escapeHtml(mainSha || '—')}</code></span>
+                  ${hasStage ? `<span style="flex-shrink:0;">→</span>${envChip('stage', stageSha, stageChipState, stageUrl, stageMatch ? '✓' : stageSha ? '↑' : '')}` : ''}
+                  ${hasProd ? `<span style="flex-shrink:0;">→</span>${envChip('prod', prodSha, prodChipState, prodUrl, prodMatch ? '✓' : prodSha ? '↑' : '')}` : ''}
                 </div>`;
               })();
               return `<div style="display:flex;flex-direction:column;gap:6px;">
-              ${nextActionHtml}
               ${versionCompareHtml}
+              <div class="pg-subtitle" style="font-size:10px;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(statusLine)}">${escapeHtml(statusLine)}</div>
+              ${nextActionHtml}
               ${prePushHtml}
               <details class="pg-pub-stage ${prIsCurrent ? 'is-current' : ''}" ${prHasDetails ? 'open' : ''}>
                 <summary class="pg-pub-stage-header-row" style="cursor:pointer;list-style:none;">
-                  <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.github}<span>Send to GitHub (PR)</span></span>
+                  <span class="pg-pub-stage-title" style="flex:1;min-width:0;">${ICONS.github}<span>Local → GitHub (PR)</span></span>
                   ${effectiveCiBadge}
                   ${nothingToPr && prBtnLabel === 'Synced' ? '' : `<button id="btn-ci-send-pr" class="pg-pub-stage-run-btn" type="button" ${anyBusy || nothingToPr ? 'disabled' : ''} title="${escapeHtml(prBtnTitle)}">${ICONS.play}<span>${prBtnLabel}</span></button>`}
                 </summary>
                 <div style="display:flex;flex-direction:column;gap:4px;padding:6px 4px 2px;border-top:1px solid var(--pg-border);margin-top:4px;">
                   <div class="pg-subtitle" style="font-size:10.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                     ${ciForWs?.prUrl && openPrList.length === 0 ? `<button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(ciForWs.prUrl)}">Open PR ↗</button>` : ''}
-                    ${showSeparateCiSummary && ciForWs ? `<span>✓ ${ciForWs.ci.passed} passed · ⏳ ${ciForWs.ci.pending} pending · ✗ ${ciForWs.ci.failed} failed</span>` : !hasBranchPr && openPrList.length === 0 ? `<span>No open PR</span>` : ''}
+                    ${
+                      showSeparateCiSummary && ciForWs
+                        ? `<span>✓ ${ciForWs.ci.passed} passed · ⏳ ${ciForWs.ci.pending} pending · ✗ ${ciForWs.ci.failed} failed</span>`
+                        : !hasBranchPr && openPrList.length === 0
+                          ? g.dirtyCount > 0 || g.aheadCount > 0
+                            ? `<span style="color:var(--pg-warning);">Unpushed changes — open PR</span>`
+                            : `<span>No open PR · matches ${escapeHtml(g.defaultBranch || snapshot.stack.baseBranch || 'main')}</span>`
+                          : ''
+                    }
                     ${ciForWs?.prUrl && openPrList.length === 0 ? (isReviewerOrOwner ? `<button id="btn-ci-merge-cleanup" class="pg-btn ${ciPassed && !anyBusy ? 'primary' : ''}" type="button" ${!ciPassed || anyBusy ? 'disabled' : ''} style="height:22px;padding:0 8px;font-size:10.5px;" title="${anyBusy ? 'Wait for the current step or deploy to finish.' : ciPassed ? 'Merge PR and delete merged branch' : 'Waiting for CI checks to pass before merging.'}">Merge &amp; Clean Branch</button>` : `<span>Waiting for reviewer approval on GitHub</span>`) : ''}
                   </div>
                   ${openPrCardsHtml}
@@ -4401,7 +4477,6 @@ function bindGitInitBlock(prefixId: string) {
     const initRes = (res.structuredContent as unknown as PipeGravitySnapshot | undefined)
       ?.gitInitResult;
     showToast(initRes?.ok ? initRes.message || 'Git ready!' : initRes?.error || 'Setup failed.');
-    if (activeDrawer === 'history') void refreshCheckpoints();
   });
 
   document.getElementById(`${prefixId}-btn-ask-git`)?.addEventListener('click', () => {
@@ -4422,156 +4497,6 @@ async function triggerStep(step: string, confirmProd: boolean, commitMessage?: s
     applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
   }
   ensurePollingMode();
-}
-
-async function refreshCheckpoints() {
-  const res = await callAppTool('app_list_checkpoints', { limit: 15 });
-  const data = res.structuredContent as { checkpoints?: CheckpointCommit[] } | undefined;
-  if (data?.checkpoints) {
-    checkpoints = data.checkpoints;
-    if (activeDrawer === 'history') renderHistoryDrawer();
-  }
-}
-
-/* Streamlined Collapsible History Drawer (1-Click Fearless Version Restore) */
-function renderHistoryDrawer() {
-  if (!snapshot) return;
-  const body = $('drawer-history-body');
-
-  body.innerHTML = `
-    ${renderGitInitOrIdentityBlock('hist')}
-
-    <div class="pg-subcard">
-      <div class="pg-actions-row">
-        <input id="cp-msg-input" class="pg-input" style="flex:1;" type="text" placeholder="Save a version (e.g. working pricing page)…" />
-        <button id="btn-save-cp" class="pg-btn primary" ${!snapshot.git.isRepo ? 'disabled' : ''} type="button">Save Version</button>
-      </div>
-      ${
-        snapshot.git.changedFiles.length > 0
-          ? `<details class="pg-details" style="padding:6px 9px;">
-               <summary>${snapshot.git.changedFiles.length} unsaved file change${snapshot.git.changedFiles.length === 1 ? '' : 's'}</summary>
-               <div class="pg-actions-row">
-                 ${snapshot.git.changedFiles
-                   .slice(0, 12)
-                   .map(
-                     (f) =>
-                       `<button class="pg-file-chip" data-file-uri="${escapeHtml(f.fileUri)}" type="button">${escapeHtml(f.status)} ${escapeHtml(f.file)}</button>`,
-                   )
-                   .join('')}
-               </div>
-             </details>`
-          : ''
-      }
-    </div>
-
-    ${
-      checkpoints.length === 0 && snapshot.git.isRepo
-        ? `<div class="pg-subtitle">No saved versions yet — save your first checkpoint above anytime.</div>`
-        : ''
-    }
-
-    ${checkpoints
-      .map((cp) => {
-        const isPending = Boolean(pendingRestore && pendingRestore.hash === cp.hash);
-        return `
-      <details class="pg-history-item" ${isPending ? 'open' : ''}>
-        <summary>
-          <span class="pg-history-summary-main">
-            <span class="pg-badge">${escapeHtml(cp.shortHash)}</span>
-            <span class="pg-history-subject" title="${escapeHtml(cp.subject)}">${escapeHtml(cp.subject)}</span>
-          </span>
-          <span class="pg-history-time">${escapeHtml(cp.relativeTime)}</span>
-        </summary>
-        <div class="pg-history-body">
-          ${
-            cp.fileItems.length > 0
-              ? `<div class="pg-actions-row">
-                  ${cp.fileItems
-                    .slice(0, 6)
-                    .map(
-                      (fi) =>
-                        `<button class="pg-file-chip" data-file-uri="${escapeHtml(fi.fileUri)}" type="button">${escapeHtml(fi.file)}</button>`,
-                    )
-                    .join('')}
-                </div>`
-              : `<div class="pg-subtitle">Saved by ${escapeHtml(cp.author)}</div>`
-          }
-          ${
-            isPending && pendingRestore
-              ? `<div class="pg-confirm-box">
-                  <span>${pendingRestore.mode === 'restore' ? 'Restore app to version' : 'Undo only commit'} <strong>${escapeHtml(cp.shortHash)}</strong>?</span>
-                  <div class="pg-actions-row">
-                    <button class="pg-btn danger" data-confirm-restore="${escapeHtml(cp.hash)}" data-mode="${pendingRestore.mode}" type="button">Restore</button>
-                    <button class="pg-btn" id="btn-cancel-restore" type="button">Cancel</button>
-                  </div>
-                </div>`
-              : `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                  <button class="pg-btn primary" data-req-restore="${escapeHtml(cp.hash)}" data-mode="restore" type="button">${ICONS.history} Restore This Version</button>
-                  <details class="pg-inline-more">
-                    <summary>Advanced</summary>
-                    <button class="pg-btn" data-req-restore="${escapeHtml(cp.hash)}" data-mode="revert" type="button">Undo single commit</button>
-                  </details>
-                </div>`
-          }
-        </div>
-      </details>
-    `;
-      })
-      .join('')}
-  `;
-
-  bindGitInitBlock('hist');
-
-  document.getElementById('btn-save-cp')?.addEventListener('click', async () => {
-    const inp = document.getElementById('cp-msg-input') as HTMLInputElement | null;
-    const res = await callAppTool('app_save_checkpoint', { message: inp?.value || '' });
-    if (res.structuredContent) {
-      applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
-    }
-    const cpRes = (res.structuredContent as unknown as PipeGravitySnapshot | undefined)
-      ?.checkpointResult;
-    showToast(cpRes?.ok ? `Saved checkpoint ${cpRes.shortHash}` : cpRes?.error || 'Failed');
-    await refreshCheckpoints();
-  });
-
-  body.querySelectorAll('[data-file-uri]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const uri = (btn as HTMLElement).dataset.fileUri || '';
-      void openWorkspaceFile(uri);
-    });
-  });
-
-  body.querySelectorAll('[data-req-restore]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const hash = (btn as HTMLElement).dataset.reqRestore || '';
-      const mode = ((btn as HTMLElement).dataset.mode || 'restore') as 'restore' | 'revert';
-      pendingRestore = { hash, mode };
-      renderHistoryDrawer();
-    });
-  });
-
-  document.getElementById('btn-cancel-restore')?.addEventListener('click', () => {
-    pendingRestore = null;
-    renderHistoryDrawer();
-  });
-
-  body.querySelectorAll('[data-confirm-restore]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const hash = (btn as HTMLElement).dataset.confirmRestore || '';
-      const mode = ((btn as HTMLElement).dataset.mode || 'restore') as 'restore' | 'revert';
-      pendingRestore = null;
-      const res = await callAppTool('app_restore_checkpoint', {
-        commitHash: hash,
-        mode,
-        confirmed: true,
-      });
-      if (res.structuredContent) {
-        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
-      }
-      showToast(res.isError ? 'Restore failed.' : 'Restored checkpoint.');
-      await refreshCheckpoints();
-    });
-  });
 }
 
 function flushPendingCloudViewRefresh() {
@@ -8002,17 +7927,31 @@ function renderSettingsDrawer() {
     const stageDbLabel = String(readiness?.stageDatabase || '').trim();
     const prodDbLabel = String(readiness?.prodDatabase || '').trim();
     const fallbackDbLabel = !stageDbLabel && !prodDbLabel ? String(readiness?.database || '').trim() : '';
-    const hasEnvRow = (label: string, svc: string, sha: string, url: string, db: string) =>
-      Boolean(svc || sha || url || db)
-        ? `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;min-width:0;padding-top:4px;border-top:1px solid var(--pg-border);">
-             <span class="pg-subtitle" style="font-size:10px;flex-shrink:0;">${escapeHtml(label)}</span>
-             <span style="display:inline-flex;align-items:baseline;gap:6px;flex-wrap:wrap;justify-content:flex-end;min-width:0;">
-               ${svc || sha ? `<code style="font-size:10px;">${escapeHtml([svc, sha].filter(Boolean).join(' · '))}</code>` : ''}
-               ${db ? `<code style="font-size:9.5px;opacity:0.85;" title="${escapeHtml(`${label} database`)}">db:${escapeHtml(db)}</code>` : ''}
-               ${url ? `<button class="pg-pub-link-btn" data-ext-url="${escapeHtml(url)}" type="button" style="font-size:10px;">Live ↗</button>` : ''}
-             </span>
+    const hasEnvRow = (label: string, svc: string, sha: string, url: string, db: string, defaultUrl = '') => {
+      const cleanUrl = String(url || '').trim().replace(/\/+$/, '');
+      const cleanDefault = String(defaultUrl || '').trim().replace(/\/+$/, '');
+      const showDefaultUrl = Boolean(cleanDefault && cleanDefault !== cleanUrl);
+      return Boolean(svc || sha || url || db || defaultUrl)
+        ? `<div style="display:flex;flex-direction:column;gap:2px;padding-top:4px;border-top:1px solid var(--pg-border);">
+             <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;min-width:0;">
+               <span class="pg-subtitle" style="font-size:10px;flex-shrink:0;">${escapeHtml(label)}</span>
+               <span style="display:inline-flex;align-items:baseline;gap:6px;flex-wrap:wrap;justify-content:flex-end;min-width:0;">
+                 ${svc || sha ? `<code style="font-size:10px;">${escapeHtml([svc, sha].filter(Boolean).join(' · '))}</code>` : ''}
+                 ${db ? `<code style="font-size:9.5px;opacity:0.85;" title="${escapeHtml(`${label} database`)}">db:${escapeHtml(db)}</code>` : ''}
+                 ${url ? `<button class="pg-pub-link-btn" data-ext-url="${escapeHtml(url)}" type="button" style="font-size:10px;">Live ↗</button>` : ''}
+               </span>
+             </div>
+             ${
+               showDefaultUrl
+                 ? `<div style="display:flex;justify-content:flex-end;align-items:center;gap:4px;font-size:9px;color:var(--pg-text-muted);">
+                      <span>Default:</span>
+                      <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(defaultUrl)}" type="button" style="font-size:9px;opacity:0.85;" title="${escapeHtml(`Open default provider URL (${defaultUrl})`)}">${escapeHtml(defaultUrl.replace(/^https?:\/\//i, ''))} ↗</button>
+                    </div>`
+                 : ''
+             }
            </div>`
         : '';
+    };
 
     const hostingAdminOverviewSummary =
       authStatus === 'connected' ? effectiveProvider : `${effectiveProvider} · ${authStatusLabel}`;
@@ -8049,8 +7988,8 @@ function renderSettingsDrawer() {
 
         const metaGridHtml = `<div style="display:grid;grid-template-columns:1fr;gap:3px;font-size:10.5px;">
                ${metaRows.map(([k, v]) => `<div style="display:flex;justify-content:space-between;gap:8px;min-width:0;"><span class="pg-subtitle" style="font-size:10px;flex-shrink:0;">${escapeHtml(k)}</span><code style="font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;" title="${escapeHtml(v)}">${escapeHtml(v)}</code></div>`).join('')}
-               ${hasEnvRow('Staging', effectiveStageSvc, stageActiveSha, stageLiveUrl, stageDbLabel)}
-               ${hasEnvRow('Production', effectiveProdSvc, prodActiveSha, prodLiveUrl, prodDbLabel)}
+               ${hasEnvRow('Staging', effectiveStageSvc, stageActiveSha, stageLiveUrl, stageDbLabel, s.stageDefaultUrl || '')}
+               ${hasEnvRow('Production', effectiveProdSvc, prodActiveSha, prodLiveUrl, prodDbLabel, s.prodDefaultUrl || '')}
              </div>`;
         const driftHtml = hasEnvDrift && promoteWfUrl
           ? `<div class="pg-subtitle" style="font-size:10px;">Staging (<code>${escapeHtml(stageActiveSha)}</code>) is ahead of Production (<code>${escapeHtml(prodActiveSha)}</code>) · <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(promoteWfUrl)}" type="button">Promote on GitHub ↗</button></div>`
@@ -8119,7 +8058,7 @@ function renderSettingsDrawer() {
       ${
         showHostingEditForm
           ? `<div data-hosting-edit-form="1" style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--pg-border);">
-               <div class="pg-subtitle" style="font-size:10px;">Workspace-only non-secret identifiers (never store tokens or keys here).</div>
+               <div class="pg-subtitle" style="font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="Workspace-only non-secret identifiers (never store tokens or keys here).">Workspace-only non-secret identifiers · no tokens or keys.</div>
                <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;">
                  <label class="pg-field-label" style="font-size:10px;">Provider
                    <input id="host-edit-provider" class="pg-input mono" style="height:26px;font-size:11px;" type="text" placeholder="google-cloud-run / aws / vercel" value="${escapeHtml(String(boundCloud.provider || readiness?.provider || ''))}" />
@@ -8141,9 +8080,11 @@ function renderSettingsDrawer() {
                  </label>
                  <label class="pg-field-label" style="font-size:10px;">Staging URL
                    <input id="host-edit-stage-url" class="pg-input mono" style="height:26px;font-size:11px;" type="url" placeholder="https://stage.example.com" value="${escapeHtml(stageLiveUrl)}" />
+                   ${s.stageDefaultUrl ? `<span class="pg-subtitle" style="font-size:9px;">Default: <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(s.stageDefaultUrl)}" type="button" style="font-size:9px;opacity:0.85;">${escapeHtml(s.stageDefaultUrl.replace(/^https?:\/\//i, ''))} ↗</button></span>` : ''}
                  </label>
                  <label class="pg-field-label" style="font-size:10px;">Production URL
                    <input id="host-edit-prod-url" class="pg-input mono" style="height:26px;font-size:11px;" type="url" placeholder="https://example.com" value="${escapeHtml(prodLiveUrl)}" />
+                   ${s.prodDefaultUrl ? `<span class="pg-subtitle" style="font-size:9px;">Default: <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(s.prodDefaultUrl)}" type="button" style="font-size:9px;opacity:0.85;">${escapeHtml(s.prodDefaultUrl.replace(/^https?:\/\//i, ''))} ↗</button></span>` : ''}
                  </label>
                </div>
                <label class="pg-field-label" style="font-size:10px;">Linked Databases (comma-separated)
@@ -8260,26 +8201,27 @@ function renderSettingsDrawer() {
           .map((x) => x.trim())
           .filter(Boolean);
       const acct = val('host-edit-account');
+      const payload = {
+        stageUrl: val('host-edit-stage-url'),
+        prodUrl: val('host-edit-prod-url'),
+        exportToRepo,
+        cloud: {
+          provider: val('host-edit-provider'),
+          gcpAccount: acct,
+          authPrincipal: acct,
+          gcpProjectId: val('host-edit-project'),
+          gcpRegion: val('host-edit-region'),
+          stageService: val('host-edit-stage-svc'),
+          prodService: val('host-edit-prod-svc'),
+          linkedDatabases: csv('host-edit-dbs'),
+          linkedHostingSites: csv('host-edit-sites'),
+          linkedJobs: csv('host-edit-jobs'),
+        },
+      };
       hostingEditBusy = true;
       renderSettingsDrawer();
       try {
-        const res = await callAppTool('app_save_settings', {
-          stageUrl: val('host-edit-stage-url'),
-          prodUrl: val('host-edit-prod-url'),
-          exportToRepo,
-          cloud: {
-            provider: val('host-edit-provider'),
-            gcpAccount: acct,
-            authPrincipal: acct,
-            gcpProjectId: val('host-edit-project'),
-            gcpRegion: val('host-edit-region'),
-            stageService: val('host-edit-stage-svc'),
-            prodService: val('host-edit-prod-svc'),
-            linkedDatabases: csv('host-edit-dbs'),
-            linkedHostingSites: csv('host-edit-sites'),
-            linkedJobs: csv('host-edit-jobs'),
-          },
-        });
+        const res = await callAppTool('app_save_settings', payload);
         if (res.isError) {
           showToast('Could not save hosting target.');
           return;
@@ -9572,14 +9514,6 @@ function applySnapshot(
       restoreOpenDetailsSummaries(popEl, openPopDetails);
     }
   }
-  if (activeDrawer === 'history') {
-    const histEl = document.getElementById('drawer-history');
-    if (!(opts.fromPoll && hasFocusedFormControl(histEl))) {
-      const openHistDetails = captureOpenDetailsSummaries(histEl);
-      renderHistoryDrawer();
-      restoreOpenDetailsSummaries(histEl, openHistDetails);
-    }
-  }
   if (activeDrawer === 'settings') {
     const setEl = document.getElementById('drawer-settings');
     if (!(opts.fromPoll && hasFocusedFormControl(setEl))) {
@@ -9657,7 +9591,6 @@ function ensurePollingMode() {
 }
 
 function mountStaticIcons() {
-  $('btn-open-history').innerHTML = ICONS.history;
   $('settings-icon-slot').innerHTML = ICONS.settings;
   const ghIconSlot = document.getElementById('github-icon-slot');
   if (ghIconSlot) ghIconSlot.innerHTML = ICONS.github;
@@ -9666,7 +9599,6 @@ function mountStaticIcons() {
   $('btn-rotate').innerHTML = ICONS.rotate;
   $('inspect-icon-slot').innerHTML = ICONS.select;
   $('btn-popout').innerHTML = ICONS.external;
-  $('btn-close-history').innerHTML = ICONS.close;
   $('btn-close-settings').innerHTML = ICONS.close;
 }
 
@@ -9681,13 +9613,9 @@ function setupDomListeners() {
   });
 
   // Drawers & Scopes
-  $('btn-open-history').addEventListener('click', () =>
-    openDrawer(activeDrawer === 'history' ? null : 'history'),
-  );
   $('btn-open-settings').addEventListener('click', () =>
     openDrawer(activeDrawer === 'settings' ? null : 'settings'),
   );
-  $('btn-close-history').addEventListener('click', () => openDrawer(null));
   $('btn-close-settings').addEventListener('click', () => openDrawer(null));
   $('drawer-backdrop').addEventListener('click', () => openDrawer(null));
 

@@ -70,7 +70,7 @@ describe('End-to-End Release Pipeline Audit (All 8 Proof Cases)', () => {
     expect(state.steps.deploy_prod.enabled).toBe(true);
     expect(state.steps.deploy_prod.badge).toBe('Update available');
     expect(state.steps.deploy_prod.primaryCta).toBe('Promote to Prod');
-    expect(state.steps.deploy_prod.reason).toBe('Production is behind Staging · 1111111 → 2222222');
+    expect(state.steps.deploy_prod.reason).toBe('Prod behind Stage · 1111111 → 2222222');
   });
 
   it('2. digest mismatch: even when SHAs match, prodDigest !== stageDigest keeps Prod unlocked/stale', () => {

@@ -82,7 +82,7 @@ describe('computeReleasePipelineState', () => {
     expect(ciPassed.steps.deploy_stage.enabled).toBe(true);
     expect(ciPassed.steps.deploy_stage.badge).toBe('Update available');
     expect(ciPassed.steps.deploy_stage.primaryCta).toBe('Deploy to Staging');
-    expect(ciPassed.steps.deploy_stage.reason).toBe('Staging is behind main · aaaaaaa → bbbbbbb');
+    expect(ciPassed.steps.deploy_stage.reason).toBe('Stage behind main · aaaaaaa → bbbbbbb');
   });
 
   it('recovers active Staging deploy and locks conflicting downstream actions with active step name', () => {
@@ -142,7 +142,7 @@ describe('computeReleasePipelineState', () => {
     expect(state.steps.deploy_prod.imageDigest).toBe(DIGEST_B);
     expect(state.steps.deploy_prod.badge).toBe('Update available');
     expect(state.steps.deploy_prod.primaryCta).toBe('Promote to Prod');
-    expect(state.steps.deploy_prod.reason).toBe('Production is behind Staging · 11111111 → 55555555');
+    expect(state.steps.deploy_prod.reason).toBe('Prod behind Stage · 11111111 → 55555555');
   });
 
   it('locks Promote to Production as Up to Date when Prod matches Stage', () => {

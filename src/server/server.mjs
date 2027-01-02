@@ -69,7 +69,6 @@ import {
   getGithubWebLoginStatus,
   githubCollabAction,
   initGitRepository,
-  listCheckpoints,
   listOpenPrBranches,
   listPrMetadata,
   logoutGithubAccount,
@@ -80,8 +79,6 @@ import {
   readGitSnapshot,
   resolveGhAccountEnvStrict,
   resolveGhBin,
-  restoreCheckpoint,
-  saveCheckpoint,
   startGithubWebLogin,
   syncWorkspaceGithubNoreplyEmail,
 } from './git-ops.mjs';
@@ -1554,51 +1551,6 @@ const TOOLS = [
         workspacePath: { type: 'string' },
         target: { type: 'string', enum: ['stage', 'prod'] },
       },
-      additionalProperties: false,
-    },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
-    name: 'app_list_checkpoints',
-    title: 'List Git Checkpoints',
-    description: 'List recent git commits and modified files for 1-click file open or restore.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workspacePath: { type: 'string' },
-        limit: { type: 'number' },
-      },
-      additionalProperties: false,
-    },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
-    name: 'app_save_checkpoint',
-    title: 'Save Git Checkpoint',
-    description: 'Run secret scanner and create a clean git checkpoint commit.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workspacePath: { type: 'string' },
-        message: { type: 'string' },
-      },
-      additionalProperties: false,
-    },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
-    name: 'app_restore_checkpoint',
-    title: 'Restore or Revert Checkpoint',
-    description: 'Restore or revert to a previous git checkpoint commit (requires confirmed: true).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workspacePath: { type: 'string' },
-        commitHash: { type: 'string' },
-        mode: { type: 'string', enum: ['restore', 'revert'] },
-        confirmed: { type: 'boolean' },
-      },
-      required: ['commitHash', 'confirmed'],
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -7120,53 +7072,6 @@ async function handleToolCall(name, args = {}) {
           text: pr.ok ? `Draft PR created: ${pr.prUrl}` : `Draft PR failed: ${pr.error}`,
         },
       ],
-      structuredContent: snap,
-    };
-  }
-
-  if (name === 'app_list_checkpoints') {
-    const ws = resolveRequestWorkspace(args, { passive: true });
-    const rawList = listCheckpoints(ws, args.limit ?? 15);
-    const checkpoints = rawList.map((cp) => ({
-      ...cp,
-      fileItems: cp.files.slice(0, 30).map((f) => ({
-        file: f,
-        fileUri: pathToFileUri(path.join(ws, f)),
-      })),
-    }));
-    return {
-      isError: false,
-      content: [{ type: 'text', text: `Loaded ${checkpoints.length} checkpoint(s).` }],
-      structuredContent: { workspace: ws, checkpoints },
-    };
-  }
-
-  if (name === 'app_save_checkpoint') {
-    const ws = resolveRequestWorkspace(args);
-    const res = saveCheckpoint(ws, args.message);
-    const snap = await buildSnapshot(ws, { checkpointResult: res });
-    return {
-      isError: !res.ok,
-      content: [
-        {
-          type: 'text',
-          text: res.ok ? `Saved checkpoint ${res.shortHash}` : res.error,
-        },
-      ],
-      structuredContent: snap,
-    };
-  }
-
-  if (name === 'app_restore_checkpoint') {
-    const ws = resolveRequestWorkspace(args);
-    const res = restoreCheckpoint(ws, args.commitHash, {
-      mode: args.mode || 'restore',
-      confirmed: Boolean(args.confirmed),
-    });
-    const snap = await buildSnapshot(ws, { restoreResult: res });
-    return {
-      isError: !res.ok,
-      content: [{ type: 'text', text: res.ok ? res.message : res.error }],
       structuredContent: snap,
     };
   }

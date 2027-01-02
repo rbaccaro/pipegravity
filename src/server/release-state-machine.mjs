@@ -1241,10 +1241,10 @@ export function computeReleasePipelineState(input = {}) {
       enabled: true,
       primaryCta: 'Deploy to Staging',
       reason: stageBare && targetBare
-        ? `Staging is behind ${baseBranch} · ${stageBare} → ${targetBare}`
+        ? `Stage behind ${baseBranch} · ${stageBare} → ${targetBare}`
         : targetBare
           ? `Ready to deploy ${baseBranch} · ${targetBare}`
-          : 'Ready to deploy to Staging.',
+          : 'Ready to deploy to Stage.',
       targetSha,
     };
   })();
@@ -1501,7 +1501,7 @@ export function computeReleasePipelineState(input = {}) {
           enabled: true,
           primaryCta: 'Promote to Prod',
           requiresConfirm: true,
-          reason: `Production (${ghProdShort}) is behind Staging (${ghStageShort}) — promote on GitHub.${promoteStaleMainNote}`,
+          reason: `Prod behind Stage · ${ghProdShort} → ${ghStageShort}${promoteStaleMainNote}`,
           targetSha: effectiveStageSha,
           imageDigest: effectiveStageDigest,
         };
@@ -1570,7 +1570,7 @@ export function computeReleasePipelineState(input = {}) {
         enabled: true,
         primaryCta: 'Promote to Prod',
         requiresConfirm: true,
-        reason: `Production is behind Staging · ${prodBare} → ${stageBare}${promoteStaleMainNote}`,
+        reason: `Prod behind Stage · ${prodBare} → ${stageBare}${promoteStaleMainNote}`,
         targetSha: effectiveStageSha,
         imageDigest: effectiveStageDigest,
       };
@@ -1598,10 +1598,10 @@ export function computeReleasePipelineState(input = {}) {
       primaryCta: 'Promote to Prod',
       requiresConfirm: true,
       reason: prodBare && stageBare
-        ? `Production is behind Staging · ${prodBare} → ${stageBare}${promoteStaleMainNote}`
+        ? `Prod behind Stage · ${prodBare} → ${stageBare}${promoteStaleMainNote}`
         : stageBare
-          ? `Ready to promote Staging · ${stageBare}${promoteStaleMainNote}`
-          : 'Ready to promote Staging to Production.',
+          ? `Ready to promote Stage · ${stageBare}${promoteStaleMainNote}`
+          : 'Ready to promote Stage to Prod.',
       targetSha: effectiveStageSha,
       imageDigest: effectiveStageDigest,
     };
