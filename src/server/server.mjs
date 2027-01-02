@@ -185,7 +185,7 @@ const SERVER_VERSION = (() => {
   } catch {
     // fallback below
   }
-  return '0.9.0';
+  return '0.9.1';
 })();
 
 function resolveUiHtmlPath() {
