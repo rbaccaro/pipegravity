@@ -161,7 +161,7 @@ describe('Single-SOT release state machine matrix', () => {
       hasLiveCloudServices: true,
       prodHealthy: true,
     });
-    expect(unknown.steps.deploy_prod.badge).toBe('Unknown');
+    expect(unknown.steps.deploy_prod.badge).toBe('Unverified');
     expect(unknown.steps.deploy_prod.status).toBe('blocked');
     expect(unknown.steps.deploy_prod.enabled).toBe(false);
   });

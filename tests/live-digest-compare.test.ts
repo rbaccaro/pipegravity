@@ -47,9 +47,9 @@ describe('live Cloud Run digest comparison (no stale cache proof)', () => {
       prodHealthy: true,
     });
     expect(state.steps.deploy_prod.status).toBe('blocked');
-    expect(state.steps.deploy_prod.badge).toBe('Unknown');
+    expect(state.steps.deploy_prod.badge).toBe('Unverified');
     expect(state.steps.deploy_prod.enabled).toBe(false);
-    expect(state.steps.deploy_prod.reason).toContain('Unknown / Stale check');
+    expect(state.steps.deploy_prod.reason).toContain('live Cloud Run image digests could not be verified');
   });
 
   it('3. both live digests freshly fetched, equal, and healthy → Prod is Up to Date (disabled)', () => {

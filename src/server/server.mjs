@@ -6390,8 +6390,13 @@ async function handleToolCall(name, args = {}) {
     };
     const stageHistory = fetchRunHistory(stageTarget.file, stageRef, 'stage', isSharedDeployWorkflow);
     const prodHistory = fetchRunHistory(prodTarget.file, prodRef, 'prod', isSharedDeployWorkflow);
+    const rollbackWfFile = String(stack.workflows?.rollback?.file || '').trim();
+    const rollbackHistory = rollbackWfFile
+      ? fetchRunHistory(rollbackWfFile, prodRef, 'prod', false)
+      : { latest: null, lastSuccess: null, queryError: '' };
     const stageRun = stageHistory.latest;
     const prodRun = prodHistory.latest;
+    const rollbackRun = rollbackHistory.latest;
     if (stageRun) syncGhDeployRunIntoSession(ws, stack, 'stage', stageTarget.file, stageRun, ghBin, ghEnv);
     if (prodRun) syncGhDeployRunIntoSession(ws, stack, 'prod', prodTarget.file, prodRun, ghBin, ghEnv);
     const stageValidForHead = isStageRunValidForHead(stageHistory.lastSuccess || stageRun, prodRemoteSha || stageRemoteSha);
@@ -6598,7 +6603,8 @@ async function handleToolCall(name, args = {}) {
       prodDeployedDigest,
       hasLiveCloudServices: Boolean(hasStageSvc && hasProdSvc),
       prodHealthy: stepHistory.deploy_prod?.health?.ok !== false,
-      rollbackConfigured: Boolean(stack.gates?.rollbackProd),
+      rollbackConfigured: Boolean(rollbackWfFile || stack.gates?.rollbackProd),
+      rollbackRun,
       hasPreviousProdRevision: Boolean(prodHistory.lastSuccess || stepHistory.deploy_prod?.status === 'passed'),
     });
     // Scan ALL open PRs ready to merge + local merged/stale branches (project-agnostic)
@@ -6678,6 +6684,7 @@ async function handleToolCall(name, args = {}) {
       ci: openPr.prUrl ? openPr.ci : stageProof.ci,
       stageRun,
       prodRun,
+      rollbackRun,
       stageLastSuccessRun: stageHistory.lastSuccess,
       prodLastSuccessRun: prodHistory.lastSuccess,
       stageDeployedSha,

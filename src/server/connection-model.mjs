@@ -909,8 +909,9 @@ export function buildWorkflowFixInChatPrompt({
  * @param {{
  *   stageRun?: { status?: string, conclusion?: string } | null,
  *   prodRun?: { status?: string, conclusion?: string } | null,
+ *   rollbackRun?: { status?: string, conclusion?: string } | null,
  *   ci?: { pending?: number } | null,
- *   releaseState?: { activeGlobalRun?: { target?: string } | null, steps?: { target_ci?: { status?: string }, deploy_stage?: { badge?: string } } } | null,
+ *   releaseState?: { activeGlobalRun?: { target?: string } | null, steps?: { target_ci?: { status?: string }, deploy_stage?: { badge?: string }, deploy_prod?: { badge?: string }, rollback_prod?: { status?: string } } } | null,
  * } | null | undefined} status
  * @returns {boolean}
  */
@@ -922,10 +923,13 @@ export function shouldAutoPollCiRun(status) {
   };
   if (isActive(status.stageRun?.status)) return true;
   if (isActive(status.prodRun?.status)) return true;
+  if (isActive(status.rollbackRun?.status)) return true;
   if (Number(status.ci?.pending || 0) > 0) return true;
-  if (status.releaseState?.activeGlobalRun?.target === 'ci') return true;
+  if (status.releaseState?.activeGlobalRun) return true;
   if (status.releaseState?.steps?.target_ci?.status === 'running') return true;
+  if (status.releaseState?.steps?.rollback_prod?.status === 'running') return true;
   if (status.releaseState?.steps?.deploy_stage?.badge === 'Waiting for CI') return true;
+  if (status.releaseState?.steps?.deploy_prod?.badge === 'Waiting for Staging') return true;
   const targetCiSt = String(status.releaseState?.steps?.target_ci?.status || '').toLowerCase();
   if (targetCiSt === 'waiting' || targetCiSt === 'starting') return true;
   return false;
