@@ -136,7 +136,7 @@ describe('PR 4 — Agnostic CI Strategy Generator (ci-strategy.mjs)', () => {
     expect(fs.existsSync(path.join(emptyDir, PIPEGRAVITY_CI_REL_PATH))).toBe(false);
   });
 
-  it('writes only pipegravity-ci.yml, preserves user workflows, and refuses to overwrite hand edits', () => {
+  it('writes only pr-validation.yml, preserves user workflows, and refuses to overwrite hand edits', () => {
     const dir = makeTmp('pg-ci-write-');
     fs.writeFileSync(path.join(dir, 'go.mod'), 'module example.com/svc\n');
     const userWfPath = path.join(dir, '.github/workflows/custom.yml');
@@ -146,6 +146,7 @@ describe('PR 4 — Agnostic CI Strategy Generator (ci-strategy.mjs)', () => {
     const first = writePipegravityCiWorkflow(dir, { strategy: 'basic', baseBranch: 'release' });
     expect(first.ok).toBe(true);
     expect(first.status).toBe('written');
+    expect(PIPEGRAVITY_CI_REL_PATH).toBe('.github/workflows/pr-validation.yml');
     expect(fs.readFileSync(userWfPath, 'utf8')).toBe('name: Custom User CI\n');
 
     const pgWfPath = path.join(dir, PIPEGRAVITY_CI_REL_PATH);

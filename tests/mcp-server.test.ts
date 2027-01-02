@@ -1184,7 +1184,7 @@ describe('MCP Stdio Server End-to-End Integration', () => {
     // Verify bundled UI contains the streamlined hosting-agnostic GitHub Actions Hosting tab
     // (replaced the removed Google Cloud Account / Add Google account forms per user-approved UX plan).
     const uiHtml = fs.readFileSync(path.join(REPO_ROOT, 'ui', 'app.html'), 'utf8');
-    expect(uiHtml).toContain('Hosting Connection (GitHub Actions)');
+    expect(uiHtml).toContain('Hosting Workflows');
     expect(uiHtml).toContain('Hosting Overview');
   });
 

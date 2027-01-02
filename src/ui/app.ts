@@ -456,13 +456,24 @@ type GhHostingReadinessReport = {
   projectId?: string;
   region?: string;
   database?: string;
+  stageDatabase?: string;
+  prodDatabase?: string;
   consoleUrl?: string;
+  authMode?: 'oidc' | 'cli' | 'none';
+  authModeLabel?: string;
+  authStatus?: 'connected' | 'expired' | 'not_connected';
+  authStatusLabel?: string;
+  authPrincipal?: string;
+  authDetail?: string;
   configuredVars?: string[];
+  configuredVarEntries?: Array<{ name: string; value: string }>;
   configuredSecrets?: string[];
   usesOidc?: boolean;
   oidcMessage?: string;
   oidcEnvNote?: string;
   usesLegacyKeys?: boolean;
+  ciWorkflows?: Array<{ file: string; displayName: string }>;
+  hostingWorkflows?: Array<{ file: string; displayName: string; subrole: string }>;
   defaultedVars?: Array<{ name: string; defaultValue: string }>;
   optionalSecrets?: string[];
   missingVars?: string[];
@@ -474,13 +485,108 @@ type GhHostingReadinessReport = {
 let ghHostingReadinessCache: GhHostingReadinessReport | null = null;
 let ghHostingReadinessLoading = false;
 let ghEnsureEnvsBusy = false;
+let selectedGhProtectionRules = new Set<string>();
+let ghProtectionDirty = new Set<string>();
+let selectedGhRequiredChecks = new Set<string>();
+let ghRequiredChecksDirty = new Set<string>();
+let showHostingEditForm = false;
+let confirmHostingDisconnect = false;
+let hostingEditBusy = false;
+
+type GhSecurityHygieneReport = {
+  workspace: string;
+  ok?: boolean;
+  unavailable?: boolean;
+  healthy?: boolean;
+  repoSlug?: string;
+  defaultBranch?: string;
+  settingsUrl?: string;
+  summary?: string;
+  rulesetNames?: string[];
+  secretScanningStatus?: 'unavailable' | 'active' | 'disabled' | null;
+  hasCiSecretScan?: boolean;
+  defaults?: {
+    squashOnly?: boolean | null;
+    autoMergeDisabled?: boolean | null;
+    deleteBranchOnMerge?: boolean | null;
+    readOnlyActionsToken?: boolean | null;
+    blockPrApprovals?: boolean | null;
+    strictChecks?: boolean | null;
+    linearHistory?: boolean | null;
+    dismissStale?: boolean | null;
+    threadResolution?: boolean | null;
+    requireCodeOwnerReview?: boolean | null;
+  };
+  requiredCheckCount?: number;
+  requiredApprovingReviewCount?: number | null;
+  requiredChecks?: string[];
+  checks?: Array<{ label: string; ok: boolean; status?: string; detail: string }>;
+  findings?: Array<{ severity: 'warning' | 'info'; label: string; detail: string }>;
+};
+let ghSecurityHygieneCache: GhSecurityHygieneReport | null = null;
+let ghSecurityHygieneLoading = false;
+
+async function loadGhSecurityHygiene(force = false) {
+  if (!snapshot?.workspace || ghSecurityHygieneLoading) return;
+  if (!force && ghSecurityHygieneCache?.workspace === snapshot.workspace) return;
+  const targetWs = snapshot.workspace;
+  ghSecurityHygieneLoading = true;
+  try {
+    const res = await callAppTool('app_inspect_gh_security_hygiene', {});
+    const data = res.structuredContent as Omit<GhSecurityHygieneReport, 'workspace'> | undefined;
+    if (data && snapshot?.workspace === targetWs) {
+      ghSecurityHygieneCache = { workspace: targetWs, ...data };
+      if (ghProtectionDirty.size === 0 && data.defaults) {
+        const nextSet = new Set<string>();
+        if (data.defaults.squashOnly === true) nextSet.add('squashOnly');
+        if (data.defaults.autoMergeDisabled === true) nextSet.add('disableAutoMerge');
+        if (data.defaults.deleteBranchOnMerge === true) nextSet.add('autoDeleteBranches');
+        if (data.defaults.readOnlyActionsToken === true) nextSet.add('readOnlyActionsToken');
+        if (data.defaults.blockPrApprovals === true) nextSet.add('blockPrApprovals');
+        if (data.defaults.strictChecks === true) nextSet.add('strictChecks');
+        if (data.defaults.linearHistory === true) nextSet.add('linearHistory');
+        if (data.defaults.dismissStale === true) nextSet.add('dismissStale');
+        if (data.defaults.threadResolution === true) nextSet.add('threadResolution');
+        if (data.defaults.requireCodeOwnerReview === true) nextSet.add('requireCodeOwnerReview');
+        if (data.secretScanningStatus === 'active') nextSet.add('secretScanning');
+        selectedGhProtectionRules = nextSet;
+      }
+      if (ghRequiredChecksDirty.size === 0 && Array.isArray(data.requiredChecks)) {
+        selectedGhRequiredChecks = new Set(data.requiredChecks);
+      }
+    }
+  } catch (err) {
+    if (snapshot?.workspace === targetWs) {
+      const msg = err instanceof Error ? err.message : String(err || '');
+      const isPermErr = /\b403\b|forbidden|admin|permission/i.test(msg);
+      ghSecurityHygieneCache = {
+        workspace: targetWs,
+        ok: false,
+        unavailable: isPermErr,
+        summary: isPermErr ? 'Admin-only / unavailable' : 'Unable to refresh (retry)',
+        findings: isPermErr
+          ? []
+          : [
+              {
+                severity: 'info',
+                label: 'Could not read live GitHub protection status',
+                detail: msg || 'Reload PipeGravity or click Refresh to retry.',
+              },
+            ],
+      };
+    }
+  } finally {
+    ghSecurityHygieneLoading = false;
+    if (activeDrawer === 'settings' && settingsScope === 'github') renderSettingsDrawer();
+  }
+}
 
 async function loadGhHostingReadiness(force = false) {
   if (!snapshot?.workspace || ghHostingReadinessLoading) return;
   if (!force && ghHostingReadinessCache?.workspace === snapshot.workspace) return;
   const targetWs = snapshot.workspace;
   ghHostingReadinessLoading = true;
-  if (activeDrawer === 'settings' && settingsScope === 'hosting') renderSettingsDrawer();
+  if (activeDrawer === 'settings' && (settingsScope === 'hosting' || settingsScope === 'github')) renderSettingsDrawer();
   try {
     const res = await callAppTool('app_inspect_gh_hosting_readiness', {});
     const data = res.structuredContent as Omit<GhHostingReadinessReport, 'workspace'> | undefined;
@@ -497,7 +603,7 @@ async function loadGhHostingReadiness(force = false) {
     }
   } finally {
     ghHostingReadinessLoading = false;
-    if (activeDrawer === 'settings' && settingsScope === 'hosting') renderSettingsDrawer();
+    if (activeDrawer === 'settings' && (settingsScope === 'hosting' || settingsScope === 'github')) renderSettingsDrawer();
   }
 }
 let failedRunSummaryCache = new Map<string, string>();
@@ -2818,8 +2924,9 @@ function renderPublishPopover() {
             const prePushHint = prePushHookError ? extractPrePushEnvHint(prePushHookError) : null;
             const prePushHtml = prePushHookError
               ? `<div class="pg-diag-banner" role="alert" style="margin:4px 0;">
-                  <div style="font-size:11px;font-weight:600;color:var(--pg-danger);">Push blocked by local pre-push hook</div>
-                  <div class="pg-subtitle" style="font-size:10.5px;white-space:pre-wrap;margin:2px 0 6px;">${escapeHtml(
+                  <div style="font-size:11px;font-weight:600;color:var(--pg-danger);">Push blocked by this repo's local pre-push hook</div>
+                  <div class="pg-subtitle" style="font-size:10.5px;margin:2px 0 4px;">This repository requires an explicit opt-in before pushing from PipeGravity.</div>
+                  <div class="pg-subtitle" style="font-size:10px;white-space:pre-wrap;margin:0 0 6px;opacity:0.85;">${escapeHtml(
                     prePushHookError
                       .split(/\r?\n/)
                       .filter((l) => !/^error:\s*failed to push some refs/i.test(l.trim()))
@@ -2829,7 +2936,7 @@ function renderPublishPopover() {
                   <div class="pg-actions-row" style="gap:6px;flex-wrap:wrap;">
                     ${
                       prePushHint
-                        ? `<button id="btn-enable-push-env-hint" class="pg-btn primary" type="button" data-push-env-key="${escapeHtml(prePushHint.key)}" data-push-env-val="${escapeHtml(prePushHint.value)}" style="height:24px;font-size:11px;">Allow &amp; Push (${escapeHtml(prePushHint.pair)})</button>`
+                        ? `<button id="btn-enable-push-env-hint" class="pg-btn primary" type="button" data-push-env-key="${escapeHtml(prePushHint.key)}" data-push-env-val="${escapeHtml(prePushHint.value)}" style="height:24px;font-size:11px;" title="Saves ${escapeHtml(prePushHint.pair)} for this workspace only">Allow &amp; Push</button>`
                         : `<button id="btn-open-push-env-settings" class="pg-btn" type="button" style="height:24px;font-size:11px;">Settings →</button>`
                     }
                   </div>
@@ -3242,9 +3349,9 @@ function renderPublishPopover() {
                         <span>Push <code>${escapeHtml(snapshot?.git.branch || 'branch')}</code> and open/update Draft PR on GitHub?</span>
                         ${
                           Object.keys(snapshot?.stack.github?.pushEnv || {}).length > 0
-                            ? `<label style="display:flex;align-items:center;gap:6px;font-size:11px;margin-top:4px;cursor:pointer;">
+                            ? `<label style="display:flex;align-items:center;gap:6px;font-size:11px;margin-top:4px;cursor:pointer;" title="${escapeHtml(Object.entries(snapshot?.stack.github?.pushEnv || {}).map(([k, v]) => `${k}=${v}`).join(' '))}">
                                  <input id="chk-apply-push-env" type="checkbox" checked />
-                                 <span>Include push flag: <code>${escapeHtml(Object.entries(snapshot?.stack.github?.pushEnv || {}).map(([k, v]) => `${k}=${v}`).join(' '))}</code></span>
+                                 <span>Opt in to this repo's local pre-push hook</span>
                                </label>`
                             : ''
                         }
@@ -5606,36 +5713,40 @@ function renderSettingsDrawer() {
           <strong style="font-size:12.5px;">Advanced Settings</strong>
           <span class="pg-badge" style="font-size:9.5px;font-weight:500;">Admin</span>
         </div>
-        <div style="display:flex;flex-direction:column;gap:6px;">
-          <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">Server Config</span>
-          <div class="pg-field-grid">
-            <label class="pg-field-label">Start Command
-              <input id="set-dev-cmd" class="pg-input mono" type="text" value="${escapeHtml(draft.devCommand)}" />
-            </label>
-            <label class="pg-field-label">Preview Port
-              <input id="set-dev-port" class="pg-input mono" type="number" value="${draft.devPort}" />
-            </label>
-            <label class="pg-field-label">Fast Check Command (optional)
-              <input id="set-g-fast" class="pg-input mono" type="text" placeholder="npm run lint" value="${escapeHtml(draft.fastCheck)}" />
-            </label>
-          </div>
-          <div class="pg-actions-row">
-            <button id="btn-save-settings" class="pg-btn primary" type="button">Save</button>
-            <button id="btn-export-config" class="pg-btn" type="button">Export JSON</button>
-            <button id="btn-reset-settings" class="pg-btn" ${!snapshot.hasLocalOverrides ? 'disabled' : ''} type="button">Reset</button>
-            ${s.hasConfigFile && s.configFileUri ? `<button id="btn-open-config-file" class="pg-file-chip" type="button">.pipegravity.json ↗</button>` : ''}
-          </div>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:6px;padding-top:8px;border-top:1px solid var(--pg-border);">
-          <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">Automation</span>
-          <div class="pg-switch-row">
-            <div>
-              <strong style="font-size:12px;">Auto-Fix Preview Errors</strong>
-              <div class="pg-subtitle">Quietly ask Antigravity to fix new preview or check errors in the background.</div>
+        <details class="pg-details" data-preview-details="server">
+          <summary style="font-size:10.5px;">Server Config</summary>
+          <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+            <div class="pg-field-grid">
+              <label class="pg-field-label">Start Command
+                <input id="set-dev-cmd" class="pg-input mono" type="text" value="${escapeHtml(draft.devCommand)}" />
+              </label>
+              <label class="pg-field-label">Preview Port
+                <input id="set-dev-port" class="pg-input mono" type="number" value="${draft.devPort}" />
+              </label>
+              <label class="pg-field-label">Fast Check Command (optional)
+                <input id="set-g-fast" class="pg-input mono" type="text" placeholder="npm run lint" value="${escapeHtml(draft.fastCheck)}" />
+              </label>
             </div>
-            <input id="toggle-auto-heal" class="pg-toggle-input" type="checkbox" ${snapshot.autoHeal ? 'checked' : ''} aria-label="Auto-Fix Preview Errors" />
+            <div class="pg-actions-row">
+              <button id="btn-save-settings" class="pg-btn primary" type="button">Save</button>
+              <button id="btn-export-config" class="pg-btn" type="button">Export JSON</button>
+              <button id="btn-reset-settings" class="pg-btn" ${!snapshot.hasLocalOverrides ? 'disabled' : ''} type="button">Reset</button>
+              ${s.hasConfigFile && s.configFileUri ? `<button id="btn-open-config-file" class="pg-file-chip" type="button">.pipegravity.json ↗</button>` : ''}
+            </div>
           </div>
-        </div>
+        </details>
+        <details class="pg-details" data-preview-details="automation">
+          <summary style="font-size:10.5px;">Automation — ${snapshot.autoHeal ? 'Auto-Fix On' : 'Auto-Fix Off'}</summary>
+          <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+            <div class="pg-switch-row">
+              <div>
+                <strong style="font-size:12px;">Auto-Fix Preview Errors</strong>
+                <div class="pg-subtitle">Quietly ask Antigravity to fix new preview or check errors in the background.</div>
+              </div>
+              <input id="toggle-auto-heal" class="pg-toggle-input" type="checkbox" ${snapshot.autoHeal ? 'checked' : ''} aria-label="Auto-Fix Preview Errors" />
+            </div>
+          </div>
+        </details>
       </div>`
           : ''
       }
@@ -5769,6 +5880,7 @@ function renderSettingsDrawer() {
       g.remoteWebUrl || (/^https?:\/\//i.test(g.remoteUrl || '') ? g.remoteUrl.replace(/\.git$/i, '') : '');
     const displayRepoHost = formatDisplayHost(clickableRepoUrl || g.remoteUrl).replace(/\.git$/i, '');
 
+    const openGhDetailsBeforeRender = captureOpenDetailsSummaries(body);
     body.innerHTML = `
       ${renderGitInitOrIdentityBlock('ghscope')}
 
@@ -5820,7 +5932,7 @@ function renderSettingsDrawer() {
                             <div class="pg-subtitle" style="font-size:11px;color:var(--pg-warning);">GitHub CLI (<code>gh</code>) is not installed on this computer.</div>
                             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                               <code style="font-size:10.5px;">${escapeHtml(inst.command)}</code>
-                              <button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(inst.url)}">${escapeHtml(inst.label)} ↗</button>
+                              <button class="pg-pub-link-btn" type="button" data-ext-url="${escapeHtml(inst.url)}">${escapeHtml(inst.label)} ↗</button>
                             </div>
                           </div>`;
                         })()
@@ -5839,7 +5951,7 @@ function renderSettingsDrawer() {
                                     <span class="pg-subtitle" style="font-size:11px;">One-time code:</span>
                                     <code style="font-size:13px;font-weight:700;letter-spacing:0.06em;">${escapeHtml(ghLoginCode)}</code>
                                     <button id="btn-gh-copy-code" class="pg-btn" type="button" style="height:22px;font-size:10.5px;">Copy</button>
-                                    ${ghLoginUrl ? `<button class="pg-pub-link-btn" type="button" data-open-url="${escapeHtml(ghLoginUrl)}">Open GitHub ↗</button>` : ''}
+                                    ${ghLoginUrl ? `<button class="pg-pub-link-btn" type="button" data-ext-url="${escapeHtml(ghLoginUrl)}">Open GitHub ↗</button>` : ''}
                                   </div>`
                                : `<div class="pg-subtitle" style="font-size:11px;">Requesting one-time code from GitHub…</div>`
                            }
@@ -6154,60 +6266,284 @@ function renderSettingsDrawer() {
             ${
               g.remoteUrl
                 ? `<div style="display:flex;flex-direction:column;gap:5px;">
-                     <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">GitHub Protection</span>
-                     <button id="btn-setup-repo-governance" class="pg-btn" type="button" ${isRunning || !g.ghAuthenticated ? 'disabled' : ''} style="height:28px;font-size:11px;justify-content:center;" title="${g.ghAuthenticated ? 'Requires Admin/Maintain permission: applies squash-only + auto-delete, protect-main ruleset, CODEOWNERS, and ordered workflows 1-4' : 'Connect your GitHub account first to set up repo ruleset and workflows'}">Setup Default Ruleset &amp; Workflows</button>
-                     <details>
-                       <summary style="font-size:10px;color:var(--pg-text-muted);cursor:pointer;">What this configures on GitHub (6 rules)</summary>
-                       <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px 8px;margin-top:5px;font-size:10px;color:var(--pg-text-secondary);">
-                         <span>✓ Squash-only merges</span>
-                         <span>✓ Auto-merge off</span>
-                         <span>✓ Auto-delete branches</span>
-                         <span>✓ Read-only Actions token</span>
-                         <span>✓ Secret scanning + push guard</span>
-                         <span>✓ <code>protect-main</code> ruleset</span>
+                     <details class="pg-details" data-github-protection-rules="1">
+                       <summary style="font-size:10.5px;">GitHub Protection${(() => {
+                         const hyg = ghSecurityHygieneCache?.workspace === snapshot?.workspace ? ghSecurityHygieneCache : null;
+                         return hyg?.summary ? ` · ${escapeHtml(hyg.summary)}` : '';
+                       })()}</summary>
+                       <div data-github-security-hygiene="1" style="display:flex;flex-direction:column;gap:8px;margin-top:6px;font-size:10px;color:var(--pg-text-secondary);">
+                         ${(() => {
+                           const hyg = ghSecurityHygieneCache?.workspace === snapshot?.workspace ? ghSecurityHygieneCache : null;
+                           if (!hyg && !ghSecurityHygieneLoading && g.ghAuthenticated) {
+                             queueMicrotask(() => {
+                               void loadGhSecurityHygiene(false);
+                             });
+                           }
+                           const hygChecks = Array.isArray(hyg?.checks) ? hyg!.checks! : [];
+                           const hygFindings = Array.isArray(hyg?.findings) ? hyg!.findings! : [];
+                           const hygReqChecks = Array.isArray(hyg?.requiredChecks) ? hyg!.requiredChecks! : [];
+                           const hygRulesetNames = Array.isArray(hyg?.rulesetNames) ? hyg!.rulesetNames!.filter(Boolean) : [];
+                           const hygDefaults = hyg?.defaults || {};
+                           const defaultBranchLabel = String(hyg?.defaultBranch || g.defaultBranch || g.branch || 'main');
+                           const rm = String(g.remoteUrl || '').match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
+                           const hygUrl = hyg?.settingsUrl || (rm ? `https://github.com/${rm[1]}/${rm[2]}/settings/rules` : '');
+                           const envsUrl = rm ? `https://github.com/${rm[1]}/${rm[2]}/settings/environments` : '';
+                           const accessUrl = rm ? `https://github.com/${rm[1]}/${rm[2]}/settings/access` : '';
+
+                           const findCheck = (re: RegExp) => hygChecks.find((c) => re.test(c.label));
+                           const rulesetChk = findCheck(/Branch protection on/i);
+                           const reqChk = findCheck(/Required status checks/i);
+                           const codeownersChk = findCheck(/CODEOWNERS file/i);
+                           const prodEnvChk = findCheck(/Production environment protection/i);
+
+                           const canEdit = isRepoAdmin && g.ghAuthenticated && !hyg?.unavailable;
+                           const stateBadge = (state: 'active' | 'recommended' | 'warning' | 'missing' | 'protected' | 'unknown') =>
+                             state === 'active'
+                               ? '<span class="pg-badge success" style="font-size:9px;padding:1px 5px;flex-shrink:0;">Active</span>'
+                               : state === 'protected'
+                                 ? '<span class="pg-badge success" style="font-size:9px;padding:1px 5px;flex-shrink:0;">Protected</span>'
+                                 : state === 'recommended'
+                                   ? '<span class="pg-badge warning" style="font-size:9px;padding:1px 5px;flex-shrink:0;">Recommended</span>'
+                                   : state === 'warning'
+                                     ? '<span class="pg-badge warning" style="font-size:9px;padding:1px 5px;flex-shrink:0;">Warning</span>'
+                                     : state === 'missing'
+                                       ? '<span class="pg-badge warning" style="font-size:9px;padding:1px 5px;flex-shrink:0;">Missing</span>'
+                                       : '';
+                           const badgeFor = (chk: { ok: boolean } | undefined, missingLabel = false) =>
+                             chk ? stateBadge(chk.ok ? 'active' : missingLabel ? 'missing' : 'warning') : '';
+                           const boolState = (val: boolean | null | undefined, warnWhenFalse = false): 'active' | 'recommended' | 'warning' | 'missing' | 'unknown' =>
+                             typeof val === 'boolean' ? (val ? 'active' : warnWhenFalse ? 'warning' : 'recommended') : 'unknown';
+
+                           const sectionHeading = (title: string, trailing = '') =>
+                             `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:9.5px;font-weight:600;letter-spacing:0.02em;color:var(--pg-text-primary);padding-top:4px;border-top:1px solid var(--pg-border);">
+                               <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${title}</span>
+                               ${trailing}
+                             </div>`;
+
+                           const rulesetTitle =
+                             hygRulesetNames.length > 0
+                               ? `Branch Ruleset (${hygRulesetNames.join(', ')} → ${defaultBranchLabel})`
+                               : `Branch Ruleset (${defaultBranchLabel})`;
+
+                           const defaultToggleRow = (
+                             key: string,
+                             label: string,
+                             liveVal: boolean | null | undefined,
+                             warnWhenFalse = false,
+                             missingReason = '',
+                           ) => {
+                             const isChecked = selectedGhProtectionRules.has(key);
+                             const isDirty = ghProtectionDirty.has(key);
+                             const isMissingLive = liveVal === false;
+                             const badge = stateBadge(boolState(liveVal, warnWhenFalse));
+                             const reasonHtml =
+                               isMissingLive && missingReason
+                                 ? `<div class="pg-subtitle" style="font-size:9px;line-height:1.3;padding-left:19px;">${escapeHtml(missingReason)}</div>`
+                                 : '';
+                             if (!canEdit) {
+                               return `<div style="display:flex;flex-direction:column;gap:1px;">
+                                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;">
+                                   <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(label)}</span>
+                                   ${badge}
+                                 </div>
+                                 ${reasonHtml}
+                               </div>`;
+                             }
+                             return `<div style="display:flex;flex-direction:column;gap:1px;">
+                               <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;min-width:0;">
+                                 <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
+                                   <input type="checkbox" data-gh-protect-rule="${key}" ${isChecked ? 'checked' : ''} style="margin:0;flex-shrink:0;" />
+                                   <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(label)}${isDirty ? ' *' : ''}</span>
+                                 </span>
+                                 ${badge}
+                               </label>
+                               ${reasonHtml}
+                             </div>`;
+                           };
+
+                           const reqChecksSection = reqChk
+                             ? `<div data-gh-protect-section="required-checks" style="display:flex;flex-direction:column;gap:4px;">
+                                  ${sectionHeading(
+                                    `Required Status Checks (${selectedGhRequiredChecks.size}/${hygReqChecks.length})`,
+                                    badgeFor(reqChk, true),
+                                  )}
+                                  ${
+                                    hygReqChecks.length > 0
+                                      ? `<div data-hygiene-required-pills="1" style="display:flex;flex-direction:column;gap:4px;">
+                                           ${hygReqChecks
+                                             .map((name) => {
+                                               const checked = selectedGhRequiredChecks.has(name);
+                                               const isDirty = ghRequiredChecksDirty.has(name);
+                                               if (!canEdit) {
+                                                 return `<span class="pg-subtitle" style="font-size:10px;">${escapeHtml(name)}</span>`;
+                                               }
+                                               return `<label style="display:flex;align-items:center;gap:6px;cursor:pointer;min-width:0;">
+                                                 <input type="checkbox" data-gh-req-check="${escapeHtml(name)}" ${checked ? 'checked' : ''} style="margin:0;flex-shrink:0;" />
+                                                 <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(name)}">${escapeHtml(name)}${isDirty ? ' *' : ''}</span>
+                                               </label>`;
+                                             })
+                                             .join('')}
+                                         </div>`
+                                      : `<div class="pg-subtitle" style="font-size:10px;">No required checks configured on this ruleset.</div>`
+                                  }
+                                </div>`
+                             : '';
+
+                           const ghasFootnote =
+                             hyg?.secretScanningStatus === 'unavailable'
+                               ? `<div class="pg-subtitle" data-ghas-footnote="1" style="font-size:9.5px;opacity:0.8;">Secret scanning / push protection: <strong>N/A</strong> (not available on this plan${hyg.hasCiSecretScan ? ' · covered by CI secret scan' : ''}).</div>`
+                               : hyg?.secretScanningStatus === 'active'
+                                 ? `<div class="pg-subtitle" data-ghas-footnote="1" style="font-size:9.5px;opacity:0.8;">GitHub Secret Scanning + Push Protection active.</div>`
+                                 : '';
+
+                           const approvingNote =
+                             hyg && !hyg.unavailable && rulesetChk?.ok && (hyg.requiredApprovingReviewCount === 0 || hyg.requiredApprovingReviewCount === null)
+                               ? `<div class="pg-subtitle" data-approving-review-note="1" style="font-size:9.5px;line-height:1.35;">Required approving reviews is <code>0</code> — Recommended: set to <code>1+</code> before adding collaborators.</div>`
+                               : '';
+
+                           const dirtyCount = ghProtectionDirty.size + ghRequiredChecksDirty.size;
+                           return `
+                             <div class="pg-subtitle" style="font-size:10px;line-height:1.35;">
+                               Keeps <code>${escapeHtml(defaultBranchLabel)}</code> safe — PRs must pass checks before merging, and changes are tracked in GitHub.
+                             </div>
+                             ${hyg?.unavailable ? `<div class="pg-subtitle" style="font-size:10px;">Read-only view — Admin/Maintain permission is required to modify GitHub settings.</div>` : ''}
+
+                             <div data-gh-protect-section="ruleset" style="display:flex;flex-direction:column;gap:4px;">
+                               ${sectionHeading(escapeHtml(rulesetTitle), badgeFor(rulesetChk, true))}
+                               <div style="display:flex;flex-direction:column;gap:4px;">
+                                 ${defaultToggleRow('strictChecks', 'Strict up-to-date branch checks', hygDefaults.strictChecks, false, 'Prevents stale PR branches from merging without rebasing.')}
+                                 ${defaultToggleRow('linearHistory', 'Linear history', hygDefaults.linearHistory, false, 'Keeps commit history clean and easy to revert.')}
+                                 ${defaultToggleRow('dismissStale', 'Dismiss stale reviews on push', hygDefaults.dismissStale, false, 'Re-requires approval after new commits are pushed.')}
+                                 ${defaultToggleRow('threadResolution', 'Require review thread resolution', hygDefaults.threadResolution, false, 'Ensures all review comments are resolved before merge.')}
+                                 ${defaultToggleRow('requireCodeOwnerReview', 'Require Code Owner review', hygDefaults.requireCodeOwnerReview, false, 'Requires owner approval on protected files.')}
+                                 ${approvingNote}
+                               </div>
+                             </div>
+
+                             ${reqChecksSection}
+
+                             <div data-gh-protect-section="defaults" style="display:flex;flex-direction:column;gap:4px;">
+                               ${sectionHeading('Repository Defaults')}
+                               ${defaultToggleRow('squashOnly', 'Squash-only merges', hygDefaults.squashOnly, false, 'Keeps one clean commit per PR on the default branch.')}
+                               ${defaultToggleRow('disableAutoMerge', 'Auto-merge off', hygDefaults.autoMergeDisabled, false, 'Requires intentional manual merges by a maintainer.')}
+                               ${defaultToggleRow('autoDeleteBranches', 'Auto-delete merged branches', hygDefaults.deleteBranchOnMerge, false, 'Automatically cleans up stale merged branches.')}
+                               ${defaultToggleRow('readOnlyActionsToken', 'Read-only Actions token', hygDefaults.readOnlyActionsToken, true, 'Limits default workflow token permissions (least privilege).')}
+                               ${defaultToggleRow('blockPrApprovals', 'Block Actions from approving PRs', hygDefaults.blockPrApprovals, true, 'Stops automated workflows from approving their own PRs.')}
+                               ${
+                                 hyg?.secretScanningStatus === 'active' || hyg?.secretScanningStatus === 'disabled'
+                                   ? defaultToggleRow(
+                                       'secretScanning',
+                                       'Secret scanning + push protection',
+                                       hyg.secretScanningStatus === 'active',
+                                       true,
+                                       'Blocks accidental commits containing live tokens or keys.',
+                                     )
+                                   : ''
+                               }
+                             </div>
+
+                             <div data-gh-protect-section="environments-access" style="display:flex;flex-direction:column;gap:4px;">
+                               ${sectionHeading('Deployment Environments & Access')}
+                               ${
+                                 prodEnvChk
+                                   ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;min-width:0;">
+                                        <span>Production environment protection</span>
+                                        <span style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;">
+                                          ${stateBadge(prodEnvChk.ok ? 'protected' : 'missing')}
+                                          ${!prodEnvChk.ok && envsUrl ? `<button class="pg-pub-link-btn" data-ext-url="${escapeHtml(envsUrl)}" type="button" style="font-size:9.5px;">Open in GitHub ↗</button>` : ''}
+                                        </span>
+                                      </div>`
+                                   : ''
+                               }
+                               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;min-width:0;">
+                                 <span><code>CODEOWNERS</code></span>
+                                 ${badgeFor(codeownersChk, true)}
+                               </div>
+                               <div data-github-roles="1" style="display:flex;flex-direction:column;gap:4px;min-width:0;">
+                                 <span class="pg-subtitle" style="font-size:9.5px;line-height:1.35;"><strong>Roles &amp; Access:</strong> Builders = <code>Write</code>; Reviewers/Owners = <code>Maintain</code>/<code>Admin</code> in <code>CODEOWNERS</code>.</span>
+                                 <div class="pg-actions-row" style="gap:10px;flex-wrap:wrap;">
+                                   ${allowMsg ? `<button id="btn-edit-codeowners-pr" class="pg-pub-link-btn" type="button" style="font-size:9.5px;">Edit CODEOWNERS (PR)</button>` : ''}
+                                   ${accessUrl ? `<button class="pg-pub-link-btn" type="button" data-ext-url="${escapeHtml(accessUrl)}" style="font-size:9.5px;">Manage Collaborators ↗</button>` : ''}
+                                 </div>
+                               </div>
+                             </div>
+
+                             ${ghasFootnote}
+
+                             <div class="pg-actions-row" style="flex-wrap:wrap;gap:8px;padding-top:6px;border-top:1px solid var(--pg-border);align-items:center;">
+                               ${
+                                 canEdit
+                                   ? `<button id="btn-setup-repo-governance" class="pg-btn ${dirtyCount > 0 ? 'primary' : ''}" type="button" ${isRunning || dirtyCount === 0 ? 'disabled' : ''} style="height:24px;padding:0 10px;font-size:10.5px;">${dirtyCount > 0 ? `Apply ${dirtyCount} change${dirtyCount === 1 ? '' : 's'}` : 'No changes'}</button>`
+                                   : ''
+                               }
+                               <button id="btn-refresh-gh-hygiene" class="pg-pub-link-btn" type="button" ${ghSecurityHygieneLoading ? 'disabled' : ''}>${ghSecurityHygieneLoading ? 'Checking…' : 'Refresh'}</button>
+                               ${hygUrl ? `<button class="pg-pub-link-btn" data-ext-url="${escapeHtml(hygUrl)}" type="button">Settings ↗</button>` : ''}
+                               ${
+                                 hygFindings.length > 0 && allowMsg
+                                   ? `<button id="btn-fix-gh-hygiene" class="pg-btn" type="button" style="height:22px;padding:0 8px;font-size:10px;margin-left:auto;">${ICONS.sparkles} Fix in chat</button>`
+                                   : ''
+                               }
+                             </div>`;
+                         })()}
                        </div>
                      </details>
-                     <div class="pg-subtitle" style="font-size:10px;line-height:1.35;margin-top:4px;">
-                       <strong>Roles:</strong> give Builders <code>Write</code> (keep out of <code>CODEOWNERS</code>); give Reviewers/Owners <code>Maintain</code>/<code>Admin</code> + list them in <code>.github/CODEOWNERS</code>.
-                     </div>
-                     <div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;">
-                       ${allowMsg ? `<button id="btn-edit-codeowners-pr" class="pg-btn" type="button" style="height:24px;padding:0 8px;font-size:10.5px;">${ICONS.sparkles} Edit CODEOWNERS (PR)</button>` : ''}
-                       ${(() => {
-                         const rm = String(g.remoteUrl || '').match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
-                         return rm
-                           ? `<button class="pg-btn" type="button" data-open-url="${escapeHtml(`https://github.com/${rm[1]}/${rm[2]}/settings/access`)}" style="height:24px;padding:0 8px;font-size:10.5px;">Manage Collaborators ↗</button>`
-                           : '';
-                       })()}
-                     </div>
                    </div>`
                 : ''
             }
-            <div style="display:flex;flex-direction:column;gap:6px;${g.remoteUrl ? 'padding-top:8px;border-top:1px solid var(--pg-border);' : ''}">
-              <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">Pull Request</span>
-              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--pg-text-secondary);cursor:pointer;">
-                <input id="set-use-pr-template" type="checkbox" ${s.github?.prTemplate ? 'checked' : ''} />
-                <span>Fill PR description from template automatically</span>
-              </label>
-              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--pg-text-secondary);cursor:pointer;">
-                <input id="set-conv-title" type="checkbox" ${s.github?.requireConventionalTitle ? 'checked' : ''} />
-                <span>Require Conventional Commit PR titles (<code>feat: ...</code>)</span>
-              </label>
-              ${
-                Object.keys(s.github?.pushEnv || {}).length > 0
-                  ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 8px;border-radius:6px;background:var(--pg-bg-elevated);font-size:11px;">
-                       <span>Push flag: <code>${escapeHtml(Object.entries(s.github?.pushEnv || {}).map(([k, v]) => `${k}=${v}`).join(' '))}</code></span>
-                       <button id="btn-clear-push-env" class="pg-pub-link-btn" type="button" title="Remove saved push flag for this workspace">Remove</button>
-                     </div>`
-                  : `<div class="pg-subtitle" style="font-size:10.5px;">If a repo blocks pushes with a local hook, a 1-click button appears right in Publish.</div>`
-              }
-            </div>
+            <details class="pg-details" data-github-pr-settings="1">
+              <summary style="font-size:10.5px;">Pull Request</summary>
+              <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+                <label style="display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--pg-text-secondary);cursor:pointer;">
+                  <input id="set-use-pr-template" type="checkbox" ${s.github?.prTemplate ? 'checked' : ''} style="margin:0;" />
+                  <span>Fill PR description from template automatically</span>
+                </label>
+                <label style="display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--pg-text-secondary);cursor:pointer;">
+                  <input id="set-conv-title" type="checkbox" ${s.github?.requireConventionalTitle ? 'checked' : ''} style="margin:0;" />
+                  <span>Require Conventional Commit PR titles (<code>feat: ...</code>)</span>
+                </label>
+                ${
+                  Object.keys(s.github?.pushEnv || {}).length > 0
+                    ? `<details class="pg-details" data-github-prepush-override="1" style="margin-top:2px;">
+                         <summary style="font-size:10px;color:var(--pg-text-muted);">Pre-push hook override (saved)</summary>
+                         <div style="display:flex;flex-direction:column;gap:4px;margin-top:4px;font-size:10px;color:var(--pg-text-secondary);">
+                           <div>This repo's local pre-push hook requires an opt-in flag when pushing.</div>
+                           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                             <code style="font-size:9.5px;opacity:0.85;">${escapeHtml(Object.entries(s.github?.pushEnv || {}).map(([k, v]) => `${k}=${v}`).join(' '))}</code>
+                             <button id="btn-clear-push-env" class="pg-pub-link-btn" type="button" title="Remove saved pre-push override for this workspace">Remove</button>
+                           </div>
+                         </div>
+                       </details>`
+                    : ''
+                }
+              </div>
+            </details>
             ${
               ciStatusCache?.workspace === snapshot?.workspace && ciStatusCache?.releaseState?.canAdminRepo === true
-                ? `<div style="display:flex;flex-direction:column;gap:6px;padding-top:8px;border-top:1px solid var(--pg-border);">
-              <div class="pg-card-head">
-                <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;display:inline-flex;align-items:center;gap:6px;">CI <span class="pg-badge" style="font-size:9px;font-weight:500;text-transform:none;letter-spacing:0;">${selectedCiChecks.size} selected</span></span>
-                <button id="btn-reset-ci-checks" class="pg-btn" type="button" style="height:22px;padding:0 8px;font-size:10px;" title="Reset selection to recommended checks detected in this project">Reset</button>
-              </div>
+                ? (() => {
+                    const ghReadinessCi = ghHostingReadinessCache?.workspace === snapshot?.workspace ? ghHostingReadinessCache : null;
+                    const wfMetaCi = s.workflows as { ci?: { file?: string } } | undefined;
+                    const ciWfItems =
+                      Array.isArray(ghReadinessCi?.ciWorkflows) && ghReadinessCi!.ciWorkflows!.length > 0
+                        ? ghReadinessCi!.ciWorkflows!
+                        : wfMetaCi?.ci?.file
+                          ? [{ file: wfMetaCi.ci.file, displayName: wfMetaCi.ci.file }]
+                          : [];
+                    const ciSummary = [
+                      ciWfItems.length > 0 ? `${ciWfItems.length} workflow${ciWfItems.length === 1 ? '' : 's'}` : '',
+                      `${selectedCiChecks.size} checks selected`,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
+                    return `<div>
+              <details class="pg-details" data-github-ci-workflows="1">
+                <summary style="font-size:11px;">CI — ${escapeHtml(ciSummary)}</summary>
+                <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+                  <div class="pg-card-head">
+                    <span class="pg-subtitle" style="font-size:10px;line-height:1.35;">${ciWfItems.length > 0 ? `Active: ${ciWfItems.map((w) => `<code>${escapeHtml(w.file)}</code>`).join(' · ')}` : 'No pure CI workflow detected yet.'}</span>
+                    <button id="btn-reset-ci-checks" class="pg-btn" type="button" style="height:22px;padding:0 8px;font-size:10px;flex-shrink:0;" title="Reset selection to recommended checks detected in this project">Reset</button>
+                  </div>`;
+                  })() +
+                  `
             ${(() => {
               const rec = recommendDefaultCiChecks(snapshot?.ciStack?.commands);
               if (snapshot?.workspace && selectedCiChecksWorkspace !== snapshot.workspace) {
@@ -6294,11 +6630,95 @@ function renderSettingsDrawer() {
                     : ''
                 }
                 ${infoHtml}
-                <button id="btn-apply-ci-checks" class="pg-btn primary" type="button" ${isRunning || selectedCiChecks.size === 0 ? 'disabled' : ''} style="height:28px;font-size:11px;margin-top:4px;justify-content:center;" title="Write .github/workflows/pipegravity-ci.yml with only your selected checks">Apply Selected Checks (${selectedCiChecks.size})</button>
-                <div class="pg-subtitle" style="font-size:10px;text-align:center;">Writes <code>.github/workflows/pipegravity-ci.yml</code></div>
+                <button id="btn-apply-ci-checks" class="pg-btn primary" type="button" ${isRunning || selectedCiChecks.size === 0 ? 'disabled' : ''} style="height:28px;font-size:11px;margin-top:4px;justify-content:center;" title="Write .github/workflows/pr-validation.yml with only your selected checks">Apply Selected Checks (${selectedCiChecks.size})</button>
               </div>`;
             })()}
+                </div>
+              </details>
           </div>`
+                : ''
+            }
+            ${
+              g.remoteUrl
+                ? (() => {
+                    const rm = String(g.remoteUrl || '').match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
+                    if (!rm) return '';
+                    const baseGh = `https://github.com/${rm[1]}/${rm[2]}`;
+                    const ghReadiness = ghHostingReadinessCache?.workspace === snapshot?.workspace ? ghHostingReadinessCache : null;
+                    if (!ghReadiness && !ghHostingReadinessLoading && g.ghAuthenticated) {
+                      void loadGhHostingReadiness(false);
+                    }
+                    const ghMissingEnvs = Array.isArray(ghReadiness?.missingEnvs) ? ghReadiness!.missingEnvs! : [];
+                    const ghMissingVars = Array.isArray(ghReadiness?.missingVars) ? ghReadiness!.missingVars! : [];
+                    const ghMissingSecrets = Array.isArray(ghReadiness?.missingSecrets) ? ghReadiness!.missingSecrets! : [];
+                    const ghConfiguredVars = Array.isArray(ghReadiness?.configuredVars) ? ghReadiness!.configuredVars! : [];
+                    const ghConfiguredVarEntries =
+                      Array.isArray(ghReadiness?.configuredVarEntries) && ghReadiness!.configuredVarEntries!.length > 0
+                        ? ghReadiness!.configuredVarEntries!
+                        : ghConfiguredVars.map((name) => ({ name, value: '' }));
+                    const ghConfiguredSecrets = Array.isArray(ghReadiness?.configuredSecrets) ? ghReadiness!.configuredSecrets! : [];
+                    const ghOptionalSecrets = Array.isArray(ghReadiness?.optionalSecrets) ? ghReadiness!.optionalSecrets! : [];
+                    const hasMissing = ghMissingEnvs.length > 0 || ghMissingVars.length > 0 || ghMissingSecrets.length > 0;
+                    const statusSummary = hasMissing
+                      ? `${ghMissingEnvs.length + ghMissingVars.length + ghMissingSecrets.length} missing`
+                      : ghReadiness?.usesOidc
+                        ? 'Keyless OIDC / WIF ✓'
+                        : 'All required set ✓';
+                    const varsSummaryParts = [
+                      `${ghConfiguredVars.length} var${ghConfiguredVars.length === 1 ? '' : 's'}`,
+                      `${ghConfiguredSecrets.length} secret${ghConfiguredSecrets.length === 1 ? '' : 's'}`,
+                      ghOptionalSecrets.length > 0 ? `${ghOptionalSecrets.length} optional` : '',
+                    ].filter(Boolean);
+                    return `<details class="pg-details" data-github-actions-links="1">
+                      <summary style="font-size:10.5px;">Actions &amp; Environments — ${escapeHtml(statusSummary)}</summary>
+                      <div data-github-vars-secrets="1" style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+                        <div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;">
+                          <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(`${baseGh}/deployments`)}" type="button">Deployments ↗</button>
+                          <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(`${baseGh}/settings/environments`)}" type="button">Environments ↗</button>
+                          <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(`${baseGh}/settings/variables/actions`)}" type="button">Variables ↗</button>
+                          <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(`${baseGh}/settings/secrets/actions`)}" type="button">Secrets ↗</button>
+                        </div>
+                        ${
+                          hasMissing
+                            ? `<div style="display:flex;flex-direction:column;gap:3px;font-size:10px;color:var(--pg-warning);">
+                                 ${ghMissingVars.length > 0 ? `<div><strong>Missing vars:</strong> ${ghMissingVars.map((n) => `<code>${escapeHtml(n)}</code>`).join(' ')}</div>` : ''}
+                                 ${ghMissingSecrets.length > 0 ? `<div><strong>Missing secrets:</strong> ${ghMissingSecrets.map((n) => `<code>${escapeHtml(n)}</code>`).join(' ')}</div>` : ''}
+                               </div>`
+                            : `<div style="font-size:10px;color:var(--pg-success);">${ghReadiness?.usesOidc ? 'Keyless OIDC / WIF active — no cloud secrets required.' : 'All required variables and secrets are configured.'}</div>`
+                        }
+                        <div class="pg-subtitle" style="font-size:9.5px;">${escapeHtml(varsSummaryParts.join(', '))}</div>
+                        ${
+                          ghConfiguredVarEntries.length > 0
+                            ? `<div data-github-var-values="1" style="display:grid;grid-template-columns:1fr;gap:3px;padding:6px 8px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:10px;">
+                                 ${ghConfiguredVarEntries
+                                   .map(
+                                     (e) => `<div style="display:flex;justify-content:space-between;gap:8px;min-width:0;">
+                                       <code style="font-size:9.5px;color:var(--pg-text-secondary);flex-shrink:0;">${escapeHtml(e.name)}</code>
+                                       <code style="font-size:9.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;" title="${escapeHtml(e.value)}">${escapeHtml(e.value || '—')}</code>
+                                     </div>`,
+                                   )
+                                   .join('')}
+                               </div>`
+                            : ''
+                        }
+                        ${
+                          ghConfiguredSecrets.length > 0
+                            ? `<div style="font-size:10px;color:var(--pg-text-secondary);"><strong>Secrets (names only):</strong> ${ghConfiguredSecrets.map((n) => `<code>${escapeHtml(n)}</code>`).join(' ')}</div>`
+                            : ''
+                        }
+                        ${
+                          ghOptionalSecrets.length > 0
+                            ? `<div style="font-size:10px;color:var(--pg-text-muted);"><strong>Optional (unset):</strong> ${ghOptionalSecrets.map((n) => `<code>${escapeHtml(n)}</code>`).join(' ')}</div>`
+                            : ''
+                        }
+                        ${
+                          ghMissingEnvs.length > 0
+                            ? `<button id="btn-ensure-gh-envs" class="pg-btn primary" type="button" style="height:26px;font-size:11px;align-self:flex-start;" ${ghEnsureEnvsBusy ? 'disabled' : ''}>${ghEnsureEnvsBusy ? 'Creating…' : `Create Missing Environments (${ghMissingEnvs.length})`}</button>`
+                            : ''
+                        }
+                      </div>
+                    </details>`;
+                  })()
                 : ''
             }
           </div>`
@@ -6309,6 +6729,7 @@ function renderSettingsDrawer() {
       }
     `;
 
+    restoreOpenDetailsSummaries(body, openGhDetailsBeforeRender);
     bindGitInitBlock('ghscope');
     if (showGitRun && run) bindRunConsoleListeners(body);
 
@@ -6326,6 +6747,51 @@ function renderSettingsDrawer() {
         const u = (btn as HTMLElement).dataset.extUrl || '';
         if (u) void openUrlOrPane(u);
       });
+    });
+
+    body.querySelector('#btn-ensure-gh-envs')?.addEventListener('click', async () => {
+      const ghMissing =
+        ghHostingReadinessCache?.workspace === snapshot?.workspace && Array.isArray(ghHostingReadinessCache?.missingEnvs)
+          ? ghHostingReadinessCache!.missingEnvs!
+          : [];
+      if (ghEnsureEnvsBusy || ghMissing.length === 0) return;
+      ghEnsureEnvsBusy = true;
+      renderSettingsDrawer();
+      try {
+        const res = await callAppTool('app_ensure_gh_environments', { environments: ghMissing });
+        const data = res.structuredContent as { ok?: boolean; created?: string[]; error?: string; errors?: string[] } | undefined;
+        if (data?.ok) {
+          showToast(`Created GitHub Environment(s): ${(data.created || ghMissing).join(', ')}.`);
+        } else {
+          showToast(data?.error || (data?.errors || []).join('; ') || 'Could not create GitHub Environments.');
+        }
+      } finally {
+        ghEnsureEnvsBusy = false;
+        void loadGhHostingReadiness(true);
+      }
+    });
+
+    body.querySelector('#btn-refresh-gh-hygiene')?.addEventListener('click', () => {
+      void loadGhSecurityHygiene(true);
+    });
+    body.querySelector('#btn-fix-gh-hygiene')?.addEventListener('click', () => {
+      const hyg = ghSecurityHygieneCache?.workspace === snapshot?.workspace ? ghSecurityHygieneCache : null;
+      const findings = Array.isArray(hyg?.findings) ? hyg!.findings! : [];
+      if (findings.length === 0) return;
+      const lines = findings.map((f) => `- **${f.severity === 'warning' ? 'Warning' : 'Info'} — ${f.label}:** ${f.detail}`);
+      void sendPromptToAgent(
+        [
+          `Review and help me fix these read-only GitHub Security & Rulesets Hygiene findings for **${hyg?.repoSlug || s.projectName}** (default branch \`${hyg?.defaultBranch || g.defaultBranch || 'main'}\`):`,
+          '',
+          ...lines,
+          '',
+          '- Do NOT modify GitHub settings automatically — explain each change and show exact commands or Draft PR diffs for my approval first.',
+          hyg?.settingsUrl ? `- GitHub Rulesets link: ${hyg.settingsUrl}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        'Sent GitHub Security & Rulesets Hygiene findings to chat…',
+      );
     });
 
     const brSel = document.getElementById('pop-branch-select') as HTMLSelectElement | null;
@@ -6626,28 +7092,65 @@ function renderSettingsDrawer() {
         'Asked Antigravity to inspect and update .github/CODEOWNERS via Draft PR…',
       );
     });
+    const syncApplyBtn = () => {
+      const btn = document.getElementById('btn-setup-repo-governance') as HTMLButtonElement | null;
+      if (!btn) return;
+      const n = ghProtectionDirty.size + ghRequiredChecksDirty.size;
+      btn.textContent = n > 0 ? `Apply ${n} change${n === 1 ? '' : 's'}` : 'No changes';
+      btn.classList.toggle('primary', n > 0);
+      btn.disabled = isRunning || !g.ghAuthenticated || n === 0;
+    };
+    body.querySelectorAll<HTMLInputElement>('input[data-gh-protect-rule]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const key = inp.dataset.ghProtectRule || '';
+        if (!key) return;
+        if (inp.checked) selectedGhProtectionRules.add(key);
+        else selectedGhProtectionRules.delete(key);
+        if (ghProtectionDirty.has(key)) ghProtectionDirty.delete(key);
+        else ghProtectionDirty.add(key);
+        syncApplyBtn();
+      });
+    });
+    body.querySelectorAll<HTMLInputElement>('input[data-gh-req-check]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const name = inp.dataset.ghReqCheck || '';
+        if (!name) return;
+        if (inp.checked) selectedGhRequiredChecks.add(name);
+        else selectedGhRequiredChecks.delete(name);
+        if (ghRequiredChecksDirty.has(name)) ghRequiredChecksDirty.delete(name);
+        else ghRequiredChecksDirty.add(name);
+        syncApplyBtn();
+      });
+    });
     document.getElementById('btn-setup-repo-governance')?.addEventListener('click', async () => {
       const btn = document.getElementById('btn-setup-repo-governance') as HTMLButtonElement | null;
+      const dirtyCount = ghProtectionDirty.size + ghRequiredChecksDirty.size;
+      if (dirtyCount === 0) return;
       if (btn) {
         btn.disabled = true;
-        btn.textContent = 'Setting up…';
+        btn.textContent = 'Applying…';
       }
       try {
-        const res = await callAppTool('app_setup_repo_governance', {
-          writeWorkflows: true,
-          writeCodeowners: true,
-        });
-        const out = res.structuredContent as { ok?: boolean; error?: string; applied?: string[] } | undefined;
-        showToast(
-          res.isError || !out?.ok
-            ? out?.error || 'Could not configure repo protection and workflows.'
-            : `Configured ${out.applied?.length || 0} governance item(s).`,
-        );
-      } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = 'Setup Default Ruleset & Workflows';
+        const payload: Record<string, unknown> = { applyOnlyProvided: true };
+        for (const key of ghProtectionDirty) {
+          payload[key] = selectedGhProtectionRules.has(key);
         }
+        if (ghRequiredChecksDirty.size > 0) {
+          payload.replaceRequiredChecks = true;
+          payload.requiredCheckContexts = Array.from(selectedGhRequiredChecks);
+        }
+        const res = await callAppTool('app_setup_repo_governance', payload);
+        const out = res.structuredContent as { ok?: boolean; error?: string; applied?: string[] } | undefined;
+        if (!res.isError && out?.ok) {
+          ghProtectionDirty.clear();
+          ghRequiredChecksDirty.clear();
+          showToast(`Applied ${out.applied?.length || dirtyCount} protection change(s).`);
+          void loadGhSecurityHygiene(true);
+        } else {
+          showToast(out?.error || 'Could not configure repo protection and workflows.');
+        }
+      } finally {
+        syncApplyBtn();
       }
     });
 
@@ -7273,7 +7776,6 @@ function renderSettingsDrawer() {
       void loadGhHostingReadiness(false);
     }
     const readinessGaps = Array.isArray(readiness?.gaps) ? readiness!.gaps! : [];
-    const missingEnvsList = Array.isArray(readiness?.missingEnvs) ? readiness!.missingEnvs! : [];
 
     const buildHostingAgnosticPrompt = () => {
       const base = s.baseBranch || g.defaultBranch || 'main';
@@ -7345,145 +7847,320 @@ function renderSettingsDrawer() {
         ? `<span>✓ <strong>${escapeHtml(label)}</strong> <code style="font-size:9.5px;opacity:0.8;">${escapeHtml(file)}</code></span>`
         : `<span style="opacity:0.65;">○ <strong>${escapeHtml(label)}</strong> <code style="font-size:9.5px;opacity:0.8;">${escapeHtml(fallback)}</code></span>`;
 
-    const hostingAgnosticCardHtml = `<div class="pg-subcard" data-advanced-settings="hosting" data-hosting-agnostic-workflows="1" data-workflows-detected="${hasExistingDeployWorkflows ? '1' : '0'}">
-      <div class="pg-card-head">
-        <strong style="font-size:12.5px;">Advanced Settings</strong>
-        <span class="pg-badge" style="font-size:9.5px;font-weight:500;">Admin</span>
-      </div>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-        <span class="pg-subtitle" style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;">${hasExistingDeployWorkflows ? 'Hosting Connection (GitHub Actions)' : 'Deployment Workflows (Any Host)'}</span>
-        <span class="pg-badge ${hasExistingDeployWorkflows ? 'success' : 'warning'}">${hasExistingDeployWorkflows ? 'Workflows Detected' : '4-Workflow Standard'}</span>
-      </div>
-      <div class="pg-subtitle" style="font-size:11px;line-height:1.4;">
-        ${
-          hasExistingDeployWorkflows
-            ? 'Deployment workflows already exist in this repo. Audit and manage your hosting provider connection, variables (<code>vars.*</code>), secrets (<code>secrets.*</code>), and Environments directly in GitHub:'
-            : "Works with Cloud Run, Firebase, Vercel, Netlify, AWS, Fly, or any host. Store deploy settings &amp; keys in GitHub (<code>vars.*</code> / <code>secrets.*</code> / Environments) and generate the 4 ordered workflows matching PipeGravity's proven pipeline:"
-        }
-      </div>
-      <div style="display:flex;flex-direction:column;gap:3px;font-size:10.5px;color:var(--pg-text-secondary);padding:6px 8px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);">
-        ${wfCheckRow('1 · Pull Request & Main Checks', detectedCiWf, 'pr-validation.yml')}
-        ${wfCheckRow('2 · Deploy to Staging', detectedStageWf, 'deploy-staging.yml')}
-        ${wfCheckRow('3 · Promote to Production', detectedProdWf, 'promote-production.yml')}
-        ${wfCheckRow('4 · Rollback Production', detectedRollbackWf, 'rollback-production.yml')}
-      </div>
-      <div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;">
-        ${allowMsg ? `<button id="btn-send-agnostic-wf-prompt" class="pg-btn primary" type="button">${ICONS.sparkles} ${hasExistingDeployWorkflows ? 'Manage Hosting in Chat' : 'Build Workflows in Chat'}</button>` : ''}
-        ${allowMsg ? `<button id="btn-manage-wif-chat" class="pg-btn" type="button">${readiness?.usesOidc ? 'Manage WIF' : 'Setup WIF'}</button>` : ''}
-        <button id="btn-copy-agnostic-wf-prompt" class="pg-btn" type="button">Copy Prompt</button>
-      </div>
-      ${(() => {
-        const rm = String(g.remoteUrl || '').match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
-        if (!rm) return '';
-        const baseGh = `https://github.com/${rm[1]}/${rm[2]}`;
-        return `<div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;padding-top:4px;border-top:1px solid var(--pg-border);">
-          <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(`${baseGh}/settings/variables/actions`)}" type="button">GH Variables ↗</button>
-          <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(`${baseGh}/settings/secrets/actions`)}" type="button">GH Secrets ↗</button>
-          <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(`${baseGh}/settings/environments`)}" type="button">Environments ↗</button>
-        </div>`;
-      })()}
-    </div>`;
+    // Hosting tab lists strictly hosting/deployment workflows (pure CI workflows live in Settings -> Git).
+    const detectedHostingWfCount = [detectedStageWf, detectedProdWf, detectedRollbackWf].filter(Boolean).length;
+    const hostingWorkflowsDetailsHtml = `<details class="pg-details" data-hosting-details="workflows">
+        <summary style="font-size:10.5px;">${hasExistingDeployWorkflows ? 'Hosting Workflows' : 'Deployment Workflows (Any Host)'} — ${detectedHostingWfCount}/3 detected</summary>
+        <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+          <div class="pg-subtitle" style="font-size:11px;line-height:1.4;">
+            ${
+              hasExistingDeployWorkflows
+                ? 'Audit and manage the hosting connection or keyless OIDC / WIF setup using the deployment workflows below:'
+                : "Works with Cloud Run, Firebase, Vercel, Netlify, AWS, Fly, or any host. Generate the hosting workflows matching PipeGravity's proven pipeline:"
+            }
+          </div>
+          <div style="display:flex;flex-direction:column;gap:3px;font-size:10.5px;color:var(--pg-text-secondary);">
+            ${wfCheckRow('Deploy to Staging', detectedStageWf, 'deploy-staging.yml')}
+            ${wfCheckRow('Promote to Production', detectedProdWf, 'promote-production.yml')}
+            ${wfCheckRow('Rollback Production', detectedRollbackWf, 'rollback-production.yml')}
+          </div>
+          <div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;">
+            ${allowMsg ? `<button id="btn-send-agnostic-wf-prompt" class="pg-btn primary" type="button">${ICONS.sparkles} ${hasExistingDeployWorkflows ? 'Manage Hosting in Chat' : 'Build Workflows in Chat'}</button>` : ''}
+            ${allowMsg ? `<button id="btn-manage-wif-chat" class="pg-btn" type="button">${readiness?.usesOidc ? 'Manage WIF' : 'Setup WIF'}</button>` : ''}
+            <button id="btn-copy-agnostic-wf-prompt" class="pg-btn" type="button">Copy Prompt</button>
+          </div>
+        </div>
+      </details>`;
 
-    const ghRepoBaseUrl = (() => {
-      const m = String(g.remoteUrl || '').match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
-      return m ? `https://github.com/${m[1]}/${m[2]}` : '';
-    })();
-    const envBaseUrl = ghRepoBaseUrl ? `${ghRepoBaseUrl}/settings/environments` : '';
-    const deploymentsUrl = ghRepoBaseUrl ? `${ghRepoBaseUrl}/deployments` : '';
-    const promoteWfUrl = ghRepoBaseUrl && detectedProdWf ? `${ghRepoBaseUrl}/actions/workflows/${encodeURIComponent(detectedProdWf)}` : '';
     const stageLiveUrl = String(draft.stageUrl || s.stageUrl || '').trim();
     const prodLiveUrl = String(draft.prodUrl || s.prodUrl || '').trim();
     const ciLive = ciStatusCache?.workspace === snapshot?.workspace ? ciStatusCache : null;
     const stageActiveSha = String(ciLive?.stageDeployedSha || ciLive?.stageLastSuccessRun?.headSha || '').trim().slice(0, 7);
     const prodActiveSha = String(ciLive?.prodDeployedSha || ciLive?.prodLastSuccessRun?.headSha || '').trim().slice(0, 7);
     const hasEnvDrift = Boolean(stageActiveSha && prodActiveSha && stageActiveSha !== prodActiveSha);
+    const boundCloud = s.cloud || { gcpAccount: '', gcpProjectId: '', gcpRegion: '' };
+    const effectiveProvider = String(boundCloud.provider || readiness?.providerLabel || (boundCloud.gcpProjectId ? 'Google Cloud' : 'Not configured')).trim();
+    const effectiveProject = String(boundCloud.gcpProjectId || readiness?.projectId || '').trim();
+    const effectiveRegion = String(boundCloud.gcpRegion || readiness?.region || '').trim();
+    const effectivePrincipal = String(boundCloud.authPrincipal || boundCloud.gcpAccount || readiness?.authPrincipal || '').trim();
+    const effectiveStageSvc = String(boundCloud.stageService || '').trim();
+    const effectiveProdSvc = String(boundCloud.prodService || '').trim();
+    const linkedDbs = Array.isArray(boundCloud.linkedDatabases) ? boundCloud.linkedDatabases.filter(Boolean) : [];
+    const linkedSites = Array.isArray(boundCloud.linkedHostingSites) ? boundCloud.linkedHostingSites.filter(Boolean) : [];
+    const linkedJobsList = Array.isArray(boundCloud.linkedJobs) ? boundCloud.linkedJobs.filter(Boolean) : [];
+    const hasAnyHostingBinding = Boolean(
+      boundCloud.provider ||
+        boundCloud.gcpAccount ||
+        boundCloud.gcpProjectId ||
+        boundCloud.gcpRegion ||
+        boundCloud.authPrincipal ||
+        effectiveStageSvc ||
+        effectiveProdSvc ||
+        stageLiveUrl ||
+        prodLiveUrl ||
+        linkedDbs.length ||
+        linkedSites.length ||
+        linkedJobsList.length,
+    );
+    const authModeLabel = String(readiness?.authModeLabel || (readiness?.usesOidc ? 'Keyless OIDC / WIF' : boundCloud.gcpAccount ? 'Local CLI session' : 'Not configured'));
+    const authStatus = readiness?.authStatus || (readiness?.usesOidc ? 'connected' : 'not_connected');
+    const authStatusLabel = String(
+      readiness?.authStatusLabel ||
+        (authStatus === 'connected' ? 'Connected' : authStatus === 'expired' ? 'Expired / Reauth needed' : 'Not connected'),
+    );
+    const authBadgeClass = authStatus === 'connected' ? 'success' : authStatus === 'expired' ? 'warning' : '';
+    const promoteWfUrl = (() => {
+      const m = String(g.remoteUrl || '').match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
+      return m && detectedProdWf ? `https://github.com/${m[1]}/${m[2]}/actions/workflows/${encodeURIComponent(detectedProdWf)}` : '';
+    })();
 
-    const environmentsReadOnlyCardHtml = `<div class="pg-subcard" data-hosting-environments-readonly="1">
+    const hasReadinessNotes = Boolean(
+      readinessGaps.length > 0 ||
+        readiness?.authDetail ||
+        readiness?.oidcEnvNote ||
+        readiness?.queryError ||
+        (hasEnvDrift && promoteWfUrl),
+    );
+    const readinessSummaryText =
+      readinessGaps.length > 0
+        ? `${readinessGaps.length} gap${readinessGaps.length === 1 ? '' : 's'}`
+        : readiness?.queryError
+          ? 'check error'
+          : '0 gaps';
+
+    // Minimal top card visible to everyone (non-admins & unknown permissions see live links + active SHAs only).
+    const liveEnvSimpleRow = (label: string, sha: string, url: string) =>
+      sha || url
+        ? `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;min-width:0;">
+             <span class="pg-subtitle" style="font-size:10.5px;flex-shrink:0;">${escapeHtml(label)}</span>
+             <span style="display:inline-flex;align-items:baseline;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+               ${sha ? `<code style="font-size:10px;">${escapeHtml(sha)}</code>` : ''}
+               ${url ? `<button class="pg-pub-link-btn" data-ext-url="${escapeHtml(url)}" type="button" style="font-size:10.5px;">Live ↗</button>` : ''}
+             </span>
+           </div>`
+        : '';
+    const liveEnvRowsHtml = [
+      liveEnvSimpleRow('Staging', stageActiveSha, stageLiveUrl),
+      liveEnvSimpleRow('Production', prodActiveSha, prodLiveUrl),
+    ].filter(Boolean).join('');
+    const liveEnvironmentsCardHtml = `<div class="pg-subcard" data-hosting-live-environments="1">
       <div class="pg-card-head">
-        <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;">Hosting Overview <span class="pg-badge success">Read-Only</span></strong>
-        <button id="btn-rescan-gh-hosting" class="pg-pub-link-btn" type="button" ${ghHostingReadinessLoading ? 'disabled' : ''}>${ghHostingReadinessLoading ? 'Scanning…' : 'Re-Scan'}</button>
+        <strong style="font-size:12.5px;">Live Environments</strong>
+      </div>
+      ${
+        liveEnvRowsHtml
+          ? `<div style="display:flex;flex-direction:column;gap:4px;">${liveEnvRowsHtml}</div>`
+          : `<div class="pg-subtitle" style="font-size:10.5px;">No live environments configured yet.</div>`
+      }
+    </div>`;
+
+    let hostingNotesDetailsHtml = '';
+    const stageDbLabel = String(readiness?.stageDatabase || '').trim();
+    const prodDbLabel = String(readiness?.prodDatabase || '').trim();
+    const fallbackDbLabel = !stageDbLabel && !prodDbLabel ? String(readiness?.database || '').trim() : '';
+    const hasEnvRow = (label: string, svc: string, sha: string, url: string, db: string) =>
+      Boolean(svc || sha || url || db)
+        ? `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;min-width:0;padding-top:4px;border-top:1px solid var(--pg-border);">
+             <span class="pg-subtitle" style="font-size:10px;flex-shrink:0;">${escapeHtml(label)}</span>
+             <span style="display:inline-flex;align-items:baseline;gap:6px;flex-wrap:wrap;justify-content:flex-end;min-width:0;">
+               ${svc || sha ? `<code style="font-size:10px;">${escapeHtml([svc, sha].filter(Boolean).join(' · '))}</code>` : ''}
+               ${db ? `<code style="font-size:9.5px;opacity:0.85;" title="${escapeHtml(`${label} database`)}">db:${escapeHtml(db)}</code>` : ''}
+               ${url ? `<button class="pg-pub-link-btn" data-ext-url="${escapeHtml(url)}" type="button" style="font-size:10px;">Live ↗</button>` : ''}
+             </span>
+           </div>`
+        : '';
+
+    const hostingAdminOverviewSummary =
+      authStatus === 'connected' ? effectiveProvider : `${effectiveProvider} · ${authStatusLabel}`;
+    const environmentsReadOnlyCardHtml = `<details class="pg-details" data-hosting-environments-readonly="1" data-hosting-details="overview" ${showHostingEditForm || confirmHostingDisconnect ? 'open' : ''}>
+      <summary style="font-size:10.5px;">Hosting Overview — ${escapeHtml(hostingAdminOverviewSummary)}</summary>
+      <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+      <div class="pg-card-head">
+        <span style="display:inline-flex;align-items:center;gap:6px;">
+          ${authStatus !== 'connected' ? `<span class="pg-badge ${authBadgeClass}">${escapeHtml(authStatusLabel)}</span>` : ''}
+          <button id="btn-rescan-gh-hosting" class="pg-pub-link-btn" type="button" ${ghHostingReadinessLoading ? 'disabled' : ''}>${ghHostingReadinessLoading ? 'Checking…' : 'Refresh'}</button>
+        </span>
+        ${readiness?.consoleUrl ? `<button class="pg-pub-link-btn" data-ext-url="${escapeHtml(readiness.consoleUrl)}" type="button">Cloud Console ↗</button>` : ''}
       </div>
       ${(() => {
         if (ghHostingReadinessLoading && !readiness) {
-          return `<div class="pg-subtitle" style="font-size:10.5px;">Scanning workflows and GitHub variables, secrets &amp; environments (names only)…</div>`;
+          return `<div class="pg-subtitle" style="font-size:10.5px;">Checking hosting provider, auth status, and workflows (non-interactive, zero secrets)…</div>`;
         }
-        const metaRows: Array<[string, string]> = [];
-        if (readiness?.providerLabel) metaRows.push(['Provider', readiness.providerLabel]);
-        if (readiness?.usesOidc) metaRows.push(['Auth', 'Keyless OIDC / WIF']);
-        if (readiness?.projectId) metaRows.push(['Project', readiness.projectId]);
-        if (readiness?.region) metaRows.push(['Region', readiness.region]);
-        if (readiness?.database) metaRows.push(['Database', readiness.database]);
-        if (stageActiveSha) metaRows.push(['Staging', stageActiveSha]);
-        if (prodActiveSha) metaRows.push(['Production', prodActiveSha]);
-        const metaGridHtml = metaRows.length > 0
-          ? `<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 10px;padding:6px 8px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:10.5px;">
-               ${metaRows.map(([k, v]) => `<div style="display:flex;justify-content:space-between;gap:6px;min-width:0;"><span class="pg-subtitle" style="font-size:10px;">${escapeHtml(k)}</span><code style="font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(v)}">${escapeHtml(v)}</code></div>`).join('')}
-             </div>`
-          : '';
         const badges: string[] = [];
-        if (readiness?.ready) badges.push('<span class="pg-badge success">GitHub Hosting Ready ✓</span>');
-        else if (readinessGaps.length > 0) badges.push(`<span class="pg-badge warning">${readinessGaps.length} gap(s) detected</span>`);
         if (readiness?.usesOidc) {
-          badges.push(`<span class="pg-badge success">${escapeHtml(readiness.oidcMessage || 'Keyless OIDC / WIF active — no cloud secrets required.')}</span>`);
+          badges.push('<span class="pg-badge success">Keyless OIDC / WIF active</span>');
+        } else if (authModeLabel && authModeLabel !== 'Not configured') {
+          badges.push(`<span class="pg-badge">${escapeHtml(authModeLabel)}</span>`);
         }
+        if (readiness?.ready) badges.push('<span class="pg-badge success">Ready ✓</span>');
+        else if (readinessGaps.length > 0) badges.push(`<span class="pg-badge warning">${readinessGaps.length} gap(s)</span>`);
         if (readiness?.usesLegacyKeys) badges.push('<span class="pg-badge danger">Static Key Detected</span>');
+
+        const metaRows: Array<[string, string]> = [];
+        metaRows.push(['Provider', effectiveProvider]);
+        if (effectivePrincipal) metaRows.push(['Account / Principal', effectivePrincipal]);
+        if (effectiveProject) metaRows.push(['Project / Account ID', effectiveProject]);
+        if (effectiveRegion) metaRows.push(['Region', effectiveRegion]);
+        if (fallbackDbLabel) metaRows.push(['Database', fallbackDbLabel]);
+
+        const metaGridHtml = `<div style="display:grid;grid-template-columns:1fr;gap:3px;font-size:10.5px;">
+               ${metaRows.map(([k, v]) => `<div style="display:flex;justify-content:space-between;gap:8px;min-width:0;"><span class="pg-subtitle" style="font-size:10px;flex-shrink:0;">${escapeHtml(k)}</span><code style="font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;" title="${escapeHtml(v)}">${escapeHtml(v)}</code></div>`).join('')}
+               ${hasEnvRow('Staging', effectiveStageSvc, stageActiveSha, stageLiveUrl, stageDbLabel)}
+               ${hasEnvRow('Production', effectiveProdSvc, prodActiveSha, prodLiveUrl, prodDbLabel)}
+             </div>`;
         const driftHtml = hasEnvDrift && promoteWfUrl
           ? `<div class="pg-subtitle" style="font-size:10px;">Staging (<code>${escapeHtml(stageActiveSha)}</code>) is ahead of Production (<code>${escapeHtml(prodActiveSha)}</code>) · <button class="pg-pub-link-btn" data-ext-url="${escapeHtml(promoteWfUrl)}" type="button">Promote on GitHub ↗</button></div>`
           : '';
+        const authDetailHtml = readiness?.authDetail && !readiness?.usesOidc
+          ? `<div class="pg-subtitle" style="font-size:10px;line-height:1.35;">${escapeHtml(readiness.authDetail)}</div>`
+          : '';
         const oidcEnvNoteHtml = readiness?.oidcEnvNote
-          ? `<div class="pg-subtitle" style="font-size:10px;line-height:1.35;color:var(--pg-text-secondary);">${escapeHtml(readiness.oidcEnvNote)}</div>`
+          ? (() => {
+              const rm = String(g.remoteUrl || '').match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
+              const slug = String(readiness.repoSlug || (rm ? `${rm[1]}/${rm[2]}` : '')).trim() || '<owner>/<repo>';
+              const expectedPrincipal = `attribute.repository/${slug}`;
+              const expectedCond = `assertion.repository=='${slug}'`;
+              return `<div style="display:flex;flex-direction:column;gap:4px;font-size:10px;line-height:1.35;color:var(--pg-text-secondary);">
+                <div class="pg-subtitle" style="font-size:9.5px;">Only needed during initial setup or if a deploy fails authentication.</div>
+                <div>${escapeHtml(readiness.oidcEnvNote)}</div>
+                <div style="display:flex;flex-direction:column;gap:2px;font-size:9.5px;">
+                  <div><strong>Expected binding:</strong> <code>${escapeHtml(expectedPrincipal)}</code></div>
+                  <div><strong>Provider condition:</strong> <code>${escapeHtml(expectedCond)}</code></div>
+                  <div style="opacity:0.75;">Avoid ref-pinned <code>attribute.sub/repo:${escapeHtml(slug)}:ref:...</code> — GitHub sends <code>:environment:&lt;name&gt;</code> when an <code>environment:</code> block is set.</div>
+                </div>
+              </div>`;
+            })()
           : '';
         const gapListHtml = readinessGaps.length > 0
-          ? `<div style="display:flex;flex-direction:column;gap:3px;padding:6px 8px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);font-size:10.5px;color:var(--pg-text-secondary);">
+          ? `<div style="display:flex;flex-direction:column;gap:3px;font-size:10.5px;color:var(--pg-text-secondary);">
                ${readinessGaps.map((gap) => `<div>• <strong>${escapeHtml(gap.label)}</strong> — ${escapeHtml(gap.detail)}</div>`).join('')}
              </div>`
-          : '';
-        const defaultedVarsList = Array.isArray(readiness?.defaultedVars) ? readiness!.defaultedVars! : [];
-        const optionalSecretsList = Array.isArray(readiness?.optionalSecrets) ? readiness!.optionalSecrets! : [];
-        const configuredVarsList = Array.isArray(readiness?.configuredVars) ? readiness!.configuredVars! : [];
-        const configuredSecretsList = Array.isArray(readiness?.configuredSecrets) ? readiness!.configuredSecrets! : [];
-        const hasVarDetails =
-          configuredVarsList.length > 0 ||
-          defaultedVarsList.length > 0 ||
-          configuredSecretsList.length > 0 ||
-          optionalSecretsList.length > 0;
-        const varsDetailsHtml = hasVarDetails
-          ? `<details style="font-size:10px;color:var(--pg-text-secondary);">
-               <summary style="cursor:pointer;color:var(--pg-text-muted);">Variables &amp; Secrets (Names Only — ${configuredVarsList.length} vars, ${configuredSecretsList.length} secrets)</summary>
-               <div style="display:flex;flex-direction:column;gap:3px;margin-top:4px;padding:5px 7px;border-radius:6px;background:var(--pg-bg-elevated);border:1px solid var(--pg-border);">
-                 ${configuredVarsList.length > 0 ? `<div><strong>Vars:</strong> ${configuredVarsList.map((n) => `<code>${escapeHtml(n)}</code>`).join(' ')}</div>` : ''}
-                 ${defaultedVarsList.length > 0 ? `<div><strong>Defaulted:</strong> ${defaultedVarsList.map((d) => `<code>${escapeHtml(`${d.name}='${d.defaultValue}'`)}</code>`).join(' ')}</div>` : ''}
-                 ${configuredSecretsList.length > 0 ? `<div><strong>Secrets:</strong> ${configuredSecretsList.map((n) => `<code>${escapeHtml(n)}</code>`).join(' ')}</div>` : ''}
-                 ${optionalSecretsList.length > 0 ? `<div><strong>Optional (unset):</strong> ${optionalSecretsList.map((n) => `<code>${escapeHtml(n)}</code>`).join(' ')}</div>` : ''}
-               </div>
-             </details>`
           : '';
         const errHtml = readiness?.queryError
           ? `<div class="pg-subtitle" style="font-size:10px;color:var(--pg-warning);">${escapeHtml(readiness.queryError)}</div>`
           : '';
+        hostingNotesDetailsHtml = hasReadinessNotes
+          ? `<details class="pg-details" data-hosting-details="oidc">
+               <summary style="font-size:10.5px;">${readiness?.usesOidc ? 'Advanced: OIDC / WIF details' : 'Checks &amp; Notes'} — ${escapeHtml(readinessSummaryText)}</summary>
+               <div style="display:flex;flex-direction:column;gap:5px;margin-top:5px;">
+                 ${driftHtml}
+                 ${authDetailHtml}
+                 ${oidcEnvNoteHtml}
+                 ${gapListHtml}
+                 ${errHtml}
+               </div>
+             </details>`
+          : '';
         return `<div style="display:flex;flex-direction:column;gap:6px;">
           ${badges.length > 0 ? `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">${badges.join('')}</div>` : ''}
           ${metaGridHtml}
-          ${driftHtml}
-          ${oidcEnvNoteHtml}
-          ${gapListHtml}
-          ${varsDetailsHtml}
-          ${errHtml}
         </div>`;
       })()}
-      <div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;">
-        ${missingEnvsList.length > 0 ? `<button id="btn-ensure-gh-envs" class="pg-btn primary" type="button" ${ghEnsureEnvsBusy ? 'disabled' : ''}>${ghEnsureEnvsBusy ? 'Creating…' : `Create Missing Environments (${missingEnvsList.length})`}</button>` : ''}
-        ${stageLiveUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(stageLiveUrl)}" type="button">Staging ↗</button>` : ''}
-        ${prodLiveUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(prodLiveUrl)}" type="button">Production ↗</button>` : ''}
-        ${readiness?.consoleUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(readiness.consoleUrl)}" type="button">Cloud Console ↗</button>` : ''}
-        ${deploymentsUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(deploymentsUrl)}" type="button">Deployments ↗</button>` : ''}
-        ${envBaseUrl ? `<button class="pg-btn" data-ext-url="${escapeHtml(envBaseUrl)}" type="button">Environments ↗</button>` : ''}
-        ${!stageLiveUrl && !prodLiveUrl && !envBaseUrl ? `<span class="pg-subtitle" style="font-size:10.5px;">Connect a GitHub repository in <strong>Git</strong> to view environment links.</span>` : ''}
+      <div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;padding-top:6px;border-top:1px solid var(--pg-border);align-items:center;">
+        ${allowMsg ? `<button id="btn-hosting-reconnect" class="pg-btn" type="button">Reconnect</button>` : ''}
+        <button id="btn-hosting-edit-toggle" class="pg-btn" type="button">${showHostingEditForm ? 'Close Editor' : 'Edit Target'}</button>
+        ${hasAnyHostingBinding ? `<button id="btn-hosting-disconnect-req" class="pg-btn" type="button">Disconnect</button>` : ''}
       </div>
-    </div>`;
+      ${
+        confirmHostingDisconnect
+          ? `<div class="pg-confirm-box" role="alertdialog" aria-label="Disconnect hosting from this workspace">
+               <span>Disconnect hosting from <strong>this workspace only</strong>? This clears only the local workspace binding and cached status. It <strong>never</strong> deletes cloud resources, <strong>never</strong> edits GitHub secrets/workflows, and <strong>never</strong> signs out other projects.</span>
+               <div class="pg-actions-row">
+                 <button id="btn-hosting-disconnect-confirm" class="pg-btn danger" type="button">Disconnect Workspace</button>
+                 <button id="btn-hosting-disconnect-cancel" class="pg-btn" type="button">Cancel</button>
+               </div>
+             </div>`
+          : ''
+      }
+      ${
+        showHostingEditForm
+          ? `<div data-hosting-edit-form="1" style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--pg-border);">
+               <div class="pg-subtitle" style="font-size:10px;">Workspace-only non-secret identifiers (never store tokens or keys here).</div>
+               <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;">
+                 <label class="pg-field-label" style="font-size:10px;">Provider
+                   <input id="host-edit-provider" class="pg-input mono" style="height:26px;font-size:11px;" type="text" placeholder="google-cloud-run / aws / vercel" value="${escapeHtml(String(boundCloud.provider || readiness?.provider || ''))}" />
+                 </label>
+                 <label class="pg-field-label" style="font-size:10px;">Account / Principal
+                   <input id="host-edit-account" class="pg-input mono" style="height:26px;font-size:11px;" type="text" placeholder="email or IAM role ARN" value="${escapeHtml(String(boundCloud.gcpAccount || boundCloud.authPrincipal || ''))}" />
+                 </label>
+                 <label class="pg-field-label" style="font-size:10px;">Project / Account ID
+                   <input id="host-edit-project" class="pg-input mono" style="height:26px;font-size:11px;" type="text" placeholder="project-id" value="${escapeHtml(String(boundCloud.gcpProjectId || ''))}" />
+                 </label>
+                 <label class="pg-field-label" style="font-size:10px;">Region
+                   <input id="host-edit-region" class="pg-input mono" style="height:26px;font-size:11px;" type="text" placeholder="us-west1" value="${escapeHtml(String(boundCloud.gcpRegion || ''))}" />
+                 </label>
+                 <label class="pg-field-label" style="font-size:10px;">Staging Service
+                   <input id="host-edit-stage-svc" class="pg-input mono" style="height:26px;font-size:11px;" type="text" value="${escapeHtml(effectiveStageSvc)}" />
+                 </label>
+                 <label class="pg-field-label" style="font-size:10px;">Production Service
+                   <input id="host-edit-prod-svc" class="pg-input mono" style="height:26px;font-size:11px;" type="text" value="${escapeHtml(effectiveProdSvc)}" />
+                 </label>
+                 <label class="pg-field-label" style="font-size:10px;">Staging URL
+                   <input id="host-edit-stage-url" class="pg-input mono" style="height:26px;font-size:11px;" type="url" placeholder="https://stage.example.com" value="${escapeHtml(stageLiveUrl)}" />
+                 </label>
+                 <label class="pg-field-label" style="font-size:10px;">Production URL
+                   <input id="host-edit-prod-url" class="pg-input mono" style="height:26px;font-size:11px;" type="url" placeholder="https://example.com" value="${escapeHtml(prodLiveUrl)}" />
+                 </label>
+               </div>
+               <label class="pg-field-label" style="font-size:10px;">Linked Databases (comma-separated)
+                 <input id="host-edit-dbs" class="pg-input mono" style="height:26px;font-size:11px;" type="text" placeholder="sql:inst/db, firestore:(default)" value="${escapeHtml(linkedDbs.join(', '))}" />
+               </label>
+               <label class="pg-field-label" style="font-size:10px;">Linked Hosting Sites (comma-separated)
+                 <input id="host-edit-sites" class="pg-input mono" style="height:26px;font-size:11px;" type="text" value="${escapeHtml(linkedSites.join(', '))}" />
+               </label>
+               <label class="pg-field-label" style="font-size:10px;">Linked Jobs / Workers (comma-separated)
+                 <input id="host-edit-jobs" class="pg-input mono" style="height:26px;font-size:11px;" type="text" value="${escapeHtml(linkedJobsList.join(', '))}" />
+               </label>
+               <div class="pg-actions-row" style="flex-wrap:wrap;gap:6px;">
+                 <button id="btn-hosting-edit-save" class="pg-btn primary" type="button" ${hostingEditBusy ? 'disabled' : ''}>${hostingEditBusy ? 'Saving…' : 'Save'}</button>
+                 <button id="btn-hosting-edit-export" class="pg-btn" type="button" ${hostingEditBusy ? 'disabled' : ''}>Save &amp; Export .pipegravity.json</button>
+                 <button id="btn-hosting-edit-cancel" class="pg-btn" type="button">Cancel</button>
+               </div>
+             </div>`
+          : ''
+      }
+      </div>
+    </details>`;
+
+    // Deduplicate: Staging/Production services & env databases appear ONCE in Hosting Overview.
+    // Linked Resources holds strictly extra resources not already shown there.
+    const extraResRows: Array<[string, string]> = [];
+    if (linkedDbs.length > 0) extraResRows.push(['Database(s)', linkedDbs.join(', ')]);
+    if (linkedSites.length > 0) extraResRows.push(['Hosting Site(s)', linkedSites.join(', ')]);
+    if (linkedJobsList.length > 0) extraResRows.push(['Jobs / Workers', linkedJobsList.join(', ')]);
+    const extraResSummary =
+      [
+        linkedDbs.length > 0 ? `${linkedDbs.length} db` : '',
+        linkedSites.length > 0 ? `${linkedSites.length} site${linkedSites.length === 1 ? '' : 's'}` : '',
+        linkedJobsList.length > 0 ? `${linkedJobsList.length} job${linkedJobsList.length === 1 ? '' : 's'}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ') || 'none';
+    const hostingResourcesDetailsHtml =
+      extraResRows.length > 0
+        ? `<details class="pg-details" data-hosting-details="resources">
+        <summary style="font-size:10.5px;">Linked Resources — ${escapeHtml(extraResSummary)}</summary>
+        <div style="display:grid;grid-template-columns:1fr;gap:3px;font-size:10.5px;margin-top:6px;">
+          ${extraResRows.map(([k, v]) => `<div style="display:flex;justify-content:space-between;gap:8px;min-width:0;"><span class="pg-subtitle" style="font-size:10px;flex-shrink:0;">${escapeHtml(k)}</span><code style="font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;" title="${escapeHtml(v)}">${escapeHtml(v)}</code></div>`).join('')}
+        </div>
+      </details>`
+        : '';
+
+    const hostingAgnosticCardHtml = isRepoAdmin
+      ? `<div class="pg-subcard" data-advanced-settings="hosting" data-hosting-agnostic-workflows="1" data-workflows-detected="${hasExistingDeployWorkflows ? '1' : '0'}">
+      <div class="pg-card-head">
+        <strong style="font-size:12.5px;">Advanced Settings</strong>
+        <span class="pg-badge" style="font-size:9.5px;font-weight:500;">Admin</span>
+      </div>
+      ${environmentsReadOnlyCardHtml}
+      ${hostingResourcesDetailsHtml}
+      ${hostingNotesDetailsHtml}
+      ${hostingWorkflowsDetailsHtml}
+    </div>`
+      : '';
 
     body.innerHTML = `
-      ${environmentsReadOnlyCardHtml}
+      ${liveEnvironmentsCardHtml}
       ${hostingAgnosticCardHtml}
     `;
 
@@ -7507,22 +8184,106 @@ function renderSettingsDrawer() {
     body.querySelector('#btn-rescan-gh-hosting')?.addEventListener('click', () => {
       void loadGhHostingReadiness(true);
     });
-    body.querySelector('#btn-ensure-gh-envs')?.addEventListener('click', async () => {
-      if (ghEnsureEnvsBusy || missingEnvsList.length === 0) return;
-      ghEnsureEnvsBusy = true;
+    body.querySelector('#btn-hosting-reconnect')?.addEventListener('click', () => {
+      const prov = effectiveProvider !== 'Not configured' ? effectiveProvider : 'my hosting provider';
+      const base = s.baseBranch || g.defaultBranch || 'main';
+      void sendPromptToAgent(
+        [
+          `Reconnect / re-authenticate hosting for **${s.projectName}** (\`${base}\`, provider: **${prov}**) without changing global defaults for my other open workspaces:`,
+          readiness?.usesOidc
+            ? '- Verify keyless **OIDC / WIF** status and non-secret GitHub Variables first (zero static JSON keys).'
+            : '- Guide me through a workspace-scoped login (e.g., `CLOUDSDK_*` env vars, AWS profile, or OIDC/WIF) that never overwrites global defaults for other projects.',
+          '- Never print, paste, or log tokens or secret values.',
+        ].join('\n'),
+        `Asked Antigravity to reconnect ${prov} for this workspace…`,
+      );
+    });
+    body.querySelector('#btn-hosting-edit-toggle')?.addEventListener('click', () => {
+      showHostingEditForm = !showHostingEditForm;
+      confirmHostingDisconnect = false;
+      renderSettingsDrawer();
+    });
+    body.querySelector('#btn-hosting-edit-cancel')?.addEventListener('click', () => {
+      showHostingEditForm = false;
+      renderSettingsDrawer();
+    });
+    const saveHostingEdit = async (exportToRepo: boolean) => {
+      if (hostingEditBusy) return;
+      const val = (id: string) => String((body.querySelector(`#${id}`) as HTMLInputElement | null)?.value || '').trim();
+      const csv = (id: string) =>
+        val(id)
+          .split(',')
+          .map((x) => x.trim())
+          .filter(Boolean);
+      const acct = val('host-edit-account');
+      hostingEditBusy = true;
       renderSettingsDrawer();
       try {
-        const res = await callAppTool('app_ensure_gh_environments', { environments: missingEnvsList });
-        const data = res.structuredContent as { ok?: boolean; created?: string[]; error?: string; errors?: string[] } | undefined;
-        if (data?.ok) {
-          showToast(`Created GitHub Environment(s): ${(data.created || missingEnvsList).join(', ')}.`);
-        } else {
-          showToast(data?.error || (data?.errors || []).join('; ') || 'Could not create GitHub Environments.');
+        const res = await callAppTool('app_save_settings', {
+          stageUrl: val('host-edit-stage-url'),
+          prodUrl: val('host-edit-prod-url'),
+          exportToRepo,
+          cloud: {
+            provider: val('host-edit-provider'),
+            gcpAccount: acct,
+            authPrincipal: acct,
+            gcpProjectId: val('host-edit-project'),
+            gcpRegion: val('host-edit-region'),
+            stageService: val('host-edit-stage-svc'),
+            prodService: val('host-edit-prod-svc'),
+            linkedDatabases: csv('host-edit-dbs'),
+            linkedHostingSites: csv('host-edit-sites'),
+            linkedJobs: csv('host-edit-jobs'),
+          },
+        });
+        if (res.isError) {
+          showToast('Could not save hosting target.');
+          return;
         }
-      } finally {
-        ghEnsureEnvsBusy = false;
+        if (res.structuredContent) {
+          applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+          ensureSettingsDraft(true);
+        }
+        showHostingEditForm = false;
+        showToast(exportToRepo ? 'Saved hosting target and exported .pipegravity.json.' : 'Saved hosting target for this workspace.');
         void loadGhHostingReadiness(true);
+      } finally {
+        hostingEditBusy = false;
+        renderSettingsDrawer();
       }
+    };
+    body.querySelector('#btn-hosting-edit-save')?.addEventListener('click', () => {
+      void saveHostingEdit(false);
+    });
+    body.querySelector('#btn-hosting-edit-export')?.addEventListener('click', () => {
+      void saveHostingEdit(true);
+    });
+    body.querySelector('#btn-hosting-disconnect-req')?.addEventListener('click', () => {
+      confirmHostingDisconnect = true;
+      showHostingEditForm = false;
+      renderSettingsDrawer();
+    });
+    body.querySelector('#btn-hosting-disconnect-cancel')?.addEventListener('click', () => {
+      confirmHostingDisconnect = false;
+      renderSettingsDrawer();
+    });
+    body.querySelector('#btn-hosting-disconnect-confirm')?.addEventListener('click', async () => {
+      const res = await callAppTool('app_save_settings', buildWorkspaceDisconnectPatch('cloud'));
+      if (res.isError) {
+        showToast('Could not disconnect hosting from this workspace.');
+        return;
+      }
+      if (res.structuredContent) {
+        applySnapshot(res.structuredContent as unknown as PipeGravitySnapshot);
+        ensureSettingsDraft(true);
+      }
+      confirmHostingDisconnect = false;
+      showHostingEditForm = false;
+      ghHostingReadinessCache = null;
+      wifLinkStatus = null;
+      wifLinkWorkspace = '';
+      showToast('Disconnected hosting from this workspace only (cloud resources, GitHub, and other projects untouched).');
+      renderSettingsDrawer();
     });
     body.querySelector('#btn-manage-wif-chat')?.addEventListener('click', () => {
       const base = s.baseBranch || g.defaultBranch || 'main';

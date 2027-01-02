@@ -98,6 +98,8 @@ describe('Keyless WIF 3-state card & repo-scoped preview', () => {
       stageUrl: '',
       prodUrl: '',
       cloud: {
+        provider: '',
+        authPrincipal: '',
         gcpAccount: '',
         gcpProjectId: '',
         gcpRegion: '',

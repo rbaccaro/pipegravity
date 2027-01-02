@@ -1087,6 +1087,7 @@ export function writeProjectConfigFile(workspaceDir, config) {
     gcpProjectId: String(config.cloud?.gcpProjectId || config.cloud?.projectId || '').trim() || undefined,
     gcpRegion: String(config.cloud?.gcpRegion || config.cloud?.region || '').trim() || undefined,
     provider: String(config.cloud?.provider || '').trim() || undefined,
+    authPrincipal: String(config.cloud?.authPrincipal || '').trim() || undefined,
     stageUrl: String(config.cloud?.stageUrl || '').trim() || undefined,
     prodUrl: String(config.cloud?.prodUrl || '').trim() || undefined,
     stageService: String(config.cloud?.stageService || '').trim() || undefined,
@@ -1099,6 +1100,8 @@ export function writeProjectConfigFile(workspaceDir, config) {
     cloudCfg.gcpAccount ||
       cloudCfg.gcpProjectId ||
       cloudCfg.gcpRegion ||
+      cloudCfg.provider ||
+      cloudCfg.authPrincipal ||
       cloudCfg.stageService ||
       cloudCfg.prodService ||
       cloudCfg.linkedJobs ||
@@ -1575,6 +1578,7 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
 
   // Resolve workspace-scoped Cloud & GitHub identity BEFORE auto-detecting deploy commands
   const cloudProvider = String(mergedOverrides.cloud?.provider ?? '').trim();
+  const cloudAuthPrincipal = String(mergedOverrides.cloud?.authPrincipal ?? '').trim();
   const cloudStageUrl = String(mergedOverrides.cloud?.stageUrl ?? '').trim();
   const cloudProdUrl = String(mergedOverrides.cloud?.prodUrl ?? '').trim();
   const resolvedCloud = {
@@ -1582,6 +1586,7 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
     gcpProjectId: String(mergedOverrides.cloud?.gcpProjectId ?? mergedOverrides.cloud?.projectId ?? '').trim(),
     gcpRegion: String(mergedOverrides.cloud?.gcpRegion ?? mergedOverrides.cloud?.region ?? '').trim(),
     ...(cloudProvider ? { provider: cloudProvider } : {}),
+    ...(cloudAuthPrincipal ? { authPrincipal: cloudAuthPrincipal } : {}),
     ...(cloudStageUrl ? { stageUrl: cloudStageUrl } : {}),
     ...(cloudProdUrl ? { prodUrl: cloudProdUrl } : {}),
     stageService: String(mergedOverrides.cloud?.stageService ?? '').trim(),

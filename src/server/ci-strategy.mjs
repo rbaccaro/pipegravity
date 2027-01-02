@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import fs from 'node:fs';
 import path from 'node:path';
+import { stripWorkflowOrderPrefix } from './release-state-machine.mjs';
 
 export const PIPEGRAVITY_CI_MARKER = '# Managed by PipeGravity';
-export const PIPEGRAVITY_CI_REL_PATH = '.github/workflows/pipegravity-ci.yml';
+export const PIPEGRAVITY_CI_REL_PATH = '.github/workflows/pr-validation.yml';
 
 // Verified official 40-char commit SHAs (never mutable floating tags)
 export const PINNED_CI_ACTIONS = {
@@ -294,7 +295,8 @@ function buildSetupSteps(stackInfo) {
 }
 
 /**
- * Generates `.github/workflows/pipegravity-ci.yml` purely from purpose & stack.
+ * Generates the single managed CI workflow (`.github/workflows/pr-validation.yml`)
+ * purely from purpose, stack, and selected checks.
  *
  * @param {{
  *   stackInfo: ReturnType<typeof detectWorkspaceCiStack>,
@@ -496,8 +498,8 @@ export function buildPipegravityCiWorkflow({
 }
 
 /**
- * Safely writes ONLY `.github/workflows/pipegravity-ci.yml`.
- * Never overwrites user workflows or a hand-edited `pipegravity-ci.yml` lacking the marker.
+ * Safely writes ONLY `.github/workflows/pr-validation.yml`.
+ * Never overwrites unrelated user workflows or a hand-edited file lacking the marker.
  *
  * @param {string} workspaceDir
  * @param {{
@@ -701,9 +703,12 @@ function detectHostingProviderMeta(workflows, varValues) {
 
   let provider = 'unknown';
   let providerLabel = 'Custom / Unknown';
-  let projectId = get('GCP_PROJECT_ID', 'FIREBASE_PROJECT_ID', 'CLOUDFLARE_ACCOUNT_ID', 'AWS_ACCOUNT_ID');
-  let region = get('GCP_REGION', 'AWS_REGION', 'FLY_REGION');
-  let database = get('PROD_PGDATABASE', 'STAGE_PGDATABASE', 'CLOUD_SQL_INSTANCE');
+  let projectId = get('GCP_PROJECT_ID', 'FIREBASE_PROJECT_ID', 'CLOUDFLARE_ACCOUNT_ID', 'AWS_ACCOUNT_ID', 'AZURE_SUBSCRIPTION_ID', 'VERCEL_ORG_ID');
+  let region = get('GCP_REGION', 'AWS_REGION', 'AZURE_LOCATION', 'FLY_REGION');
+  let stageDatabase = get('STAGE_PGDATABASE', 'STAGING_DATABASE', 'STAGE_DB');
+  let prodDatabase = get('PROD_PGDATABASE', 'PRODUCTION_DATABASE', 'PROD_DB');
+  let database = prodDatabase || stageDatabase || get('CLOUD_SQL_INSTANCE', 'DATABASE_NAME');
+  let authPrincipal = get('GCP_DEPLOY_SA', 'AWS_ROLE_ARN', 'AZURE_CLIENT_ID', 'GCP_WIF_PROVIDER');
   let consoleUrl = '';
 
   if (/google-github-actions\/(?:deploy-cloudrun|auth)/i.test(joined) || /gcloud\s+run\s+deploy/i.test(joined)) {
@@ -738,13 +743,57 @@ function detectHostingProviderMeta(workflows, varValues) {
     consoleUrl = region
       ? `https://${encodeURIComponent(region)}.console.aws.amazon.com/console/home`
       : 'https://console.aws.amazon.com';
+  } else if (/azure\/login/i.test(joined)) {
+    provider = 'azure';
+    providerLabel = 'Azure';
+    consoleUrl = projectId
+      ? `https://portal.azure.com/#@default/resource/subscriptions/${encodeURIComponent(projectId)}`
+      : 'https://portal.azure.com';
   } else if (/superfly\/flyctl-actions|flyctl\s+deploy/i.test(joined)) {
     provider = 'fly';
     providerLabel = 'Fly.io';
     consoleUrl = 'https://fly.io/dashboard';
   }
 
-  return { provider, providerLabel, projectId, region, database, consoleUrl };
+  return { provider, providerLabel, projectId, region, database, stageDatabase, prodDatabase, authPrincipal, consoleUrl };
+}
+
+const HOSTING_DEPLOY_CONTENT_RE =
+  /(?:google-github-actions\/(?:deploy-cloudrun|auth)|FirebaseExtended\/action-hosting-deploy|aws-actions\/configure-aws-credentials|azure\/login|amondnet\/vercel-action|nwtgck\/actions-netlify|cloudflare\/wrangler-action|superfly\/flyctl-actions|gcloud\s+run\s+deploy|firebase\s+deploy|wrangler\s+deploy|vercel\s+deploy|flyctl\s+deploy|id-token:\s*write)/i;
+const HOSTING_ROLLBACK_FILE_RE = /rollback/i;
+const HOSTING_PROMOTE_FILE_RE = /promote|prod(?:uction)?/i;
+const HOSTING_STAGE_FILE_RE = /deploy[-_]?stag|stag(?:e|ing)/i;
+const HOSTING_DEPLOY_FILE_RE = /^(?:pipegravity-)?(?:deploy|promote|rollback)(?:[-_].+)?\.ya?ml$/i;
+
+/**
+ * Classifies a GitHub Actions workflow strictly by filename and contents
+ * (stripping any leading numeric prefix like `1 · ` when deriving displayName).
+ * Pure automatic CI workflows NEVER require numeric prefixes and belong in GitHub;
+ * workflows that authenticate to or deploy/promote/rollback a hosting provider belong in Hosting.
+ *
+ * @param {{ file?: string, content?: string }} wf
+ * @returns {{ role: 'hosting' | 'ci', subrole: 'stage' | 'prod' | 'rollback' | 'deploy' | 'ci', file: string, displayName: string }}
+ */
+export function classifyWorkflowRole(wf = {}) {
+  const file = path.basename(String(wf?.file || '').trim().replace(/\\/g, '/'));
+  const content = String(wf?.content || '');
+  const rawNameMatch = content.match(/^name:\s*["']?([^"'\r\n]+)["']?/m);
+  const displayName = rawNameMatch ? stripWorkflowOrderPrefix(rawNameMatch[1]) : file;
+
+  const isHostingFile = HOSTING_DEPLOY_FILE_RE.test(file);
+  const isHostingContent = HOSTING_DEPLOY_CONTENT_RE.test(content);
+  if (isHostingFile || isHostingContent) {
+    let subrole = /** @type {'stage' | 'prod' | 'rollback' | 'deploy'} */ ('deploy');
+    if (HOSTING_ROLLBACK_FILE_RE.test(file) || /\brollback\b/i.test(displayName)) {
+      subrole = 'rollback';
+    } else if (HOSTING_PROMOTE_FILE_RE.test(file) || /\bpromote\b/i.test(displayName)) {
+      subrole = 'prod';
+    } else if (HOSTING_STAGE_FILE_RE.test(file) || /\bstag(?:e|ing)\b/i.test(displayName)) {
+      subrole = 'stage';
+    }
+    return { role: 'hosting', subrole, file, displayName };
+  }
+  return { role: 'ci', subrole: 'ci', file, displayName };
 }
 
 /**
@@ -907,6 +956,25 @@ export function inspectGithubHostingReadiness(input = {}) {
   }
 
   const meta = detectHostingProviderMeta(workflows, ghVariableValues);
+  const ciWorkflows = [];
+  const hostingWorkflows = [];
+  for (const wf of workflows) {
+    const info = classifyWorkflowRole(wf);
+    if (!info.file) continue;
+    if (info.role === 'hosting') {
+      hostingWorkflows.push({ file: info.file, displayName: info.displayName, subrole: info.subrole });
+    } else {
+      ciWorkflows.push({ file: info.file, displayName: info.displayName });
+    }
+  }
+  ciWorkflows.sort((a, b) => a.file.localeCompare(b.file));
+  hostingWorkflows.sort((a, b) => a.file.localeCompare(b.file));
+
+  const configuredVars = Array.from(ghVars).sort();
+  const configuredVarEntries = configuredVars.map((name) => ({
+    name,
+    value: String(ghVariableValues[name] ?? ''),
+  }));
 
   return {
     ready: gaps.length === 0 && workflows.length > 0,
@@ -915,7 +983,10 @@ export function inspectGithubHostingReadiness(input = {}) {
     oidcMessage,
     oidcEnvNote,
     usesLegacyKeys,
-    configuredVars: Array.from(ghVars).sort(),
+    ciWorkflows,
+    hostingWorkflows,
+    configuredVars,
+    configuredVarEntries,
     configuredSecrets: Array.from(ghSecrets).sort(),
     referencedVars: Array.from(referencedVars).sort(),
     referencedSecrets: Array.from(referencedSecrets).sort(),
@@ -928,4 +999,502 @@ export function inspectGithubHostingReadiness(input = {}) {
     missingEnvBlocks: missingEnvBlocks.sort(),
     gaps,
   };
+}
+
+/**
+ * Computes a normalized, non-secret hosting auth mode & live status badge
+ * without ever exposing tokens or keys.
+ *
+ * @param {{
+ *   usesOidc?: boolean,
+ *   configuredAccount?: string,
+ *   detectedPrincipal?: string,
+ *   cliCheck?: { status?: 'connected' | 'expired' | 'not_connected', account?: string, detail?: string } | null,
+ * }} [input]
+ */
+export function resolveHostingAuthStatus(input = {}) {
+  const usesOidc = Boolean(input?.usesOidc);
+  const configuredAccount = String(input?.configuredAccount || '').trim();
+  const detectedPrincipal = String(input?.detectedPrincipal || '').trim();
+  const cli = input?.cliCheck || null;
+  const cliStatus = cli?.status || 'not_connected';
+
+  if (usesOidc) {
+    return {
+      authMode: 'oidc',
+      authModeLabel: 'Keyless OIDC / WIF',
+      authStatus: cliStatus === 'expired' ? 'expired' : 'connected',
+      authStatusLabel: cliStatus === 'expired' ? 'Expired / Reauth needed' : 'Connected',
+      authPrincipal: detectedPrincipal || configuredAccount || cli?.account || '',
+      authDetail:
+        cliStatus === 'expired'
+          ? cli?.detail || 'Local CLI session expired; GitHub Actions OIDC remains keyless.'
+          : 'Keyless OIDC / WIF active — no cloud secrets required.',
+    };
+  }
+
+  if (cliStatus === 'connected') {
+    return {
+      authMode: 'cli',
+      authModeLabel: 'Local CLI session',
+      authStatus: 'connected',
+      authStatusLabel: 'Connected',
+      authPrincipal: configuredAccount || cli?.account || detectedPrincipal || '',
+      authDetail: cli?.detail || 'Authenticated via non-interactive local CLI check.',
+    };
+  }
+
+  if (cliStatus === 'expired') {
+    return {
+      authMode: 'cli',
+      authModeLabel: 'Local CLI session',
+      authStatus: 'expired',
+      authStatusLabel: 'Expired / Reauth needed',
+      authPrincipal: configuredAccount || detectedPrincipal || '',
+      authDetail: cli?.detail || 'Local CLI session expired — run Reconnect to re-authenticate.',
+    };
+  }
+
+  return {
+    authMode: 'none',
+    authModeLabel: configuredAccount || detectedPrincipal ? 'Local CLI session' : 'Not configured',
+    authStatus: 'not_connected',
+    authStatusLabel: 'Not connected',
+    authPrincipal: configuredAccount || detectedPrincipal || '',
+    authDetail: cli?.detail || 'Connect a provider or configure keyless OIDC / WIF workflows.',
+  };
+}
+
+/**
+ * Pure, read-only, project-agnostic evaluator for GitHub Security & Rulesets Hygiene.
+ * Never mutates settings and never hardcodes repo names, ruleset names, branch names,
+ * or check names. Gracefully handles HTTP 403 / non-admin responses.
+ *
+ * @param {{
+ *   defaultBranch?: string,
+ *   repo?: {
+ *     private?: boolean,
+ *     security_and_analysis?: {
+ *       secret_scanning?: { status?: string },
+ *       secret_scanning_push_protection?: { status?: string },
+ *     } | null,
+ *     allow_squash_merge?: boolean,
+ *     allow_merge_commit?: boolean,
+ *     allow_rebase_merge?: boolean,
+ *     allow_auto_merge?: boolean,
+ *     delete_branch_on_merge?: boolean,
+ *   } | null,
+ *   rulesets?: Array<{ name?: string, enforcement?: string, target?: string, rules?: Array<{ type?: string, parameters?: Record<string, any> }> }>,
+ *   branchProtection?: {
+ *     required_status_checks?: { strict?: boolean, contexts?: string[], checks?: Array<{ context?: string }> } | null,
+ *     required_pull_request_reviews?: { dismiss_stale_reviews?: boolean, require_code_owner_reviews?: boolean, required_approving_review_count?: number } | null,
+ *     required_linear_history?: { enabled?: boolean } | null,
+ *     required_conversation_resolution?: { enabled?: boolean } | null,
+ *   } | null,
+ *   workflowPermissions?: {
+ *     default_workflow_permissions?: string,
+ *     can_approve_pull_request_reviews?: boolean,
+ *   } | null,
+ *   environments?: Array<{ name?: string, protection_rules?: Array<{ type?: string }> }>,
+ *   hasCodeowners?: boolean,
+ *   accessDenied?: boolean,
+ * }} [input]
+ */
+export function evaluateGithubSecurityHygiene(input = {}) {
+  if (input?.accessDenied) {
+    return {
+      ok: false,
+      unavailable: true,
+      healthy: false,
+      summary: 'Admin-only / unavailable',
+      rulesetNames: [],
+      secretScanningStatus: null,
+      hasCiSecretScan: false,
+      defaults: {
+        squashOnly: null,
+        autoMergeDisabled: null,
+        deleteBranchOnMerge: null,
+        readOnlyActionsToken: null,
+        blockPrApprovals: null,
+        strictChecks: null,
+        linearHistory: null,
+        dismissStale: null,
+        threadResolution: null,
+        requireCodeOwnerReview: null,
+      },
+      requiredCheckCount: 0,
+      requiredApprovingReviewCount: null,
+      requiredChecks: [],
+      checks: [],
+      findings: [],
+    };
+  }
+
+  const branchLabel = String(input?.defaultBranch || '').trim() || 'default branch';
+  const rulesets = Array.isArray(input?.rulesets) ? input.rulesets : [];
+  const activeBranchRulesets = rulesets.filter(
+    (rs) =>
+      String(rs?.enforcement || '').toLowerCase() === 'active' &&
+      (!rs?.target || String(rs.target).toLowerCase() === 'branch'),
+  );
+  const rulesetNames = activeBranchRulesets
+    .map((rs) => String(rs?.name || '').trim())
+    .filter(Boolean);
+  const bp = input?.branchProtection && typeof input.branchProtection === 'object' ? input.branchProtection : null;
+  const hasProtection = activeBranchRulesets.length > 0 || Boolean(bp);
+
+  const requiredChecksSet = new Set();
+  let strictChecks = false;
+  let linearHistory = false;
+  let dismissStale = false;
+  let threadResolution = false;
+  let requireCodeOwnerReview = false;
+  let requiredApprovingReviewCount = null;
+
+  for (const rs of activeBranchRulesets) {
+    const rules = Array.isArray(rs?.rules) ? rs.rules : [];
+    for (const rule of rules) {
+      const t = String(rule?.type || '').toLowerCase();
+      const params = rule?.parameters && typeof rule.parameters === 'object' ? rule.parameters : {};
+      if (t === 'required_status_checks') {
+        if (params.strict_required_status_checks_policy === true) strictChecks = true;
+        const arr = Array.isArray(params.required_status_checks) ? params.required_status_checks : [];
+        for (const item of arr) {
+          const ctx = String(item?.context || '').trim();
+          if (ctx) requiredChecksSet.add(ctx);
+        }
+      } else if (t === 'required_linear_history') {
+        linearHistory = true;
+      } else if (t === 'pull_request') {
+        if (params.dismiss_stale_reviews_on_push === true) dismissStale = true;
+        if (params.required_review_thread_resolution === true) threadResolution = true;
+        if (params.require_code_owner_review === true) requireCodeOwnerReview = true;
+        if (typeof params.required_approving_review_count === 'number') {
+          requiredApprovingReviewCount =
+            requiredApprovingReviewCount === null
+              ? params.required_approving_review_count
+              : Math.max(requiredApprovingReviewCount, params.required_approving_review_count);
+        }
+      }
+    }
+  }
+
+  if (bp) {
+    if (bp.required_status_checks) {
+      if (bp.required_status_checks.strict === true) strictChecks = true;
+      for (const ctx of bp.required_status_checks.contexts || []) {
+        const s = String(ctx || '').trim();
+        if (s) requiredChecksSet.add(s);
+      }
+      for (const chk of bp.required_status_checks.checks || []) {
+        const s = String(chk?.context || '').trim();
+        if (s) requiredChecksSet.add(s);
+      }
+    }
+    if (bp.required_linear_history?.enabled === true) linearHistory = true;
+    if (bp.required_pull_request_reviews?.dismiss_stale_reviews === true) dismissStale = true;
+    if (bp.required_pull_request_reviews?.require_code_owner_reviews === true) requireCodeOwnerReview = true;
+    if (typeof bp.required_pull_request_reviews?.required_approving_review_count === 'number') {
+      const cnt = bp.required_pull_request_reviews.required_approving_review_count;
+      requiredApprovingReviewCount =
+        requiredApprovingReviewCount === null ? cnt : Math.max(requiredApprovingReviewCount, cnt);
+    }
+    if (bp.required_conversation_resolution?.enabled === true) threadResolution = true;
+  }
+
+  const requiredChecks = Array.from(requiredChecksSet).sort();
+  const requiredCheckCount = requiredChecks.length;
+  const repo = input?.repo && typeof input.repo === 'object' ? input.repo : null;
+  const wp = input?.workflowPermissions && typeof input.workflowPermissions === 'object' ? input.workflowPermissions : null;
+  const envs = Array.isArray(input?.environments) ? input.environments : [];
+
+  const checks = [];
+  const findings = [];
+
+  checks.push({
+    label: `Branch protection on ${branchLabel}`,
+    ok: hasProtection,
+    detail: hasProtection
+      ? `${activeBranchRulesets.length} active ruleset(s)${bp ? ' + classic protection' : ''}`
+      : 'No active ruleset or branch protection detected.',
+  });
+  if (!hasProtection) {
+    findings.push({
+      severity: 'warning',
+      label: `No branch protection on ${branchLabel}`,
+      detail: 'Enable an active branch ruleset or branch protection rule to guard merges.',
+    });
+  }
+
+  checks.push({
+    label: 'Required status checks',
+    ok: requiredCheckCount > 0,
+    detail:
+      requiredCheckCount > 0
+        ? `${requiredCheckCount} required (${requiredChecks.join(', ')})`
+        : '0 required checks — PRs could merge with failing CI.',
+  });
+  if (requiredCheckCount === 0) {
+    findings.push({
+      severity: 'warning',
+      label: 'Missing required status checks',
+      detail: '0 required checks configured — PRs could merge with failing CI.',
+    });
+  }
+
+  if (hasProtection) {
+    checks.push({
+      label: 'Strict up-to-date branch checks',
+      ok: strictChecks,
+      detail: strictChecks ? 'Enabled' : 'Disabled — stale PR branches may merge without rebasing.',
+    });
+    if (!strictChecks) {
+      findings.push({
+        severity: 'info',
+        label: 'Strict up-to-date check disabled',
+        detail: 'Consider requiring branches to be up to date before merging.',
+      });
+    }
+
+    checks.push({
+      label: 'Linear history / dismiss stale / thread resolution',
+      ok: linearHistory && dismissStale && threadResolution,
+      detail: [
+        linearHistory ? 'linear ✓' : 'linear off',
+        dismissStale ? 'dismiss stale ✓' : 'dismiss stale off',
+        threadResolution ? 'threads ✓' : 'threads off',
+      ].join(' · '),
+    });
+    if (!dismissStale || !threadResolution) {
+      findings.push({
+        severity: 'info',
+        label: 'PR review safeguards incomplete',
+        detail: 'Enable dismiss stale reviews and required conversation resolution on the ruleset.',
+      });
+    }
+  }
+
+  const hasCodeowners = Boolean(input?.hasCodeowners);
+  checks.push({
+    label: 'CODEOWNERS file',
+    ok: hasCodeowners,
+    detail: hasCodeowners
+      ? requireCodeOwnerReview
+        ? 'Present (review required)'
+        : 'Present (enable Code Owner review in ruleset)'
+      : 'Not found in repo.',
+  });
+  if (hasCodeowners && !requireCodeOwnerReview && hasProtection) {
+    findings.push({
+      severity: 'info',
+      label: 'CODEOWNERS review not enforced',
+      detail: 'Enable require_code_owner_review on the active ruleset.',
+    });
+  }
+
+  let secretScanningStatus = null;
+  let hasCiSecretScan = false;
+  let squashOnlyDefault = null;
+  let autoMergeDisabledDefault = null;
+  let deleteOnMergeDefault = null;
+  let readOnlyTokenDefault = null;
+  let blockPrApprovalsDefault = null;
+
+  if (repo) {
+    const sa = repo.security_and_analysis && typeof repo.security_and_analysis === 'object'
+      ? repo.security_and_analysis
+      : null;
+    const isPrivateNoGhas = repo.private === true && !sa;
+    const ssEnabled = sa?.secret_scanning?.status === 'enabled';
+    const ppEnabled = sa?.secret_scanning_push_protection?.status === 'enabled';
+    hasCiSecretScan = requiredChecks.some((ctx) => /\b(gitleaks|secret[\s_-]*(?:scan|leak)|trufflehog)\b/i.test(ctx));
+    secretScanningStatus = isPrivateNoGhas
+      ? 'unavailable'
+      : ssEnabled && ppEnabled
+        ? 'active'
+        : 'disabled';
+    checks.push({
+      label: 'Secret scanning + push guard',
+      ok: secretScanningStatus !== 'disabled',
+      status: secretScanningStatus,
+      detail:
+        secretScanningStatus === 'unavailable'
+          ? hasCiSecretScan
+            ? 'N/A (not available on this plan · covered by CI secret scan)'
+            : 'N/A (not available on this plan)'
+          : secretScanningStatus === 'active'
+            ? 'Active (push protection enabled)'
+            : 'Disabled — enable in GitHub Security settings.',
+    });
+
+    const deleteOnMerge = repo.delete_branch_on_merge === true;
+    const allowedMethods = [
+      repo.allow_squash_merge !== false ? 'squash' : '',
+      repo.allow_merge_commit === true ? 'merge' : '',
+      repo.allow_rebase_merge === true ? 'rebase' : '',
+    ].filter(Boolean);
+    const squashOnly = allowedMethods.length === 1 && allowedMethods[0] === 'squash';
+    squashOnlyDefault = squashOnly;
+    autoMergeDisabledDefault = typeof repo.allow_auto_merge === 'boolean' ? repo.allow_auto_merge === false : null;
+    deleteOnMergeDefault = deleteOnMerge;
+    checks.push({
+      label: 'Merge & branch cleanup defaults',
+      ok: deleteOnMerge && squashOnly,
+      detail: `${allowedMethods.join('/') || 'none'} · auto-delete ${deleteOnMerge ? 'on' : 'off'}`,
+    });
+    if (!deleteOnMerge || !squashOnly) {
+      findings.push({
+        severity: 'info',
+        label: 'Repository merge defaults can be tightened',
+        detail: `Current: ${allowedMethods.join('/') || 'none'}, auto-delete ${deleteOnMerge ? 'on' : 'off'}. Recommended: squash-only + auto-delete.`,
+      });
+    }
+  }
+
+  if (wp) {
+    const defaultPerm = String(wp.default_workflow_permissions || '').toLowerCase();
+    const canApprovePr = wp.can_approve_pull_request_reviews === true;
+    const readOnly = defaultPerm === 'read';
+    readOnlyTokenDefault = readOnly;
+    blockPrApprovalsDefault = !canApprovePr;
+    checks.push({
+      label: 'Actions token defaults',
+      ok: readOnly && !canApprovePr,
+      detail: `permissions: ${defaultPerm || 'unknown'} · PR approvals: ${canApprovePr ? 'allowed' : 'blocked'}`,
+    });
+    if (!readOnly) {
+      findings.push({
+        severity: 'warning',
+        label: 'Actions default token is write-capable',
+        detail: 'Set default_workflow_permissions to "read" in GitHub Actions settings.',
+      });
+    }
+    if (canApprovePr) {
+      findings.push({
+        severity: 'warning',
+        label: 'GitHub Actions can approve pull requests',
+        detail: 'Disable "Allow GitHub Actions to create and approve pull requests" unless explicitly needed.',
+      });
+    }
+  }
+
+  const prodEnvs = envs.filter((e) => /\bprod(?:uction)?\b/i.test(String(e?.name || '')));
+  if (prodEnvs.length > 0) {
+    const unprotectedProd = prodEnvs.filter((e) => {
+      const pr = Array.isArray(e?.protection_rules) ? e.protection_rules : [];
+      return pr.length === 0;
+    });
+    checks.push({
+      label: 'Production environment protection',
+      ok: unprotectedProd.length === 0,
+      detail:
+        unprotectedProd.length === 0
+          ? `${prodEnvs.length} production env(s) protected`
+          : `No protection rules on: ${unprotectedProd.map((e) => String(e?.name || '')).join(', ')}`,
+    });
+    if (unprotectedProd.length > 0) {
+      findings.push({
+        severity: 'info',
+        label: 'Production environment has no protection rules',
+        detail: `Consider adding required reviewers or wait timers on: ${unprotectedProd.map((e) => String(e?.name || '')).join(', ')}.`,
+      });
+    }
+  }
+
+  if (hasProtection && (requiredApprovingReviewCount === 0 || requiredApprovingReviewCount === null)) {
+    findings.push({
+      severity: 'info',
+      label: 'Required approving reviews is 0',
+      detail: 'Recommended: set to 1+ before adding collaborators.',
+    });
+  }
+
+  const hasWarning = findings.some((f) => f.severity === 'warning');
+  const summary = hasWarning
+    ? !hasProtection
+      ? 'Action needed · no branch protection'
+      : requiredCheckCount === 0
+        ? 'Action needed · missing required checks'
+        : `Action needed · ${findings.filter((f) => f.severity === 'warning').length} warning(s)`
+    : `Healthy · ${requiredCheckCount} required check${requiredCheckCount === 1 ? '' : 's'}`;
+
+  return {
+    ok: true,
+    unavailable: false,
+    healthy: !hasWarning,
+    summary,
+    rulesetNames,
+    secretScanningStatus,
+    hasCiSecretScan,
+    requiredApprovingReviewCount,
+    defaults: {
+      squashOnly: squashOnlyDefault,
+      autoMergeDisabled: autoMergeDisabledDefault,
+      deleteBranchOnMerge: deleteOnMergeDefault,
+      readOnlyActionsToken: readOnlyTokenDefault,
+      blockPrApprovals: blockPrApprovalsDefault,
+      strictChecks: hasProtection ? strictChecks : null,
+      linearHistory: hasProtection ? linearHistory : null,
+      dismissStale: hasProtection ? dismissStale : null,
+      threadResolution: hasProtection ? threadResolution : null,
+      requireCodeOwnerReview: hasProtection ? requireCodeOwnerReview : null,
+    },
+    requiredCheckCount,
+    requiredChecks,
+    checks,
+    findings,
+  };
+}
+
+/**
+ * Merges existing ruleset `required_status_checks` into a replacement ruleset payload
+ * so updating a ruleset NEVER accidentally removes checks already enforced on GitHub.
+ *
+ * @param {{ rules?: Array<{ type?: string, parameters?: Record<string, any> }> } | null | undefined} existingRuleset
+ * @param {{ rules?: Array<{ type?: string, parameters?: Record<string, any> }>, [key: string]: any }} nextRuleset
+ */
+export function mergeRulesetRequiredChecks(existingRuleset, nextRuleset) {
+  const existingRules = Array.isArray(existingRuleset?.rules) ? existingRuleset.rules : [];
+  const nextRules = Array.isArray(nextRuleset?.rules) ? nextRuleset.rules.map((r) => ({ ...r })) : [];
+
+  const existingChecksRule = existingRules.find(
+    (r) => String(r?.type || '').toLowerCase() === 'required_status_checks',
+  );
+  const existingContexts = Array.isArray(existingChecksRule?.parameters?.required_status_checks)
+    ? existingChecksRule.parameters.required_status_checks
+        .map((c) => String(c?.context || '').trim())
+        .filter(Boolean)
+    : [];
+
+  if (existingContexts.length === 0) {
+    return { ...nextRuleset, rules: nextRules };
+  }
+
+  const nextIdx = nextRules.findIndex(
+    (r) => String(r?.type || '').toLowerCase() === 'required_status_checks',
+  );
+  if (nextIdx === -1) {
+    nextRules.push({
+      type: 'required_status_checks',
+      parameters: {
+        strict_required_status_checks_policy:
+          existingChecksRule?.parameters?.strict_required_status_checks_policy !== false,
+        do_not_enforce_on_create:
+          existingChecksRule?.parameters?.do_not_enforce_on_create !== false,
+        required_status_checks: existingContexts.map((context) => ({ context })),
+      },
+    });
+    return { ...nextRuleset, rules: nextRules };
+  }
+
+  const nextParams = { ...(nextRules[nextIdx].parameters || {}) };
+  const nextContexts = Array.isArray(nextParams.required_status_checks)
+    ? nextParams.required_status_checks
+        .map((c) => String(c?.context || '').trim())
+        .filter(Boolean)
+    : [];
+  const merged = Array.from(new Set([...existingContexts, ...nextContexts]));
+  nextParams.required_status_checks = merged.map((context) => ({ context }));
+  nextRules[nextIdx] = { ...nextRules[nextIdx], parameters: nextParams };
+  return { ...nextRuleset, rules: nextRules };
 }

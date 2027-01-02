@@ -68,6 +68,8 @@ export interface AgentContextSnapshot {
 }
 
 export interface WorkspaceCloudConfig {
+  provider?: string;
+  authPrincipal?: string;
   gcpAccount: string;
   gcpProjectId: string;
   gcpRegion: string;
