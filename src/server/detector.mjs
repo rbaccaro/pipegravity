@@ -2038,6 +2038,18 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
     workflows: resolvedWorkflows,
     stageUrl: mergedOverrides.stageUrl ?? resolvedCloud.stageUrl ?? inferredStageUrl ?? '',
     prodUrl: mergedOverrides.prodUrl ?? resolvedCloud.prodUrl ?? inferredProdUrl ?? '',
+    stageDefaultUrl:
+      [resolvedCloud.stageUrl, inferredStageUrl].find((u) =>
+        /^https?:\/\/[^/]+\.(?:run\.app|web\.app|firebaseapp\.com|vercel\.app|netlify\.app|pages\.dev|workers\.dev|azurewebsites\.net|ondigitalocean\.app|fly\.dev|onrender\.com|herokuapp\.com|amplifyapp\.com)(?:\/|$)/i.test(
+          String(u || '').trim(),
+        ),
+      ) || '',
+    prodDefaultUrl:
+      [resolvedCloud.prodUrl, inferredProdUrl].find((u) =>
+        /^https?:\/\/[^/]+\.(?:run\.app|web\.app|firebaseapp\.com|vercel\.app|netlify\.app|pages\.dev|workers\.dev|azurewebsites\.net|ondigitalocean\.app|fly\.dev|onrender\.com|herokuapp\.com|amplifyapp\.com)(?:\/|$)/i.test(
+          String(u || '').trim(),
+        ),
+      ) || '',
     cloud: resolvedCloud,
     ecosystem,
     gates: resolvedGates,

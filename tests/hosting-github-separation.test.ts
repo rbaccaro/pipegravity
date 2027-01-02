@@ -20,6 +20,8 @@ describe('Hosting & GitHub separation, auth status, and store round-trip', () =>
       saveProjectState(
         ws,
         {
+          stageDefaultUrl: 'https://acme-stage-abc.us-west1.run.app',
+          prodDefaultUrl: 'https://acme-prod-xyz.us-west1.run.app',
           overrides: {
             stageUrl: 'https://stage.example.com',
             prodUrl: 'https://prod.example.com',
@@ -54,6 +56,8 @@ describe('Hosting & GitHub separation, auth status, and store round-trip', () =>
       );
 
       const loaded = loadProjectState(ws, null, env);
+      expect(loaded.stageDefaultUrl).toBe('https://acme-stage-abc.us-west1.run.app');
+      expect(loaded.prodDefaultUrl).toBe('https://acme-prod-xyz.us-west1.run.app');
       expect(loaded.overrides.cloud.provider).toBe('google-cloud-run');
       expect(loaded.overrides.cloud.authPrincipal).toBe('deploy@acme.iam.gserviceaccount.com');
       expect(loaded.overrides.cloud.linkedDatabases).toEqual(['sql:pg-main/app']);

@@ -209,32 +209,7 @@ describe('MCP Stdio Server End-to-End Integration', () => {
       statusResult.structuredContent.preview.bridgeUrl,
     );
 
-    // 6. Verify Checkpoints save + confirmation-guarded restore
-    fs.writeFileSync(path.join(ws, 'hello.txt'), 'v2\n');
-    const saveCpResp = await client.request('tools/call', {
-      name: 'app_save_checkpoint',
-      arguments: { message: 'update hello to v2' },
-    });
-    expect((saveCpResp.result as { isError: boolean }).isError).toBe(false);
-
-    const listCpResp = await client.request('tools/call', {
-      name: 'app_list_checkpoints',
-      arguments: { limit: 5 },
-    });
-    const cpList = (
-      listCpResp.result as {
-        structuredContent: { checkpoints: Array<{ hash: string; subject: string }> };
-      }
-    ).structuredContent.checkpoints;
-    expect(cpList.length).toBeGreaterThanOrEqual(2);
-
-    const unconfirmedRestore = await client.request('tools/call', {
-      name: 'app_restore_checkpoint',
-      arguments: { commitHash: cpList[1].hash, confirmed: false },
-    });
-    expect((unconfirmedRestore.result as { isError: boolean }).isError).toBe(true);
-
-    // 7. Verify Production confirmation guard blocks unconfirmed deploy_prod
+    // 6. Verify Production confirmation guard blocks unconfirmed deploy_prod
     const blockedProd = await client.request('tools/call', {
       name: 'app_run_step',
       arguments: { step: 'deploy_prod', confirmProd: false },

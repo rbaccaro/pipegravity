@@ -738,11 +738,12 @@ export function resolveWorkspaceRole(input = {}) {
  *   hasPreviousProdRevision?: boolean,
  *   rollbackConfigured?: boolean,
  *   rollbackStatus?: 'idle' | 'running' | 'passed' | 'failed',
+ *   rollbackRun?: { databaseId?: number | string, status?: string, conclusion?: string, headSha?: string, url?: string, activeStepName?: string } | null,
  *   stageCiForDeployedSha?: 'success' | 'failure' | 'pending' | 'missing' | 'unknown',
  *   roleInfo?: { role: 'builder' | 'reviewer' | 'release_owner', roleLabel: string, roleReason: string, canDeploy: boolean, canReview: boolean, canAdminRepo?: boolean, canAccessHosting?: boolean, codeownersMismatch?: boolean, codeownersWarning?: string } | null,
  * }} input
  * @returns {{
- *   activeGlobalRun: { target: 'stage' | 'prod' | 'ci', runId: string, url: string, label: string, activeStepName: string } | null,
+ *   activeGlobalRun: { target: 'stage' | 'prod' | 'rollback' | 'ci', runId: string, url: string, label: string, activeStepName: string } | null,
  *   role?: 'builder' | 'reviewer' | 'release_owner',
  *   roleLabel?: string,
  *   roleReason?: string,
@@ -771,7 +772,8 @@ export function computeReleasePipelineState(input = {}) {
 
   const stageActive = isActiveRemoteRun(input.stageRun);
   const prodActive = isActiveRemoteRun(input.prodRun);
-  const anyDeployActive = stageActive || prodActive;
+  const rollbackActive = isActiveRemoteRun(input.rollbackRun) || input.rollbackStatus === 'running';
+  const anyDeployActive = stageActive || prodActive || rollbackActive;
   const ciStatus = String(input.targetCi?.status || 'idle').toLowerCase();
   const ciActive =
     ciStatus === 'starting' ||
@@ -782,32 +784,40 @@ export function computeReleasePipelineState(input = {}) {
   const ciFailed = ciStatus === 'failure' || ciStatus === 'cancelled' || ciStatus === 'timed_out';
   const ciUnknown = ciStatus === 'unknown';
 
-  /** @type {{ target: 'stage' | 'prod' | 'ci', runId: string, url: string, label: string, activeStepName: string } | null} */
-  const activeGlobalRun = prodActive
+  /** @type {{ target: 'stage' | 'prod' | 'rollback' | 'ci', runId: string, url: string, label: string, activeStepName: string } | null} */
+  const activeGlobalRun = rollbackActive
     ? {
-        target: 'prod',
-        runId: String(input.prodRun?.databaseId || ''),
-        url: String(input.prodRun?.url || ''),
-        label: 'Production deploy',
-        activeStepName: String(input.prodRun?.activeStepName || ''),
+        target: 'rollback',
+        runId: String(input.rollbackRun?.databaseId || ''),
+        url: String(input.rollbackRun?.url || ''),
+        label: 'Production rollback',
+        activeStepName: String(input.rollbackRun?.activeStepName || ''),
       }
-    : stageActive
+    : prodActive
       ? {
-          target: 'stage',
-          runId: String(input.stageRun?.databaseId || ''),
-          url: String(input.stageRun?.url || ''),
-          label: 'Stage deploy',
-          activeStepName: String(input.stageRun?.activeStepName || ''),
+          target: 'prod',
+          runId: String(input.prodRun?.databaseId || ''),
+          url: String(input.prodRun?.url || ''),
+          label: 'Production deploy',
+          activeStepName: String(input.prodRun?.activeStepName || ''),
         }
-      : ciActive
+      : stageActive
         ? {
-            target: 'ci',
-            runId: '',
-            url: String(input.targetCi?.url || ''),
-            label: `${baseBranch} CI`,
-            activeStepName: `${input.targetCi?.passed || 0}/${input.targetCi?.total || 0} checks`,
+            target: 'stage',
+            runId: String(input.stageRun?.databaseId || ''),
+            url: String(input.stageRun?.url || ''),
+            label: 'Stage deploy',
+            activeStepName: String(input.stageRun?.activeStepName || ''),
           }
-        : null;
+        : ciActive
+          ? {
+              target: 'ci',
+              runId: '',
+              url: String(input.targetCi?.url || ''),
+              label: `${baseBranch} CI`,
+              activeStepName: `${input.targetCi?.passed || 0}/${input.targetCi?.total || 0} checks`,
+            }
+          : null;
 
   // 1. Live Preview & Local Checks
   /** @type {ReleaseStepState} */
@@ -1116,6 +1126,19 @@ export function computeReleasePipelineState(input = {}) {
         targetSha,
       };
     }
+    if (rollbackActive) {
+      return {
+        id: 'deploy_stage',
+        label: 'Deploy to Staging',
+        status: 'waiting',
+        badge: 'Waiting',
+        enabled: false,
+        primaryCta: 'Deploy',
+        reason: formatWaitingForRunReason('Production rollback', input.rollbackRun),
+        runUrl: String(input.rollbackRun?.url || ''),
+        targetSha,
+      };
+    }
     if (prodActive) {
       return {
         id: 'deploy_stage',
@@ -1218,10 +1241,10 @@ export function computeReleasePipelineState(input = {}) {
       enabled: true,
       primaryCta: 'Deploy to Staging',
       reason: stageBare && targetBare
-        ? `Staging is behind ${baseBranch} · ${stageBare} → ${targetBare}`
+        ? `Stage behind ${baseBranch} · ${stageBare} → ${targetBare}`
         : targetBare
           ? `Ready to deploy ${baseBranch} · ${targetBare}`
-          : 'Ready to deploy to Staging.',
+          : 'Ready to deploy to Stage.',
       targetSha,
     };
   })();
@@ -1387,6 +1410,19 @@ export function computeReleasePipelineState(input = {}) {
         reason: roleDeployLockReason,
       };
     }
+    if (rollbackActive) {
+      return {
+        id: 'deploy_prod',
+        label: 'Promote to Production',
+        status: 'waiting',
+        badge: 'Waiting',
+        enabled: false,
+        primaryCta: 'Promote',
+        requiresConfirm: true,
+        reason: formatWaitingForRunReason('Production rollback', input.rollbackRun),
+        runUrl: String(input.rollbackRun?.url || ''),
+      };
+    }
     if (prodActive) {
       return {
         id: 'deploy_prod',
@@ -1454,16 +1490,36 @@ export function computeReleasePipelineState(input = {}) {
       };
     }
     if (input.hasLiveCloudServices && !hasBothLiveDigests) {
+      const ghStageShort = shortSha(effectiveStageSha);
+      const ghProdShort = shortSha(effectiveProdSha);
+      if (ghStageShort && ghProdShort && !revisionsMatch({ sha: effectiveProdSha }, { sha: effectiveStageSha })) {
+        return {
+          id: 'deploy_prod',
+          label: 'Promote to Production',
+          status: 'idle',
+          badge: 'Update available',
+          enabled: true,
+          primaryCta: 'Promote to Prod',
+          requiresConfirm: true,
+          reason: `Prod behind Stage · ${ghProdShort} → ${ghStageShort}${promoteStaleMainNote}`,
+          targetSha: effectiveStageSha,
+          imageDigest: effectiveStageDigest,
+        };
+      }
+      const unverifiedReason =
+        ghStageShort && ghProdShort
+          ? `GitHub runs match (${ghStageShort}), but live Cloud Run image digests could not be verified (retry or re-authenticate gcloud).`
+          : 'Unknown / Stale check — could not verify live Cloud Run image digests for both Stage and Prod (retry or re-authenticate gcloud).';
       return {
         id: 'deploy_prod',
         label: 'Promote to Production',
         status: 'blocked',
-        badge: 'Unknown',
+        badge: 'Unverified',
         enabled: false,
         primaryCta: 'Promote',
         secondaryCta: 'Retry',
         requiresConfirm: true,
-        reason: 'Unknown / Stale check — could not verify live Cloud Run image digests for both Stage and Prod (retry or re-authenticate gcloud).',
+        reason: unverifiedReason,
       };
     }
     if (!stageIsHealthy && (effectiveStageSha || effectiveStageDigest)) {
@@ -1514,7 +1570,7 @@ export function computeReleasePipelineState(input = {}) {
         enabled: true,
         primaryCta: 'Promote to Prod',
         requiresConfirm: true,
-        reason: `Production is behind Staging · ${prodBare} → ${stageBare}${promoteStaleMainNote}`,
+        reason: `Prod behind Stage · ${prodBare} → ${stageBare}${promoteStaleMainNote}`,
         targetSha: effectiveStageSha,
         imageDigest: effectiveStageDigest,
       };
@@ -1542,10 +1598,10 @@ export function computeReleasePipelineState(input = {}) {
       primaryCta: 'Promote to Prod',
       requiresConfirm: true,
       reason: prodBare && stageBare
-        ? `Production is behind Staging · ${prodBare} → ${stageBare}${promoteStaleMainNote}`
+        ? `Prod behind Stage · ${prodBare} → ${stageBare}${promoteStaleMainNote}`
         : stageBare
-          ? `Ready to promote Staging · ${stageBare}${promoteStaleMainNote}`
-          : 'Ready to promote Staging to Production.',
+          ? `Ready to promote Stage · ${stageBare}${promoteStaleMainNote}`
+          : 'Ready to promote Stage to Prod.',
       targetSha: effectiveStageSha,
       imageDigest: effectiveStageDigest,
     };
@@ -1581,7 +1637,7 @@ export function computeReleasePipelineState(input = {}) {
       };
     }
     // Emergency rollback must NEVER lock on CI or Staging runs — only guard when a rollback itself is running.
-    if (input.rollbackStatus === 'running') {
+    if (rollbackActive) {
       return {
         id: 'rollback_prod',
         label: 'Rollback Production',
@@ -1590,7 +1646,9 @@ export function computeReleasePipelineState(input = {}) {
         enabled: false,
         primaryCta: 'Rolling back…',
         requiresConfirm: true,
-        reason: 'Rolling back Production to previous revision…',
+        reason: formatWaitingForRunReason('Production rollback', input.rollbackRun),
+        runId: String(input.rollbackRun?.databaseId || ''),
+        runUrl: String(input.rollbackRun?.url || ''),
       };
     }
     if (!input.hasPreviousProdRevision) {
@@ -1613,7 +1671,7 @@ export function computeReleasePipelineState(input = {}) {
       enabled: true,
       primaryCta: 'Rollback',
       requiresConfirm: true,
-      reason: 'Roll back Production to the previous live revision (2-step confirm).',
+      reason: 'Run Rollback Production from GitHub Actions to restore the previous live revision.',
     };
   })();
 

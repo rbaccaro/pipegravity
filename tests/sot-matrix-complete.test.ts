@@ -83,7 +83,7 @@ describe('Single-SOT release state machine matrix', () => {
     expect(stageBehind.steps.deploy_stage.enabled).toBe(true);
     expect(stageBehind.steps.deploy_stage.badge).toBe('Update available');
     expect(stageBehind.steps.deploy_stage.primaryCta).toBe('Deploy to Staging');
-    expect(stageBehind.steps.deploy_stage.reason).toBe('Staging is behind main · 1111111 → 2222222');
+    expect(stageBehind.steps.deploy_stage.reason).toBe('Stage behind main · 1111111 → 2222222');
 
     // 5. stage_synced_prod_behind
     const stageSyncedProdBehind = computeReleasePipelineState({
@@ -106,7 +106,7 @@ describe('Single-SOT release state machine matrix', () => {
     expect(stageSyncedProdBehind.steps.deploy_prod.enabled).toBe(true);
     expect(stageSyncedProdBehind.steps.deploy_prod.badge).toBe('Update available');
     expect(stageSyncedProdBehind.steps.deploy_prod.primaryCta).toBe('Promote to Prod');
-    expect(stageSyncedProdBehind.steps.deploy_prod.reason).toBe('Production is behind Staging · bbbb8888 → bbbb8888'.replace('bbbb8888 →', 'aaaa1111 →'));
+    expect(stageSyncedProdBehind.steps.deploy_prod.reason).toBe('Prod behind Stage · bbbb8888 → bbbb8888'.replace('bbbb8888 →', 'aaaa1111 →'));
 
     // 6. all_synced
     const allSynced = computeReleasePipelineState({
@@ -161,7 +161,7 @@ describe('Single-SOT release state machine matrix', () => {
       hasLiveCloudServices: true,
       prodHealthy: true,
     });
-    expect(unknown.steps.deploy_prod.badge).toBe('Unknown');
+    expect(unknown.steps.deploy_prod.badge).toBe('Unverified');
     expect(unknown.steps.deploy_prod.status).toBe('blocked');
     expect(unknown.steps.deploy_prod.enabled).toBe(false);
   });
@@ -239,13 +239,13 @@ describe('Single-SOT release state machine matrix', () => {
 
     expect(state.steps.deploy_stage.enabled).toBe(true);
     expect(state.steps.deploy_stage.badge).toBe('Update available');
-    expect(state.steps.deploy_stage.reason).toBe('Staging is behind main · c9a09da → b730550');
+    expect(state.steps.deploy_stage.reason).toBe('Stage behind main · c9a09da → b730550');
 
     expect(state.steps.deploy_prod.enabled).toBe(true);
     expect(state.steps.deploy_prod.badge).toBe('Update available');
     expect(state.steps.deploy_prod.requiresConfirm).toBe(true);
     expect(state.steps.deploy_prod.reason).toBe(
-      'Production is behind Staging · 8f6ccaea → 46a83228 · promotes verified Staging (c9a09da), not newer main (b730550)',
+      'Prod behind Stage · 8f6ccaea → 46a83228 · promotes verified Staging (c9a09da), not newer main (b730550)',
     );
     expect(state.steps.deploy_prod.imageDigest).toBe(STAGE_DIGEST);
 
