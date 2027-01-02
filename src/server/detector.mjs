@@ -969,6 +969,14 @@ function inferUrlFromScripts(scripts, pattern) {
   return '';
 }
 
+export function isProviderDefaultUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return false;
+  return /^https?:\/\/[^/]+\.(?:run\.app|web\.app|firebaseapp\.com|vercel\.app|netlify\.app|pages\.dev|workers\.dev|azurewebsites\.net|ondigitalocean\.app|fly\.dev|onrender\.com|herokuapp\.com|amplifyapp\.com)(?:\/|$)/i.test(
+    clean,
+  );
+}
+
 export function readProjectConfigFile(workspaceDir) {
   const cfgPath = path.join(workspaceDir, CONFIG_FILENAME);
   try {
@@ -2043,17 +2051,9 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
     stageUrl: mergedOverrides.stageUrl ?? resolvedCloud.stageUrl ?? inferredStageUrl ?? '',
     prodUrl: mergedOverrides.prodUrl ?? resolvedCloud.prodUrl ?? inferredProdUrl ?? '',
     stageDefaultUrl:
-      [resolvedCloud.stageUrl, inferredStageUrl].find((u) =>
-        /^https?:\/\/[^/]+\.(?:run\.app|web\.app|firebaseapp\.com|vercel\.app|netlify\.app|pages\.dev|workers\.dev|azurewebsites\.net|ondigitalocean\.app|fly\.dev|onrender\.com|herokuapp\.com|amplifyapp\.com)(?:\/|$)/i.test(
-          String(u || '').trim(),
-        ),
-      ) || '',
+      [resolvedCloud.stageUrl, inferredStageUrl].find((u) => isProviderDefaultUrl(u)) || '',
     prodDefaultUrl:
-      [resolvedCloud.prodUrl, inferredProdUrl].find((u) =>
-        /^https?:\/\/[^/]+\.(?:run\.app|web\.app|firebaseapp\.com|vercel\.app|netlify\.app|pages\.dev|workers\.dev|azurewebsites\.net|ondigitalocean\.app|fly\.dev|onrender\.com|herokuapp\.com|amplifyapp\.com)(?:\/|$)/i.test(
-          String(u || '').trim(),
-        ),
-      ) || '',
+      [resolvedCloud.prodUrl, inferredProdUrl].find((u) => isProviderDefaultUrl(u)) || '',
     cloud: resolvedCloud,
     ecosystem,
     gates: resolvedGates,

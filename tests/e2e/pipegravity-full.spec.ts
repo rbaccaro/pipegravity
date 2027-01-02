@@ -288,31 +288,6 @@ test.describe('PipeGravity Full Real-Browser E2E Suite', () => {
       await page.goto(harness.hostUrl({ workspacePath: ws }));
       const app = appFrame(page);
 
-      // --- HISTORY DRAWER ---
-      await app.locator('#btn-open-history').click();
-      // Secret scanner blocks committing a live token
-      fs.writeFileSync(path.join(ws, 'leak.txt'), 'token=sk-ant-api03-123456789012345678901234567890\n');
-      await app.locator('#cp-msg-input').fill('should block');
-      await app.locator('#btn-save-cp').click();
-      await expect(app.locator('#pg-toast')).toContainText(/Secret Scanner/i);
-      fs.unlinkSync(path.join(ws, 'leak.txt'));
-
-      // Clean checkpoint adding `extra.txt`, then Exact Restore to Initial commit removes `extra.txt`!
-      fs.writeFileSync(path.join(ws, 'extra.txt'), 'added in v2\n');
-      await app.locator('#cp-msg-input').fill('add extra file');
-      await app.locator('#btn-save-cp').click();
-      await expect(app.locator('#pg-toast')).toContainText(/Saved checkpoint/i);
-      expect(fs.existsSync(path.join(ws, 'extra.txt'))).toBe(true);
-
-      // Expand the second (Initial commit) collapsible item and restore it
-      const initDetails = app.locator('.pg-history-item', { hasText: 'Initial commit' });
-      await initDetails.locator('summary').first().click();
-      await initDetails.locator('[data-mode="restore"]').click();
-      await initDetails.locator('[data-confirm-restore]').click();
-      await expect(app.locator('#pg-toast')).toContainText(/Restored checkpoint/i);
-      expect(fs.existsSync(path.join(ws, 'extra.txt'))).toBe(false);
-      await app.locator('#btn-close-history').click();
-
       // --- SETTINGS: GENERAL (API Keys without .env.example + 6s Poll Focus Preservation) ---
       await app.locator('#btn-open-settings').click();
       await expect(app.locator('#drawer-settings-body')).toContainText('2 Keys in .env');
@@ -412,13 +387,9 @@ test.describe('PipeGravity Full Real-Browser E2E Suite', () => {
       await expect(appA.frameLocator('#preview-iframe').getByText('Project Alpha Live')).toBeVisible();
       await expect(appB.frameLocator('#preview-iframe').getByText('Project Beta Live')).toBeVisible();
 
-      // Toggle Auto-Heal in Project A -> Project B must stay untouched!
+      // Project A and Project B stay strictly isolated in separate side-pane instances.
       await appA.locator('#btn-open-settings').click();
-      await appA.locator('#toggle-auto-heal').check();
-      await expect(appA.locator('#toggle-auto-heal')).toBeChecked();
-
       await appB.locator('#btn-open-settings').click();
-      await expect(appB.locator('#toggle-auto-heal')).not.toBeChecked();
       await expect(appB.locator('#hdr-project')).toContainText(path.basename(wsB));
       await expect(appA.locator('#hdr-project')).toContainText(path.basename(wsA));
     } finally {

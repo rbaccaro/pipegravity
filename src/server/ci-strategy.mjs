@@ -715,8 +715,28 @@ function detectHostingProviderMeta(workflows, varValues) {
   let providerLabel = 'Custom / Unknown';
   let projectId = get('GCP_PROJECT_ID', 'FIREBASE_PROJECT_ID', 'CLOUDFLARE_ACCOUNT_ID', 'AWS_ACCOUNT_ID', 'AZURE_SUBSCRIPTION_ID', 'VERCEL_ORG_ID');
   let region = get('GCP_REGION', 'AWS_REGION', 'AZURE_LOCATION', 'FLY_REGION');
-  let stageDatabase = get('STAGE_PGDATABASE', 'STAGING_DATABASE', 'STAGE_DB');
-  let prodDatabase = get('PROD_PGDATABASE', 'PRODUCTION_DATABASE', 'PROD_DB');
+  let stageDatabase = get(
+    'STAGE_PGDATABASE',
+    'STAGING_PGDATABASE',
+    'STAGE_DATABASE',
+    'STAGING_DATABASE',
+    'STAGE_DB_NAME',
+    'STAGING_DB_NAME',
+    'STAGE_MYSQL_DATABASE',
+    'STAGING_MYSQL_DATABASE',
+    'STAGE_DB',
+  );
+  let prodDatabase = get(
+    'PROD_PGDATABASE',
+    'PRODUCTION_PGDATABASE',
+    'PROD_DATABASE',
+    'PRODUCTION_DATABASE',
+    'PROD_DB_NAME',
+    'PRODUCTION_DB_NAME',
+    'PROD_MYSQL_DATABASE',
+    'PRODUCTION_MYSQL_DATABASE',
+    'PROD_DB',
+  );
   let database = prodDatabase || stageDatabase || get('CLOUD_SQL_INSTANCE', 'DATABASE_NAME');
   let authPrincipal = get('GCP_DEPLOY_SA', 'AWS_ROLE_ARN', 'AZURE_CLIENT_ID', 'GCP_WIF_PROVIDER');
   let consoleUrl = '';
@@ -986,6 +1006,8 @@ export function inspectGithubHostingReadiness(input = {}) {
     value: String(ghVariableValues[name] ?? ''),
   }));
 
+  const consistencyNotes = auditWorkflowConsistency(workflows);
+
   return {
     ready: gaps.length === 0 && workflows.length > 0,
     ...meta,
@@ -995,6 +1017,7 @@ export function inspectGithubHostingReadiness(input = {}) {
     usesLegacyKeys,
     ciWorkflows,
     hostingWorkflows,
+    consistencyNotes,
     configuredVars,
     configuredVarEntries,
     configuredSecrets: Array.from(ghSecrets).sort(),
@@ -1507,4 +1530,117 @@ export function mergeRulesetRequiredChecks(existingRuleset, nextRuleset) {
   nextParams.required_status_checks = merged.map((context) => ({ context }));
   nextRules[nextIdx] = { ...nextRules[nextIdx], parameters: nextParams };
   return { ...nextRuleset, rules: nextRules };
+}
+
+/**
+ * Pure, project-agnostic audit of hosting/deployment workflow consistency.
+ * Works on both new and existing/legacy repos:
+ * - Never assumes specific filenames, repo names, or env key names.
+ * - Returns `[]` cleanly for CI-only or empty repos (no false warnings).
+ * - Checks:
+ *   1. Missing `concurrency:` guard on deploy/rollback workflows.
+ *   2. Unsafe `cancel-in-progress: true` on deploy/rollback workflows.
+ *   3. Staging <-> Production asymmetry where one reads `${{ vars.* }}`
+ *      and the paired key is hardcoded as a YAML literal.
+ *
+ * @param {Array<{ file: string, content: string }>} [workflows]
+ * @returns {Array<{ id: string, severity: 'warn' | 'info', file: string, label: string, detail: string }>}
+ */
+export function auditWorkflowConsistency(workflows = []) {
+  /** @type {Array<{ id: string, severity: 'warn' | 'info', file: string, label: string, detail: string }>} */
+  const notes = [];
+  const list = Array.isArray(workflows) ? workflows : [];
+
+  /** @type {Array<{ file: string, content: string, subrole: string }>} */
+  const stageWfs = [];
+  /** @type {Array<{ file: string, content: string, subrole: string }>} */
+  const prodWfs = [];
+
+  for (const wf of list) {
+    const file = String(wf?.file || '').trim();
+    const content = String(wf?.content || '');
+    if (!file || !content) continue;
+    const info = classifyWorkflowRole(wf);
+    if (info.role !== 'hosting') continue;
+
+    if (!/^\s*concurrency\s*:/m.test(content)) {
+      notes.push({
+        id: 'missing-concurrency',
+        severity: 'warn',
+        file,
+        label: 'Missing concurrency guard',
+        detail: `${file} has no concurrency block — overlapping runs could collide.`,
+      });
+    } else if (/^\s*cancel-in-progress\s*:\s*true\b/im.test(content)) {
+      notes.push({
+        id: 'unsafe-cancel-in-progress',
+        severity: 'warn',
+        file,
+        label: 'Deploys can cancel mid-flight',
+        detail: `${file} sets cancel-in-progress: true — prefer false so active deploys/migrations finish safely.`,
+      });
+    }
+    if (!/^\s*timeout-minutes\s*:/m.test(content)) {
+      notes.push({
+        id: 'missing-timeout',
+        severity: 'info',
+        file,
+        label: 'No job timeout configured',
+        detail: `${file} omits timeout-minutes — add one so a stuck deploy cannot hang for 6 hours.`,
+      });
+    }
+
+    if (info.subrole === 'stage') stageWfs.push({ file, content, subrole: info.subrole });
+    if (info.subrole === 'prod') prodWfs.push({ file, content, subrole: info.subrole });
+  }
+
+  /**
+   * Extract `env:` key source (`'vars'` vs `'literal'`) keyed by normalized suffix
+   * (stripping `STAGE_`/`STAGING_`/`PROD_`/`PRODUCTION_` prefix).
+   * @param {Array<{ file: string, content: string }>} wfs
+   * @param {RegExp} prefixRe
+   */
+  const extractEnvSources = (wfs, prefixRe) => {
+    /** @type {Map<string, { key: string, source: 'vars' | 'literal', file: string }>} */
+    const map = new Map();
+    for (const wf of wfs) {
+      const lines = wf.content.split(/\r?\n/);
+      for (const line of lines) {
+        const m = line.match(/^\s*([A-Z][A-Z0-9_]{2,})\s*:\s*(.+?)\s*$/);
+        if (!m) continue;
+        const key = m[1];
+        const val = m[2];
+        if (!prefixRe.test(key)) continue;
+        const suffix = key.replace(prefixRe, '');
+        if (!suffix) continue;
+        if (/\$\{\{\s*secrets\./i.test(val)) continue;
+        const isVars = /\$\{\{\s*vars\./i.test(val);
+        const isLiteral = !val.includes('${{') && !val.startsWith('$') && !/^[|>]/.test(val);
+        if (isVars || isLiteral) {
+          map.set(suffix, { key, source: isVars ? 'vars' : 'literal', file: wf.file });
+        }
+      }
+    }
+    return map;
+  };
+
+  if (stageWfs.length > 0 && prodWfs.length > 0) {
+    const stageMap = extractEnvSources(stageWfs, /^(?:STAGING|STAGE)_/);
+    const prodMap = extractEnvSources(prodWfs, /^(?:PRODUCTION|PROD)_/);
+    for (const [suffix, stg] of stageMap.entries()) {
+      const prd = prodMap.get(suffix);
+      if (!prd || stg.source === prd.source) continue;
+      const lit = stg.source === 'literal' ? stg : prd;
+      const varsSide = stg.source === 'vars' ? stg : prd;
+      notes.push({
+        id: 'env-var-asymmetry',
+        severity: 'info',
+        file: lit.file,
+        label: 'Config drift between Staging & Prod',
+        detail: `${lit.key} is hardcoded in ${lit.file}, while ${varsSide.key} reads from GitHub Variables in ${varsSide.file}.`,
+      });
+    }
+  }
+
+  return notes;
 }
