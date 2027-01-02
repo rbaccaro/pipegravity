@@ -69,9 +69,9 @@ PipeGravity (`pipegravity_pipegravity`) embeds a streamlined visual **`Preview`*
 
 Whenever helping a user install PipeGravity for a team project, initialize Git, sign into GitHub (`gh`), clone/fork an existing repository, manage branches, sync with upstream, or open a Pull Request, read [references/git-collaboration-guide.md](references/git-collaboration-guide.md).
 
-## 5. Autonomous Self-Heal, Local Customization & Agnostic Upstream PRs
+## 5. Issue Reporting, Local Customization & Agnostic Upstream PRs
 
-Whenever triggered by PipeGravity's background Auto-Heal, **Evolve My Version**, or **Propose Agnostic Source PR** (`rbaccaro/pipegravity`), read [references/self-heal-and-upstream.md](references/self-heal-and-upstream.md) and strictly keep all PipeGravity source improvements **100% project-agnostic, additive, and non-restrictive**.
+Whenever triggered by PipeGravity's redacted GitHub issue drafting, **Evolve My Version**, or **Propose Agnostic Source PR** (`rbaccaro/pipegravity`), read [references/self-heal-and-upstream.md](references/self-heal-and-upstream.md) and strictly keep all PipeGravity source improvements **100% project-agnostic, additive, and non-restrictive**.
 
 ## 6. SOT & Reuse Rules (When Editing PipeGravity)
 
