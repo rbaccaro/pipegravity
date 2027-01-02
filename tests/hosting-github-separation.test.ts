@@ -291,11 +291,13 @@ describe('Hosting & GitHub separation, auth status, and store round-trip', () =>
     expect(hostSlice).toContain("wfCheckRow('Promote to Production'");
     expect(hostSlice).toContain("wfCheckRow('Rollback Production'");
     expect(hostSlice).toContain('Cloud Console ↗');
-    expect(hostSlice).toContain('btn-hosting-edit-toggle');
+    expect(hostSlice).toContain('data-hosting-edit-form="1"');
+    expect(hostSlice).toContain('btn-hosting-edit-save');
     expect(hostSlice).toContain('btn-hosting-disconnect-req');
     expect(hostSlice).toContain('btn-hosting-reconnect');
-    // Minimal top card for everyone + role-gated collapsed Admin sections (fail-closed)
-    expect(hostSlice).toContain('data-hosting-live-environments="1"');
+    // Duplicate Live Environments card removed (live links live in the Publish popover for everyone);
+    // role-gated collapsed Admin sections remain fail-closed.
+    expect(hostSlice).not.toContain('data-hosting-live-environments="1"');
     expect(hostSlice).toContain('const hostingAgnosticCardHtml = isRepoAdmin');
     expect(hostSlice).toContain('data-hosting-details="overview"');
     expect(hostSlice).toContain('data-hosting-details="workflows"');

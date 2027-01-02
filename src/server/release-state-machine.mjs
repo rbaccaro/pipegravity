@@ -1821,3 +1821,188 @@ function deriveNextActionFromSteps(steps) {
     blocked: false,
   };
 }
+
+/**
+ * Plain-English working-branch mental model shown to the left of `baseBranch`
+ * when the user is on a separate branch (or has local edits / conflicts).
+ *
+ * @param {{
+ *   isRepo?: boolean,
+ *   branch?: string,
+ *   baseBranch?: string,
+ *   dirtyCount?: number,
+ *   aheadCount?: number,
+ *   behindCount?: number,
+ *   baseBehindCount?: number,
+ *   hasOpenPr?: boolean,
+ *   prNumber?: number | null,
+ *   prMergeable?: boolean | null,
+ *   prStepStatus?: string,
+ *   canReview?: boolean,
+ *   canDeploy?: boolean,
+ * }} [input]
+ * @returns {{
+ *   onFeatureBranch: boolean,
+ *   branch: string,
+ *   baseBranch: string,
+ *   behindBase: number,
+ *   hasConflict: boolean,
+ *   hasLocalEdits: boolean,
+ *   chipLabel: string,
+ *   chipMeta: string,
+ *   chipState: 'ok' | 'drift' | 'error',
+ *   subtitle: string,
+ * }}
+ */
+export function resolveBranchMentalModel(input = {}) {
+  const isRepo = Boolean(input?.isRepo);
+  const branch = String(input?.branch || '').trim();
+  const baseBranch = String(input?.baseBranch || 'main').trim() || 'main';
+  const dirtyCount = Number(input?.dirtyCount) || 0;
+  const aheadCount = Number(input?.aheadCount) || 0;
+  const behindBase = Math.max(Number(input?.behindCount) || 0, Number(input?.baseBehindCount) || 0);
+  const hasOpenPr = Boolean(input?.hasOpenPr);
+  const prNumber = input?.prNumber ? `#${input.prNumber}` : 'PR';
+  const hasConflict = input?.prMergeable === false || input?.prStepStatus === 'blocked';
+  const hasLocalEdits = isRepo && (dirtyCount > 0 || aheadCount > 0);
+  const onFeatureBranch = Boolean(isRepo && branch && branch !== baseBranch);
+
+  let chipMeta = '';
+  /** @type {'ok' | 'drift' | 'error'} */
+  let chipState = 'ok';
+  let subtitle = '';
+
+  if (hasConflict) {
+    chipMeta = 'conflict';
+    chipState = 'error';
+    subtitle = `${prNumber} conflicts with ${baseBranch} — resolve before merge`;
+  } else if (onFeatureBranch && behindBase > 0) {
+    chipMeta = `behind ${behindBase}`;
+    chipState = 'drift';
+    subtitle = `${baseBranch} moved ahead by ${behindBase} commit${behindBase === 1 ? '' : 's'} — update ${branch} before merging`;
+  } else if (!onFeatureBranch && hasLocalEdits) {
+    const editLabel = dirtyCount > 0 ? `${dirtyCount} edit${dirtyCount === 1 ? '' : 's'}` : `${aheadCount} ahead`;
+    chipMeta = editLabel;
+    chipState = 'drift';
+    subtitle = `You're on ${baseBranch} (${editLabel}) — changes will go to a new branch & PR`;
+  } else if (onFeatureBranch && hasLocalEdits) {
+    const editLabel = dirtyCount > 0 ? `${dirtyCount} edit${dirtyCount === 1 ? '' : 's'}` : `${aheadCount} unpushed`;
+    chipMeta = editLabel;
+    chipState = 'drift';
+    subtitle = `Working on ${branch} · ${editLabel} not in ${baseBranch} yet`;
+  } else if (onFeatureBranch && hasOpenPr) {
+    chipMeta = `${prNumber} open`;
+    chipState = 'ok';
+    subtitle = `${prNumber} open for ${branch} → ${baseBranch}`;
+  } else if (onFeatureBranch) {
+    chipMeta = '';
+    chipState = 'ok';
+    subtitle = `Working on ${branch} · synced with ${baseBranch}`;
+  }
+
+  return {
+    onFeatureBranch,
+    branch,
+    baseBranch,
+    behindBase,
+    hasConflict,
+    hasLocalEdits,
+    chipLabel: onFeatureBranch ? `You: ${branch}` : '',
+    chipMeta,
+    chipState,
+    subtitle,
+  };
+}
+
+/**
+ * Role-aware single-source-of-truth label & dot for both the top-right
+ * Publish button and the popover header title.
+ *
+ * Builders (branch-only) never see `Deploy Stage` / `Promote Prod` / `Merge PR`.
+ * Reviewers see `Ready to merge` when an open PR is green, but not deploy labels.
+ * Release Owners see the full pipeline through Production.
+ *
+ * @param {{
+ *   mode?: string,
+ *   fallbackLabel?: string,
+ *   role?: 'builder' | 'reviewer' | 'release_owner' | string,
+ *   canReview?: boolean,
+ *   canDeploy?: boolean,
+ *   rollbackRunning?: boolean,
+ *   deployRunning?: boolean,
+ *   hasPreviewError?: boolean,
+ *   lastRunFailed?: boolean,
+ *   anyRemoteDeployFailed?: boolean,
+ *   hasConflict?: boolean,
+ *   onFeatureBranch?: boolean,
+ *   behindBase?: number,
+ *   hasLocalEdits?: boolean,
+ *   hasOpenPr?: boolean,
+ *   prPending?: number,
+ *   prChecksGreen?: boolean,
+ *   stageBehind?: boolean,
+ *   prodBehind?: boolean,
+ *   needsRepublish?: boolean,
+ *   hasAnyLink?: boolean,
+ * }} [input]
+ * @returns {{
+ *   label: string,
+ *   dotClass: 'error' | 'warn' | 'live' | '',
+ * }}
+ */
+export function resolveRoleAwareCtaLabel(input = {}) {
+  const mode = String(input?.mode || 'full');
+  const fallbackLabel = String(input?.fallbackLabel || 'Publish');
+  const role = String(input?.role || '').trim();
+  const canDeploy = typeof input?.canDeploy === 'boolean' ? input.canDeploy : role === 'release_owner' || role === '';
+  const canReview = typeof input?.canReview === 'boolean' ? input.canReview : role === 'reviewer' || canDeploy;
+
+  if (mode === 'none') {
+    return {
+      label: fallbackLabel,
+      dotClass: input?.hasAnyLink ? 'live' : '',
+    };
+  }
+  if (canDeploy && input?.rollbackRunning) {
+    return { label: 'Rolling back…', dotClass: 'warn' };
+  }
+  if (canDeploy && input?.deployRunning) {
+    return { label: 'Deploying…', dotClass: 'warn' };
+  }
+  if (input?.hasPreviewError || input?.lastRunFailed || (canDeploy && input?.anyRemoteDeployFailed)) {
+    return { label: 'Fix Failure', dotClass: 'error' };
+  }
+  if (input?.hasConflict) {
+    return { label: 'Fix Conflicts', dotClass: 'error' };
+  }
+  if (input?.onFeatureBranch && Number(input?.behindBase || 0) > 0) {
+    return { label: 'Sync Branch', dotClass: 'warn' };
+  }
+  if (input?.hasLocalEdits) {
+    return { label: 'Open PR', dotClass: 'warn' };
+  }
+  if (input?.hasOpenPr && Number(input?.prPending || 0) > 0) {
+    return { label: 'Waiting CI…', dotClass: 'warn' };
+  }
+  if (input?.hasOpenPr && input?.prChecksGreen) {
+    return canReview
+      ? { label: 'Ready to merge', dotClass: 'warn' }
+      : { label: 'Waiting review', dotClass: 'live' };
+  }
+  if (canDeploy && input?.stageBehind) {
+    return { label: 'Deploy Stage', dotClass: 'warn' };
+  }
+  if (canDeploy && input?.prodBehind) {
+    return { label: 'Promote Prod', dotClass: 'warn' };
+  }
+  if (canDeploy && input?.needsRepublish) {
+    return { label: 'Republish', dotClass: 'warn' };
+  }
+  if (!canDeploy) {
+    return { label: 'Up to Date', dotClass: input?.hasAnyLink ? 'live' : '' };
+  }
+  return {
+    label: fallbackLabel,
+    dotClass: input?.hasAnyLink ? 'live' : '',
+  };
+}

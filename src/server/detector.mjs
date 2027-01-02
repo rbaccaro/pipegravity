@@ -1189,6 +1189,7 @@ export function writeProjectConfigFile(workspaceDir, config) {
       : {}),
     ...(workflowsCfg ? { workflows: workflowsCfg } : {}),
     ...(hasCloudCfg ? { cloud: cloudCfg } : {}),
+    ...(typeof config.issueReporting === 'boolean' ? { issueReporting: config.issueReporting } : {}),
     gates: {
       fastCheck: String(config.gates?.fastCheck || '').trim(),
       fullVerify: String(config.gates?.fullVerify || '').trim(),
@@ -2033,6 +2034,9 @@ export function detectWorkspaceStack(workspaceDir, runtimeOverrides = {}, detect
     baseBranch,
     githubAccount: resolvedGithub.account,
     githubGate,
+    ...(typeof readProjectConfigFile(workspaceDir)?.issueReporting === 'boolean'
+      ? { issueReporting: readProjectConfigFile(workspaceDir).issueReporting }
+      : {}),
     preview: { command: devCommand, port: devPort },
     github: resolvedGithub,
     workflows: resolvedWorkflows,
